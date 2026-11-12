@@ -109,9 +109,9 @@ pub use crate::runtime::vm::instance::{
     PoolConcurrencyLimitError, PoolingAllocatorMetrics, PoolingInstanceAllocator,
 };
 pub use crate::runtime::vm::interpreter::*;
-pub use crate::runtime::vm::memory::{
-    Memory, MemoryBase, RuntimeLinearMemory, RuntimeMemoryCreator, SharedMemory,
-};
+#[cfg(feature = "debug")]
+pub use crate::runtime::vm::memory::WATCH_DEBUG;
+pub use crate::runtime::vm::memory::{Memory, ShadowMemory, SharedMemory};
 pub use crate::runtime::vm::mmap_vec::MmapVec;
 pub use crate::runtime::vm::provenance::*;
 pub use crate::runtime::vm::stack_switching::*;
@@ -124,26 +124,7 @@ pub use crate::runtime::vm::table::{Table, TableElementType};
 #[cfg(feature = "gc")]
 pub use crate::runtime::vm::throw::*;
 pub use crate::runtime::vm::traphandlers::*;
-#[cfg(feature = "component-model")]
-pub use crate::runtime::vm::vmcontext::VMArrayCallFunction;
-#[cfg(feature = "gc-copying")]
-pub(crate) use crate::runtime::vm::vmcontext::VMCopyingHeader;
-#[cfg(feature = "gc-copying")]
-pub use crate::runtime::vm::vmcontext::VMCopyingHeapData;
-#[cfg(feature = "gc-drc")]
-pub(crate) use crate::runtime::vm::vmcontext::VMDrcHeader;
-#[cfg(feature = "gc-drc")]
-pub use crate::runtime::vm::vmcontext::VMDrcHeapData;
-#[cfg(feature = "component-model-async")]
-pub use crate::runtime::vm::vmcontext::VMLazyThread;
-#[cfg(feature = "gc-null")]
-pub use crate::runtime::vm::vmcontext::VMNullHeapData;
-pub use crate::runtime::vm::vmcontext::{
-    VMArrayCallHostFuncContext, VMCommonStackInformation, VMContRef, VMContext, VMFuncRef,
-    VMFunctionImport, VMGlobalDefinition, VMGlobalImport, VMGlobalKind, VMHostArray,
-    VMMemoryDefinition, VMMemoryImport, VMOpaqueContext, VMPayloads, VMStackLimits, VMStoreContext,
-    VMTableImport, VMTagImport, VMWasmCallFunction, ValRaw,
-};
+pub use crate::runtime::vm::vmcontext::*;
 #[cfg(has_custom_sync)]
 pub(crate) use sys::capi;
 
@@ -174,10 +155,12 @@ cfg_select! {
     has_virtual_memory => {
         pub use crate::runtime::vm::byte_count::*;
         pub use crate::runtime::vm::mmap::{Mmap, MmapOffset};
-        pub use self::cow::{MemoryImage, MemoryImageSlot, ModuleMemoryImages};
+        pub use self::cow::{MemoryImage, ModuleMemoryImages};
+        #[cfg(feature = "pooling-allocator")]
+        pub use self::cow::MemoryImageSlot;
     }
     _ => {
-        pub use self::cow_disabled::{MemoryImage, MemoryImageSlot, ModuleMemoryImages};
+        pub use self::cow_disabled::{MemoryImage, ModuleMemoryImages};
     }
 }
 

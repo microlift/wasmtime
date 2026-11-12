@@ -92,7 +92,7 @@ use crate::runtime::vm::{
 };
 use crate::trampoline::VMHostGlobalContext;
 #[cfg(feature = "debug")]
-use crate::{BreakpointState, DebugHandler, FrameDataCache};
+use crate::{Breakpoints, DebugHandler, FrameDataCache};
 use crate::{Engine, Module, Val, ValRaw, module::ModuleRegistry};
 use crate::{Global, Instance, Table};
 use core::convert::Infallible;
@@ -107,6 +107,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 #[cfg(any(feature = "async", feature = "gc"))]
 use core::task::Poll;
+use wasmtime_core::undo::Undo;
 use wasmtime_environ::{DefinedGlobalIndex, DefinedTableIndex, EntityRef, TripleExt};
 
 mod context;
@@ -532,7 +533,7 @@ pub struct StoreOpaque {
     /// handler defined above, if any, has a chance to perform some
     /// logic before returning to allow execution to resume.
     #[cfg(feature = "debug")]
-    breakpoints: BreakpointState,
+    breakpoints: Breakpoints,
 
     /// The debug PC-to-FrameData cache for this store.
     ///
@@ -719,7 +720,7 @@ impl<T> Store<T> {
     /// memory allocation fails. See the `OutOfMemory` type's documentation for
     /// details on Wasmtime's out-of-memory handling.
     pub fn try_new(engine: &Engine, data: T) -> Result<Self> {
-        let store_data = StoreData::new(engine);
+        let store_data = StoreData::new(engine)?;
         log::trace!("creating new store {:?}", store_data.id());
 
         let pkey = engine.allocator().next_available_pkey();
@@ -774,6 +775,18 @@ impl<T> Store<T> {
         let store_data =
             <NonNull<ManuallyDrop<T>>>::from(&mut inner.data_no_provenance).cast::<()>();
         inner.inner.vm_store_context.store_data = store_data.into();
+
+        // SAFETY: `store_data` and the `VMStoreContext` beside it live in the
+        // same boxed `StoreInner`, so neither outlives nor moves out from under
+        // the other.
+        unsafe {
+            let StoreOpaque {
+                store_data,
+                vm_store_context,
+                ..
+            } = &mut inner.inner;
+            store_data.publish_to_vm_store_context(vm_store_context);
+        }
 
         inner.traitobj = StorePtr(Some(NonNull::from(&mut *inner)));
 
@@ -1403,6 +1416,14 @@ impl<T> StoreInner<T> {
         (data, limiter, &mut self.inner)
     }
 
+    /// Borrows the store's `T` and the rest of the store, which are
+    /// disjoint, mutably at the same time.
+    #[inline]
+    pub(crate) fn data_and_opaque_mut(&mut self) -> (&mut T, &mut StoreOpaque) {
+        let (data, _limiter, opaque) = self.data_limiter_and_opaque();
+        (data, opaque)
+    }
+
     #[inline]
     fn data_mut(&mut self) -> &mut T {
         self.data_limiter_and_opaque().0
@@ -1429,14 +1450,16 @@ impl<T> StoreInner<T> {
         }
 
         // Temporarily take the configured behavior to avoid mutably borrowing
-        // multiple times.
-        if let Some(mut call_hook) = self.call_hook.take() {
-            let result = self.invoke_call_hook(&mut call_hook, s);
-            self.call_hook = Some(call_hook);
-            return result;
+        // multiple times, and put it back when done, even if the hook panics.
+        let call_hook = self.call_hook.take();
+        let mut undo = Undo::new((self, call_hook), |(store, call_hook)| {
+            store.call_hook = call_hook;
+        });
+        let (store, call_hook) = &mut *undo;
+        match call_hook {
+            Some(call_hook) => store.invoke_call_hook(call_hook, s),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     fn invoke_call_hook(&mut self, call_hook: &mut CallHookInner<T>, s: CallHook) -> Result<()> {
@@ -1526,6 +1549,15 @@ fn set_fuel(
     *injected_fuel = -(injected as i64);
 }
 
+fn bump(slot: &mut usize, max: usize, amt: usize, desc: &str) -> Result<()> {
+    let new = slot.saturating_add(amt);
+    if new > max {
+        bail!("resource limit exceeded: {desc} count too high at {new}");
+    }
+    *slot = new;
+    Ok(())
+}
+
 #[doc(hidden)]
 impl StoreOpaque {
     pub fn id(&self) -> StoreId {
@@ -1533,15 +1565,6 @@ impl StoreOpaque {
     }
 
     pub fn bump_resource_counts(&mut self, module: &Module) -> Result<()> {
-        fn bump(slot: &mut usize, max: usize, amt: usize, desc: &str) -> Result<()> {
-            let new = slot.saturating_add(amt);
-            if new > max {
-                bail!("resource limit exceeded: {desc} count too high at {new}");
-            }
-            *slot = new;
-            Ok(())
-        }
-
         let module = module.env_module();
         let memories = module.num_defined_memories();
         let tables = module.num_defined_tables();
@@ -1556,6 +1579,14 @@ impl StoreOpaque {
         bump(&mut self.table_count, self.table_limit, tables, "table")?;
 
         Ok(())
+    }
+
+    pub fn bump_memory_count(&mut self) -> Result<()> {
+        bump(&mut self.memory_count, self.memory_limit, 1, "memory")
+    }
+
+    pub fn bump_table_count(&mut self) -> Result<()> {
+        bump(&mut self.table_count, self.table_limit, 1, "table")
     }
 
     #[inline]
@@ -1577,15 +1608,26 @@ impl StoreOpaque {
         (&mut self.store_data, &self.modules)
     }
 
+    /// Borrows the `VMStoreContext` and the store's data at the same time.
+    ///
+    /// These are disjoint fields, so JIT-visible state can be reached alongside
+    /// the tables in `StoreData` without a whole-store borrow in between.
+    #[cfg(feature = "component-model")]
+    pub(crate) fn vm_store_context_and_store_data_mut(
+        &mut self,
+    ) -> (&mut VMStoreContext, &mut StoreData) {
+        (&mut self.vm_store_context, &mut self.store_data)
+    }
+
     #[cfg(feature = "debug")]
     pub(crate) fn breakpoints_and_registry_and_engine_mut(
         &mut self,
-    ) -> (&mut BreakpointState, &mut ModuleRegistry, &Engine) {
+    ) -> (&mut Breakpoints, &mut ModuleRegistry, &Engine) {
         (&mut self.breakpoints, &mut self.modules, &self.engine)
     }
 
     #[cfg(feature = "debug")]
-    pub(crate) fn breakpoints_and_registry(&self) -> (&BreakpointState, &ModuleRegistry) {
+    pub(crate) fn breakpoints_and_registry(&self) -> (&Breakpoints, &ModuleRegistry) {
         (&self.breakpoints, &self.modules)
     }
 
@@ -2047,11 +2089,20 @@ impl StoreOpaque {
         // If this loop becomes hot in the future, however, it should be
         // possible to precompute maps about linear memories in a store and have
         // a quicker lookup.
-        let mut fault = None;
+        //
+        // A shared memory can be defined by more than one instance in a store,
+        // for example when it's imported through the single-memory instance
+        // that `SharedMemory::vmimport` creates. Each of those instances
+        // reports the same fault, so only assert that the faulting address
+        // doesn't belong to two different memories. The memory size isn't
+        // compared because a shared memory can grow concurrently.
+        let mut fault: Option<vm::WasmFault> = None;
         for (_, instance) in self.instances.iter() {
             if let Some(f) = instance.handle.get().wasm_fault(addr) {
-                assert!(fault.is_none());
-                fault = Some(f);
+                match &fault {
+                    Some(prev) => assert_eq!(prev.wasm_address, f.wasm_address),
+                    None => fault = Some(f),
+                }
             }
         }
         if fault.is_some() {
@@ -2277,10 +2328,19 @@ at https://bytecodealliance.org/security.
     }
 
     #[inline]
-    pub(crate) fn validate_sync_call(&self) -> Result<()> {
+    pub(crate) fn validate_sync_call(&mut self) -> Result<()> {
         #[cfg(feature = "async")]
         if self.async_state.async_required {
             bail!("store configuration requires that `*_async` functions are used instead");
+        }
+        // We disallow `[Typed]Func::call` from a fiber since it can lead to
+        // e.g. GC or epoch interruption which suspends the fiber, potentially
+        // returning control to the embedder and allowing it to poll a top-level
+        // `call_async` future from another thread, effectively and unsoundly
+        // sending `!Send` data across threads.  In addition, allowing such
+        // recursion risks panicking on stack overflow.
+        if self.can_block() {
+            bail!("cannot do blocking `call` from an async context");
         }
         Ok(())
     }
@@ -2388,15 +2448,15 @@ unsafe impl<T> VMStore for StoreInner<T> {
     fn new_epoch_updated_deadline(&mut self) -> Result<UpdateDeadline> {
         // Temporarily take the configured behavior to avoid mutably borrowing
         // multiple times.
-        let mut behavior = self.epoch_deadline_behavior.take();
-        let update = match &mut behavior {
-            Some(callback) => callback(StoreHookState::new((&mut *self).as_context_mut())),
+        let behavior = self.epoch_deadline_behavior.take();
+        let mut undo = Undo::new((self, behavior), |(store, behavior)| {
+            store.epoch_deadline_behavior = behavior;
+        });
+        let (store, behavior) = &mut *undo;
+        match behavior {
+            Some(callback) => callback(StoreHookState::new((&mut **store).as_context_mut())),
             None => Ok(UpdateDeadline::Interrupt),
-        };
-
-        // Put back the original behavior which was replaced by `take`.
-        self.epoch_deadline_behavior = behavior;
-        update
+        }
     }
 
     #[cfg(feature = "debug")]

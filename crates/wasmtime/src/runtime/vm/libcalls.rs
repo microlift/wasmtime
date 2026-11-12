@@ -65,13 +65,11 @@ use crate::runtime::vm::{self, HostResultHasUnwindSentinel, VMStore, f32x4, f64x
 #[cfg(all(feature = "gc", feature = "stack-switching"))]
 use crate::vm::vmcontext::VMRawContObj;
 use core::convert::Infallible;
-use core::ptr::NonNull;
 #[cfg(feature = "threads")]
 use core::time::Duration;
 use wasmtime_core::math::WasmFloat;
 use wasmtime_environ::{
-    CompiledTrap, DefinedMemoryIndex, DefinedTableIndex, FuncIndex, PassiveElemIndex, TableIndex,
-    Trap,
+    CompiledTrap, DefinedMemoryIndex, DefinedTableIndex, PassiveElemIndex, TableIndex, Trap,
 };
 #[cfg(feature = "wmemcheck")]
 use wasmtime_wmemcheck::AccessError::{
@@ -362,6 +360,7 @@ fn passive_elem_segment_drop(
 }
 
 // Implementation of `memory.copy`.
+#[inline]
 unsafe fn memory_copy(
     _store: &mut dyn VMStore,
     _instance: InstanceId,
@@ -375,6 +374,7 @@ unsafe fn memory_copy(
     unsafe { src.copy_to(dst, len) }
 }
 
+#[inline]
 unsafe fn memory_fill(
     _store: &mut dyn VMStore,
     _instance: InstanceId,
@@ -392,15 +392,6 @@ unsafe fn memory_fill(
         )]
         dst.write_bytes(val as u8, len);
     }
-}
-
-// Implementation of `ref.func`.
-fn ref_func(store: &mut dyn VMStore, instance: InstanceId, func_index: u32) -> NonNull<u8> {
-    let (instance, registry) = store.instance_and_module_registry_mut(instance);
-    instance
-        .get_func_ref(registry, FuncIndex::from_u32(func_index))
-        .expect("ref_func: funcref should always be available for given func index")
-        .cast()
 }
 
 // Returns a table entry after lazily initializing it.
@@ -425,6 +416,7 @@ fn table_get_lazy_init_func_ref(
 
 /// Drop a GC reference.
 #[cfg(feature = "gc-drc")]
+#[inline]
 fn drop_gc_ref(store: &mut dyn VMStore, _instance: InstanceId, gc_ref: u32) {
     log::trace!("libcalls::drop_gc_ref({gc_ref:#x})");
     let gc_ref = VMGcRef::from_raw_u32(gc_ref).expect("non-null VMGcRef");
@@ -436,6 +428,7 @@ fn drop_gc_ref(store: &mut dyn VMStore, _instance: InstanceId, gc_ref: u32) {
 
 /// Force a DRC GC cycle.
 #[cfg(feature = "gc-drc")]
+#[inline]
 fn force_gc(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
     let store = store.store_opaque_mut();
     block_on!(store, async |store, asyncness| {
@@ -447,6 +440,7 @@ fn force_gc(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
 
 /// Grow the GC heap.
 #[cfg(feature = "gc-null")]
+#[inline]
 fn grow_gc_heap(store: &mut dyn VMStore, _instance: InstanceId, bytes_needed: u64) -> Result<()> {
     let orig_len = u64::try_from(
         store
@@ -490,6 +484,7 @@ fn grow_gc_heap(store: &mut dyn VMStore, _instance: InstanceId, bytes_needed: u6
 ///
 /// The Wasm code is responsible for initializing the object.
 #[cfg(any(feature = "gc-drc", feature = "gc-copying"))]
+#[inline]
 fn gc_alloc_raw(
     store: &mut dyn VMStore,
     _instance: InstanceId,
@@ -550,6 +545,7 @@ fn gc_alloc_raw(
 //
 // This libcall may not GC.
 #[cfg(feature = "gc")]
+#[inline]
 unsafe fn intern_func_ref_for_gc_heap(
     store: &mut dyn VMStore,
     _instance: InstanceId,
@@ -578,6 +574,7 @@ unsafe fn intern_func_ref_for_gc_heap(
 //
 // This libcall may not GC.
 #[cfg(feature = "gc")]
+#[inline]
 fn get_interned_func_ref(
     store: &mut dyn VMStore,
     instance: InstanceId,
@@ -645,6 +642,7 @@ unsafe fn get_interned_contref(
     out_result: *mut u8,
 ) -> Result<()> {
     use crate::store::AutoAssertNoGc;
+    use core::ptr::NonNull;
 
     let store = AutoAssertNoGc::new(store.store_opaque_mut());
     let contobj = store.unwrap_gc_store().cont_ref_table.get(contref_id)?;
@@ -663,6 +661,7 @@ unsafe fn get_interned_contref(
 }
 
 #[cfg(feature = "gc")]
+#[inline]
 fn is_subtype(
     store: &mut dyn VMStore,
     _instance: InstanceId,
@@ -1226,6 +1225,85 @@ fn get_instance_id(_store: &mut dyn VMStore, instance: InstanceId) -> u32 {
 fn throw_ref(store: &mut dyn VMStore, _instance: InstanceId, exnref: u32) -> Result<()> {
     let exnref = VMGcRef::from_raw_u32(exnref).ok_or_else(|| Trap::NullReference)?;
     Err(store.set_pending_exception(&exnref))
+}
+
+/// Handles a guest store of `len` bytes (with bits `hi:lo`) to watched bytes
+/// of a linear memory, before it happens.
+fn memory_watch_store(
+    store: &mut dyn VMStore,
+    instance: InstanceId,
+    memory: u32,
+    addr: u64,
+    len: u32,
+    lo: u64,
+    hi: u64,
+) -> Result<()> {
+    let bits = (u128::from(hi) << 64) | u128::from(lo);
+    let mask = u128::MAX >> (128 - 8 * len.min(16));
+    watched_write(
+        store,
+        instance,
+        memory,
+        addr,
+        u64::from(len),
+        Some(bits & mask),
+    )
+}
+
+/// Handles a guest bulk write of `len` bytes to a linear memory, before it
+/// happens, if any of the bytes are watched.
+fn memory_watch_range(
+    store: &mut dyn VMStore,
+    instance: InstanceId,
+    memory: u32,
+    addr: u64,
+    len: u64,
+) -> Result<()> {
+    watched_write(store, instance, memory, addr, len, None)
+}
+
+fn watched_write(
+    store: &mut dyn VMStore,
+    instance: InstanceId,
+    memory: u32,
+    addr: u64,
+    len: u64,
+    value: Option<u128>,
+) -> Result<()> {
+    let opaque = store.store_opaque_mut();
+    let store_id = opaque.id();
+    let memory = match opaque
+        .instance_mut(instance)
+        .get_exported_memory(store_id, wasmtime_environ::MemoryIndex::from_u32(memory))
+    {
+        crate::runtime::vm::ExportMemory::Unshared(memory) => memory,
+        crate::runtime::vm::ExportMemory::Shared(..) => return Ok(()),
+    };
+    // An out-of-bounds bulk write traps after this returns.
+    let Some(shadow) = memory.vm_shadow(opaque) else {
+        return Ok(());
+    };
+    let start = usize::try_from(addr)
+        .unwrap_or(usize::MAX)
+        .min(shadow.bytes().len());
+    let end = usize::try_from(addr.saturating_add(len))
+        .unwrap_or(usize::MAX)
+        .min(shadow.bytes().len());
+    let bits = shadow.bytes()[start..end]
+        .iter()
+        .fold(0, |bits, byte| bits | *byte);
+    #[cfg(feature = "debug")]
+    if bits & crate::runtime::vm::WATCH_DEBUG != 0 {
+        let hit = crate::WatchpointHit {
+            memory,
+            address: addr,
+            len,
+            value,
+        };
+        store.block_on_debug_handler(crate::DebugEvent::Watchpoint(hit))?;
+    }
+    let _ = (bits, value);
+    Ok(())
 }
 
 fn breakpoint(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {

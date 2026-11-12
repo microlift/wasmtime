@@ -1,12 +1,16 @@
 use crate::prelude::*;
 use crate::runtime::component::{HostResourceData, Instance};
 use crate::runtime::vm;
+use crate::runtime::vm::VMResourceIndex;
 use crate::runtime::vm::component::{
-    CallContext, ComponentInstance, HandleTable, OwnedComponentInstance, Scope,
+    CallContext, ComponentInstance, HandleCounter, HandleTable, OwnedComponentInstance,
 };
 use crate::store::{StoreData, StoreId, StoreOpaque};
+use crate::vm::VMScope;
+use crate::vm::component::ScopeKind;
 use crate::{AsContext, AsContextMut, Engine, Store, StoreContextMut, bail_bug};
 use core::pin::Pin;
+use wasmtime_environ::LAZY_LENDERS_CAPACITY;
 use wasmtime_environ::component::RuntimeComponentInstanceIndex;
 use wasmtime_environ::prelude::TryPrimaryMap;
 
@@ -26,6 +30,12 @@ use crate::{
 /// host doesn't mean that it's automatically susceptible to DoS for example.
 const DEFAULT_HOSTCALL_FUEL: usize = 128 << 20;
 
+/// Default per-store cap on component-model handle-table slots.
+///
+/// A guest creates these directly (e.g. `resource.new`), so leaving them
+/// unbounded is a DoS vector.
+const DEFAULT_MAX_COMPONENT_HANDLES: usize = 100_000;
+
 /// Extensions to `Store` which are only relevant for component-related
 /// information.
 pub struct ComponentStoreData {
@@ -33,18 +43,37 @@ pub struct ComponentStoreData {
     /// are managed.
     instances: TryPrimaryMap<ComponentInstanceId, Option<OwnedComponentInstance>>,
 
-    /// Whether an instance belonging to this store has trapped.
-    trapped: bool,
+    /// Whether an component instance belonging to this store has trapped. This
+    /// can be used to determine if the `Store` is poisoned.
+    ///
+    /// This is only set if a trap occurs while `has_components` is also set.
+    /// Pure core Wasm instances are required to continue running after traps
+    /// so `Store`s with only core modules are never considered poisoned.
+    component_trapped: bool,
+
+    /// Whether a component instance has ever been created in this store.
+    has_components: bool,
 
     /// Total number of component instances in this store, used to track
     /// resources in the instance allocator.
     num_component_instances: usize,
+
+    /// Live-handle counter for every `HandleTable` in this store (the
+    /// `component_host_table` below and each instance's tables). See
+    /// `HandleCounter`.
+    handle_counter: HandleCounter,
 
     /// Runtime state for components used in the handling of resources, borrow,
     /// and calls. These also interact with the `ResourceAny` type and its
     /// internal representation.
     component_host_table: HandleTable,
     host_resource_data: HostResourceData,
+
+    /// Backing storage for `VMStoreContext::lazy_lenders`; see
+    /// `ResourceTables::resource_lift_borrow_lazy`.
+    ///
+    /// Boxed and never resized, since JIT code holds a raw pointer to it.
+    lazy_lenders: Box<[VMResourceIndex; LAZY_LENDERS_CAPACITY]>,
 
     /// Metadata/tasks/etc related to component-model-async and concurrency
     /// support.
@@ -81,12 +110,14 @@ pub struct RuntimeInstance {
 }
 
 impl ComponentStoreData {
-    pub fn new(engine: &Engine) -> ComponentStoreData {
-        ComponentStoreData {
+    pub fn new(engine: &Engine) -> Result<ComponentStoreData> {
+        Ok(ComponentStoreData {
             instances: Default::default(),
-            trapped: false,
+            component_trapped: false,
+            has_components: false,
             num_component_instances: 0,
             component_host_table: Default::default(),
+            handle_counter: HandleCounter::new(DEFAULT_MAX_COMPONENT_HANDLES),
             host_resource_data: Default::default(),
             task_state: if engine.tunables().concurrency_support {
                 #[cfg(feature = "component-model-async")]
@@ -104,7 +135,62 @@ impl ComponentStoreData {
                 ComponentTaskState::NotConcurrent(Default::default())
             },
             hostcall_fuel: DEFAULT_HOSTCALL_FUEL,
-        }
+            lazy_lenders: try_new::<Box<_>>([VMResourceIndex::EMPTY; LAZY_LENDERS_CAPACITY])?,
+        })
+    }
+
+    /// Builds the resource tables for `instance` with an explicit
+    /// `current_scope`.
+    ///
+    /// Also returns the host resource data and the `lazy_lenders` buffer, which
+    /// live alongside the tables and so can only be borrowed together with
+    /// them.
+    fn resource_tables(
+        &mut self,
+        store_id: StoreId,
+        instance: Option<Instance>,
+        current_scope: Option<vm::component::CurrentScope>,
+    ) -> (
+        vm::component::ResourceTables<'_>,
+        &mut HostResourceData,
+        &mut [VMResourceIndex],
+    ) {
+        let guest = instance.map(|i| {
+            let i = i.id();
+            i.assert_belongs_to(store_id);
+            self.instances[i.instance]
+                .as_mut()
+                .unwrap()
+                .get_mut()
+                .instance_states_and_published()
+        });
+        (
+            vm::component::ResourceTables {
+                host_table: &mut self.component_host_table,
+                handle_counter: &mut self.handle_counter,
+                task_state: &mut self.task_state,
+                guest,
+                current_scope,
+            },
+            &mut self.host_resource_data,
+            &mut self.lazy_lenders[..],
+        )
+    }
+
+    /// Points `vm_store_context` at this store's `lazy_lenders` buffer.
+    ///
+    /// # Safety
+    ///
+    /// `self` must outlive `vm_store_context` and must not move while it is in
+    /// use, since JIT code reads the buffer through the published pointer.
+    pub(crate) unsafe fn publish_lazy_lenders(
+        &mut self,
+        vm_store_context: &mut vm::VMStoreContext,
+    ) {
+        let lazy_lenders = core::ptr::NonNull::from(&mut *self.lazy_lenders);
+        // SAFETY: the buffer is boxed, so it stays put as long as `self` does,
+        // which the caller guarantees.
+        unsafe { vm_store_context.set_lazy_lenders(lazy_lenders) }
     }
 
     /// Hook used just before a `Store` is dropped to dispose of anything
@@ -233,6 +319,21 @@ impl StoreComponentInstanceId {
         self.from_data_get_mut(store.store_data_mut())
     }
 
+    /// Same as `get_mut`, but also returns the store's `HandleCounter`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` does not belong to `store`.
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn get_mut_and_handle_counter<'a>(
+        &self,
+        store: &'a mut StoreOpaque,
+    ) -> (Pin<&'a mut ComponentInstance>, &'a mut HandleCounter) {
+        let store = store.store_data_mut();
+        self.assert_belongs_to(store.id());
+        store.component_instance_and_handle_counter_mut(self.instance)
+    }
+
     /// Return a mutable `ComponentInstance` and a `ModuleRegistry`
     /// from the store.
     ///
@@ -267,6 +368,7 @@ impl StoreData {
         let expected = data.get().id();
         let ret = self.components.instances.push(Some(data))?;
         assert_eq!(expected, ret);
+        self.components.has_components = true;
         Ok(ret)
     }
 
@@ -280,22 +382,39 @@ impl StoreData {
     ) -> Pin<&mut ComponentInstance> {
         self.components.instances[id].as_mut().unwrap().get_mut()
     }
+
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn component_instance_and_handle_counter_mut(
+        &mut self,
+        id: ComponentInstanceId,
+    ) -> (Pin<&mut ComponentInstance>, &mut HandleCounter) {
+        let data = &mut self.components;
+        (
+            data.instances[id].as_mut().unwrap().get_mut(),
+            &mut data.handle_counter,
+        )
+    }
 }
 
 impl StoreOpaque {
-    pub(crate) fn trapped(&self) -> bool {
-        self.store_data().components.trapped
+    #[inline]
+    pub(crate) fn component_trapped(&self) -> bool {
+        self.store_data().components.component_trapped
     }
 
     pub(crate) fn set_trapped(&mut self) {
-        self.store_data_mut().components.trapped = true;
+        let component_data = &mut self.store_data_mut().components;
+        if component_data.has_components {
+            component_data.component_trapped = true;
+        }
     }
 
     /// Determine whether an instance may be entered from the host.
     ///
     /// We return `false` here only `self` has been poisoned due to a trap.
+    #[inline]
     pub(crate) fn may_enter(&mut self) -> bool {
-        !self.trapped()
+        !self.component_trapped()
     }
 
     pub(crate) fn component_data(&self) -> &ComponentStoreData {
@@ -370,6 +489,7 @@ impl StoreOpaque {
     ) -> (
         &mut ComponentTaskState,
         &mut HandleTable,
+        &mut HandleCounter,
         &mut HostResourceData,
         Pin<&mut ComponentInstance>,
     ) {
@@ -379,6 +499,7 @@ impl StoreOpaque {
         (
             &mut data.task_state,
             &mut data.component_host_table,
+            &mut data.handle_counter,
             &mut data.host_resource_data,
             data.instances[instance.instance]
                 .as_mut()
@@ -404,28 +525,73 @@ impl StoreOpaque {
         &mut crate::component::HostResourceData,
     )> {
         let current_scope = self.current_scope()?;
-
         let store_id = self.id();
-        let data = self.component_data_mut();
-        let guest = instance.map(|i| {
-            let i = i.id();
-            i.assert_belongs_to(store_id);
-            data.instances[i.instance]
-                .as_mut()
-                .unwrap()
-                .get_mut()
-                .instance_states()
-        });
+        let (tables, host_resource_data, _) =
+            self.component_data_mut()
+                .resource_tables(store_id, instance, current_scope);
+        Ok((tables, host_resource_data))
+    }
 
-        Ok((
-            vm::component::ResourceTables {
-                host_table: &mut data.component_host_table,
-                task_state: &mut data.task_state,
-                guest,
-                current_scope,
-            },
-            &mut data.host_resource_data,
-        ))
+    /// Records a borrow of `index` within `instance` without forcing an
+    /// unforced `VMDeferredThread`, falling back to forcing it when that is
+    /// not possible.
+    ///
+    /// See `ResourceTables::resource_lift_borrow_lazy`.
+    pub(crate) fn resource_lift_borrow_maybe_lazy(
+        &mut self,
+        instance: Instance,
+        index: vm::component::TypedResourceIndex,
+    ) -> Result<u32> {
+        // NB: this check must happen before anything calls `current_scope()`,
+        // which is itself the call that forces the thread.
+        if self
+            .vm_store_context_mut()
+            .current_thread_mut()
+            .is_deferred()
+        {
+            let store_id = self.id();
+            let (vm_store_context, store_data) = self.vm_store_context_and_store_data_mut();
+            let (mut tables, _, lazy_lenders) =
+                store_data
+                    .components
+                    .resource_tables(store_id, Some(instance), None);
+            match tables.resource_lift_borrow_lazy(index, lazy_lenders, vm_store_context)? {
+                Some(rep) => return Ok(rep),
+                None => {
+                    // Fallthrough: the buffer is full and nothing was lent.
+                }
+            }
+        }
+
+        // The path for forcing the `VMDeferredThread`, or using an
+        // already-forced one.
+        self.component_resource_tables(Some(instance))?
+            .resource_lift_borrow(index)
+    }
+
+    /// Promotes the lazy lends in `start..end` into real lends owned by
+    /// `scope`; see `ResourceTables::promote_lazy_lends`.
+    #[cfg_attr(
+        not(feature = "component-model-async"),
+        expect(
+            dead_code,
+            reason = "deferred threads are only created with `component-model-async`, \
+                      so nothing promotes lazy lends without it"
+        )
+    )]
+    pub(crate) fn promote_lazy_lends(
+        &mut self,
+        instance: Instance,
+        scope: vm::VMScope,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        debug_assert!(start <= end && end <= *self.vm_store_context_mut().lazy_lenders_len_mut());
+        let store_id = self.id();
+        let (mut tables, _, lazy_lenders) =
+            self.component_data_mut()
+                .resource_tables(store_id, Some(instance), None);
+        tables.promote_lazy_lends(scope, &lazy_lenders[start..end])
     }
 
     pub(crate) fn enter_call_not_concurrent(&mut self) -> Result<()> {
@@ -453,6 +619,14 @@ impl StoreOpaque {
 
     pub(crate) fn set_hostcall_fuel(&mut self, fuel: usize) {
         self.component_data_mut().hostcall_fuel = fuel;
+    }
+
+    pub(crate) fn max_component_handles(&self) -> usize {
+        self.component_data().handle_counter.limit()
+    }
+
+    pub(crate) fn set_max_component_handles(&mut self, limit: usize) {
+        self.component_data_mut().handle_counter.set_limit(limit);
     }
 
     #[cfg(feature = "component-model-async")]
@@ -518,10 +692,53 @@ impl<T> Store<T> {
         self.as_context_mut().set_hostcall_fuel(fuel)
     }
 
+    /// Returns the maximum number of component-model handle-table slots
+    /// permitted in this store.
+    ///
+    /// This is either the default amount if it hasn't been configured or
+    /// returns the last value passed to [`Store::set_max_component_handles`].
+    ///
+    /// See [`Store::set_max_component_handles`] for more details.
+    pub fn max_component_handles(&self) -> usize {
+        self.as_context().0.max_component_handles()
+    }
+
+    /// Sets the maximum number of component-model handle-table slots
+    /// permitted in this store.
+    ///
+    /// Operations such as `resource.new` let a guest allocate handles in
+    /// host-side tables without host code in the loop, across as many instances
+    /// as it likes. This store-wide limit caps that as a DoS mitigation;
+    /// allocating past it traps.
+    ///
+    /// The limit counts the slots allocated in each component instance's
+    /// handle table, which is what costs host memory. Dropping a handle (e.g.
+    /// via `resource.drop`) frees its slot for the next handle allocated in
+    /// the same instance, so steady-state churn is unaffected, but tables
+    /// don't shrink: a slot freed in one instance isn't returned for other
+    /// instances to use. Lowering the limit below the current count does not
+    /// trap existing handles, only blocks tables from growing.
+    ///
+    /// The default value for this is 100,000 handles.
+    pub fn set_max_component_handles(&mut self, limit: usize) {
+        self.as_context_mut().set_max_component_handles(limit)
+    }
+
     /// Returns the underlying [`ResourceTable`] that the implementation of
     /// concurrency in the component model is using.
     ///
     /// Returns `None` if [`Config::concurrency_support`] is disabled.
+    ///
+    /// Use [`ResourceTable::set_max_capacity`] on this table to bound component
+    /// async allocations, including guest-created streams, futures, and waitable
+    /// sets. Configure the capacity before instantiating components or starting
+    /// tasks: lowering it later does not evict entries or prevent reuse of
+    /// existing slots. This table is separate from any resource table maintained
+    /// by the embedder for host resources.
+    ///
+    /// [`ResourceTable::len`] returns the number of live entries in constant
+    /// time. Internal tasks, threads, and scratch waitable sets also occupy
+    /// entries; some are allocated lazily as execution requires them.
     ///
     /// [`Config::concurrency_support`]: crate::Config::concurrency_support
     #[cfg(feature = "component-model-async")]
@@ -541,6 +758,16 @@ impl<T> StoreContextMut<'_, T> {
         self.0.set_hostcall_fuel(fuel)
     }
 
+    /// See [`Store::max_component_handles`].
+    pub fn max_component_handles(&self) -> usize {
+        self.0.max_component_handles()
+    }
+
+    /// See [`Store::set_max_component_handles`].
+    pub fn set_max_component_handles(&mut self, limit: usize) {
+        self.0.set_max_component_handles(limit)
+    }
+
     /// See [`Store::concurrent_resource_table`].
     #[cfg(feature = "component-model-async")]
     pub fn concurrent_resource_table(&mut self) -> Option<&mut ResourceTable> {
@@ -554,18 +781,18 @@ pub struct ComponentTasksNotConcurrent {
 }
 
 impl ComponentTaskState {
-    pub fn call_context(&mut self, id: Scope) -> Result<&mut CallContext> {
+    pub fn call_context(&mut self, id: VMScope) -> Result<&mut CallContext> {
         match self {
-            ComponentTaskState::NotConcurrent(state) => match id {
-                Scope::Id(id) => Ok(&mut state.scopes[id as usize]),
-                Scope::HostId(_) => bail_bug!("non-concurrent scope cannot be a host ID"),
+            ComponentTaskState::NotConcurrent(state) => match id.kind() {
+                ScopeKind::Id(id) => Ok(&mut state.scopes[id as usize]),
+                ScopeKind::HostId(_) => bail_bug!("non-concurrent scope cannot be a host ID"),
             },
             #[cfg(feature = "component-model-async")]
             ComponentTaskState::Concurrent(state) => state.call_context(id),
         }
     }
 
-    pub(crate) fn materialize_current_scope(&mut self) -> Result<Scope> {
+    pub(crate) fn materialize_current_scope(&mut self) -> Result<VMScope> {
         match self {
             ComponentTaskState::NotConcurrent(_) => {
                 bail_bug!("a non-concurrent scope cannot be deferred")

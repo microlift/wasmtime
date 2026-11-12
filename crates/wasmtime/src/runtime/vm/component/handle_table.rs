@@ -1,34 +1,94 @@
-use super::{Scope, TypedResource, TypedResourceIndex};
+use super::{TransmitLocalStateKind, TypedResourceIndex};
 use crate::prelude::TryVec;
+use crate::vm::{
+    VMHandleTable, VMHandleTableSlot, VMScope, VMTransmitLocalState, VMTypedResource, VmPtr, VmSafe,
+};
 use crate::{Result, bail};
 use core::mem;
+use core::ptr::NonNull;
 use wasmtime_environ::component::{TypeFutureTableIndex, TypeStreamTableIndex};
+
+// SAFETY: `VMHandleTableSlot` is generated with `#[repr(C, u32)]` and every
+// variant holds only `u32`s and `VmSafe` structs of them.
+unsafe impl VmSafe for VMHandleTableSlot {}
+
+// SAFETY: `VMHandleTable` is generated with `#[repr(C)]` and holds only a
+// `VmPtr` and a `usize`.
+unsafe impl VmSafe for VMHandleTable {}
+
+#[cfg(test)]
+mod test_vm_handle_table_slot {
+    use wasmtime_environ::PtrSize;
+
+    /// A lent resource's `lend_count` must sit at the same offset whether the
+    /// handle is an `own` or a `borrow`, because compiled code adjusts it
+    /// without first branching on the slot's tag.
+    ///
+    /// A field inserted ahead of `lend_count` in only one of the two variants
+    /// would silently break that, which is what this guards against.
+    ///
+    /// Every field offset here is itself checked against the real Rust layout
+    /// by the generated `test_vm_type_layouts::vm_handle_table_slot`.
+    #[test]
+    fn lend_count_offset_is_variant_agnostic() {
+        for ptr in [4u8, 8] {
+            let slot = ptr.vm_handle_table_slot();
+            assert_eq!(
+                slot.resource_own().lend_count(),
+                slot.resource_borrow().lend_count(),
+            );
+        }
+    }
+}
 
 /// The maximum handle value is specified in
 /// <https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md>
 /// currently and keeps the upper bits free for use in the component and ABI.
 const MAX_HANDLE: u32 = 1 << 28;
 
-/// Represents the state of a stream or future handle from the perspective of a
-/// given component instance.
-#[derive(Debug, Eq, PartialEq)]
-pub enum TransmitLocalState {
-    /// The write end of the stream or future.
-    Write {
-        /// Whether the component instance has been notified that the stream or
-        /// future is "done" (i.e. the other end has dropped, or, in the case of
-        /// a future, a value has been transmitted).
-        done: bool,
-    },
-    /// The read end of the stream or future.
-    Read {
-        /// Whether the component instance has been notified that the stream or
-        /// future is "done" (i.e. the other end has dropped, or, in the case of
-        /// a future, a value has been transmitted).
-        done: bool,
-    },
-    /// A read or write is in progress.
-    Busy,
+/// Count of allocated slots across all `HandleTable`s in a store.
+///
+/// This count and limit is intended to roughly correspond with the amount of
+/// host memory being used to track handles within a store. This includes
+/// operations such as:
+///
+/// * Creating a handle (via `insert`) retains space for this. This is never
+///   decremented since the tables are never shrunk.
+/// * Tracking lends to create a `borrow` (via `resource_lend` and in
+///   `resource_lift_borrow` elsewhere allocates memory). This is later
+///   decremented in `resource_undo_lend` because the backing vector is indeed
+///   dropped when the frame goes out of scope.
+///
+/// This means that sometimes a handle is double-counted (e.g. borrows in some
+/// situations), but this is intended to still reflect live active memory use.
+pub struct HandleCounter {
+    used: usize,
+    limit: usize,
+}
+
+impl HandleCounter {
+    /// Creates a counter with no allocated slots and the given `limit`.
+    pub fn new(limit: usize) -> HandleCounter {
+        HandleCounter { used: 0, limit }
+    }
+
+    /// Returns the configured limit on allocated slots.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Updates the limit. Does not retroactively trap tables already over it.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
+    /// Returns whether `n` more slots can be allocated without exceeding the
+    /// limit.
+    pub fn has_room(&self, n: usize) -> bool {
+        self.used
+            .checked_add(n)
+            .is_some_and(|used| used <= self.limit)
+    }
 }
 
 /// Return value from [`HandleTable::remove_resource`].
@@ -36,7 +96,7 @@ pub enum RemovedResource {
     /// An `own` resource was removed with the specified `rep`
     Own { rep: u32 },
     /// A `borrow` resource was removed originally created within `scope`.
-    Borrow { scope: Scope },
+    Borrow { scope: VMScope },
 }
 
 /// Different kinds of waitables returned by [`HandleTable::waitable_rep`].
@@ -46,79 +106,9 @@ pub enum Waitable {
     Stream,
 }
 
-#[derive(Debug)]
-enum Slot {
-    Free {
-        next: u32,
-    },
-
-    /// Represents an owned resource handle with the listed representation.
-    ///
-    /// The `lend_count` tracks how many times this has been lent out as a
-    /// `borrow` and if nonzero this can't be removed.
-    ResourceOwn {
-        resource: TypedResource,
-        lend_count: u32,
-    },
-
-    /// Represents a borrowed resource handle connected to the `scope`
-    /// provided.
-    ///
-    /// The `rep` is listed and dropping this borrow will decrement the borrow
-    /// count of the `scope`.
-    ///
-    /// Like `ResourceOwn` the `lend_count` tracks how many times this borrow
-    /// has been lent out to other calls, and if nonzero this can't be removed.
-    ResourceBorrow {
-        resource: TypedResource,
-        scope: Scope,
-        lend_count: u32,
-    },
-
-    /// Represents a host task handle.
-    HostTask {
-        rep: u32,
-    },
-
-    /// Represents a guest task handle.
-    GuestTask {
-        rep: u32,
-    },
-
-    /// Represents a guest thread handle.
-    #[cfg(feature = "component-model-async")]
-    GuestThread {
-        rep: u32,
-    },
-
-    /// Represents a stream handle.
-    Stream {
-        ty: TypeStreamTableIndex,
-        rep: u32,
-        state: TransmitLocalState,
-    },
-
-    /// Represents a future handle.
-    Future {
-        ty: TypeFutureTableIndex,
-        rep: u32,
-        state: TransmitLocalState,
-    },
-
-    /// Represents a waitable-set handle.
-    WaitableSet {
-        rep: u32,
-    },
-
-    /// Represents an error-context handle.
-    ErrorContext {
-        rep: u32,
-    },
-}
-
 pub struct HandleTable {
     next: u32,
-    slots: TryVec<Slot>,
+    slots: TryVec<VMHandleTableSlot>,
 }
 
 impl Default for HandleTable {
@@ -131,42 +121,63 @@ impl Default for HandleTable {
 }
 
 impl HandleTable {
+    /// This table's slots, as compiled code reads them.
+    pub fn vmhandletable(&mut self) -> VMHandleTable {
+        // An empty `TryVec`'s pointer dangles, but then `current_slots` is 0.
+        VMHandleTable {
+            base: VmPtr::from(NonNull::new(self.slots.as_mut_ptr()).unwrap()),
+            current_slots: self.slots.len(),
+        }
+    }
+
     /// Returns whether or not this table is empty.
     pub fn is_empty(&self) -> bool {
         self.slots
             .iter()
-            .all(|slot| matches!(slot, Slot::Free { .. }))
+            .all(|slot| matches!(slot, VMHandleTableSlot::Free { .. }))
     }
 
-    fn insert(&mut self, slot: Slot) -> Result<u32> {
-        let next = self.next;
-
-        // The component model reserves index 0 as never allocatable so add one
-        // to the table index to start the numbering at 1 instead. Also note
-        // that the component model places an upper-limit per-table on the
-        // maximum allowed index.
-        //
-        // First check to make sure the returned handle is in-bounds, then do
-        // the actual allocation below.
-        if next + 1 >= MAX_HANDLE {
-            bail!("cannot allocate another handle: index overflow");
+    /// Begins inserting into this table, which compiled code reads through
+    /// `vm_table`, re-publishing the table there whenever it grows.
+    ///
+    /// # Safety
+    ///
+    /// `vm_table` must be the `VMComponentContext` entry through which
+    /// compiled code reads this table, or it may go stale.
+    pub unsafe fn insert<'a>(
+        &'a mut self,
+        counter: &'a mut HandleCounter,
+        vm_table: &'a mut VMHandleTable,
+    ) -> HandleTableInsertion<'a> {
+        HandleTableInsertion {
+            table: self,
+            counter,
+            vm_table: Some(vm_table),
         }
-
-        if next as usize == self.slots.len() {
-            self.slots.push(Slot::Free {
-                next: next.checked_add(1).unwrap(),
-            })?;
-        }
-        self.next = match mem::replace(&mut self.slots[next as usize], slot) {
-            Slot::Free { next } => next,
-            _ => unreachable!(),
-        };
-
-        Ok(next + 1)
     }
 
+    /// Begins inserting into this table, which compiled code never reads.
+    ///
+    /// # Safety
+    ///
+    /// This table must never be published to compiled code, or it may go
+    /// stale.
+    pub unsafe fn insert_unpublished<'a>(
+        &'a mut self,
+        counter: &'a mut HandleCounter,
+    ) -> HandleTableInsertion<'a> {
+        HandleTableInsertion {
+            table: self,
+            counter,
+            vm_table: None,
+        }
+    }
+
+    /// Frees the slot at `idx` for reuse by a later `insert` into this table.
+    ///
+    /// The slot stays charged to the store's `HandleCounter`; see its docs.
     fn remove(&mut self, idx: u32) -> Result<()> {
-        let to_fill = Slot::Free { next: self.next };
+        let to_fill = VMHandleTableSlot::Free { next: self.next };
         let slot = self.get_mut(idx)?;
         *slot = to_fill;
         self.next = idx - 1;
@@ -180,34 +191,14 @@ impl HandleTable {
         usize::try_from(idx).ok()
     }
 
-    fn get_mut(&mut self, idx: u32) -> Result<&mut Slot> {
+    fn get_mut(&mut self, idx: u32) -> Result<&mut VMHandleTableSlot> {
         let slot = self
             .handle_index_to_table_index(idx)
             .and_then(|i| self.slots.get_mut(i));
         match slot {
-            None | Some(Slot::Free { .. }) => bail!("unknown handle index {idx}"),
+            None | Some(VMHandleTableSlot::Free { .. }) => bail!("unknown handle index {idx}"),
             Some(slot) => Ok(slot),
         }
-    }
-
-    /// Inserts a new `own` resource into this table whose type/rep are
-    /// specified by `resource`.
-    pub fn resource_own_insert(&mut self, resource: TypedResource) -> Result<u32> {
-        self.insert(Slot::ResourceOwn {
-            resource,
-            lend_count: 0,
-        })
-    }
-
-    /// Inserts a new `borrow` resource into this table whose type/rep are
-    /// specified by `resource`. The `scope` specified is used by
-    /// `CallContexts` to manage lending information.
-    pub fn resource_borrow_insert(&mut self, resource: TypedResource, scope: Scope) -> Result<u32> {
-        self.insert(Slot::ResourceBorrow {
-            resource,
-            scope,
-            lend_count: 0,
-        })
     }
 
     /// Returns the internal "rep" of the resource specified by `idx`.
@@ -216,9 +207,8 @@ impl HandleTable {
     /// resource of the appropriate type.
     pub fn resource_rep(&mut self, idx: TypedResourceIndex) -> Result<u32> {
         match self.get_mut(idx.raw_index())? {
-            Slot::ResourceOwn { resource, .. } | Slot::ResourceBorrow { resource, .. } => {
-                resource.rep(&idx)
-            }
+            VMHandleTableSlot::ResourceOwn { resource, .. }
+            | VMHandleTableSlot::ResourceBorrow { resource, .. } => resource.rep(&idx),
             _ => bail!("index is not a resource"),
         }
     }
@@ -228,22 +218,55 @@ impl HandleTable {
     ///
     /// This will increase `lend_count` for both `own` and `borrow` handles and
     /// must be paired with a `resource_undo_lend` below later on (managed by
-    /// `CallContexts`).
+    /// `CallContexts`). Each lend is also charged to `counter` until then.
     ///
     /// Upon success returns the "rep" of the resource.
-    pub fn resource_lend(&mut self, idx: TypedResourceIndex) -> Result<u32> {
+    pub fn resource_lend(
+        &mut self,
+        counter: &mut HandleCounter,
+        idx: TypedResourceIndex,
+    ) -> Result<u32> {
+        self.resource_lend_impl(idx, Some(counter))
+    }
+
+    /// Like `resource_lend`, but only validates the lend, leaving `lend_count`
+    /// and the store's handle count alone.
+    ///
+    /// For lends recorded in the `lazy_lenders` buffer, whose `lend_count`
+    /// increments and handle charges are deferred until the recording thread is
+    /// forced.
+    pub fn resource_lend_deferred(&mut self, idx: TypedResourceIndex) -> Result<u32> {
+        self.resource_lend_impl(idx, None)
+    }
+
+    /// Validates a lend of `idx`, additionally counting it when given the
+    /// store's `counter`.
+    fn resource_lend_impl(
+        &mut self,
+        idx: TypedResourceIndex,
+        counter: Option<&mut HandleCounter>,
+    ) -> Result<u32> {
         match self.get_mut(idx.raw_index())? {
-            Slot::ResourceOwn {
+            VMHandleTableSlot::ResourceOwn {
                 resource,
                 lend_count,
             }
-            | Slot::ResourceBorrow {
+            | VMHandleTableSlot::ResourceBorrow {
                 resource,
                 lend_count,
                 ..
             } => {
                 let rep = resource.rep(&idx)?;
-                *lend_count = lend_count.checked_add(1).unwrap();
+                if let Some(counter) = counter {
+                    let Some(new_lend_count) = lend_count.checked_add(1) else {
+                        bail!("cannot lend resource: too many active lends")
+                    };
+                    if counter.used >= counter.limit {
+                        bail!("cannot lend resource: store handle limit exceeded");
+                    }
+                    counter.used += 1;
+                    *lend_count = new_lend_count;
+                }
                 Ok(rep)
             }
             _ => bail!("index {} is not a resource", idx.raw_index()),
@@ -251,10 +274,16 @@ impl HandleTable {
     }
 
     /// Undoes a lending operation previously performed by `resource_lend`.
-    pub fn resource_undo_lend(&mut self, idx: TypedResourceIndex) -> Result<()> {
+    pub fn resource_undo_lend(
+        &mut self,
+        counter: &mut HandleCounter,
+        idx: TypedResourceIndex,
+    ) -> Result<()> {
         match self.get_mut(idx.raw_index())? {
-            Slot::ResourceOwn { lend_count, .. } | Slot::ResourceBorrow { lend_count, .. } => {
+            VMHandleTableSlot::ResourceOwn { lend_count, .. }
+            | VMHandleTableSlot::ResourceBorrow { lend_count, .. } => {
                 *lend_count -= 1;
+                counter.used -= 1;
                 Ok(())
             }
             _ => bail!("index {} is not a resource", idx.raw_index()),
@@ -268,7 +297,7 @@ impl HandleTable {
     /// resource of the wrong type.
     pub fn remove_resource(&mut self, idx: TypedResourceIndex) -> Result<RemovedResource> {
         let ret = match self.get_mut(idx.raw_index())? {
-            Slot::ResourceOwn {
+            VMHandleTableSlot::ResourceOwn {
                 resource,
                 lend_count,
             } => {
@@ -279,7 +308,7 @@ impl HandleTable {
                     rep: resource.rep(&idx)?,
                 }
             }
-            Slot::ResourceBorrow {
+            VMHandleTableSlot::ResourceBorrow {
                 resource,
                 scope,
                 lend_count,
@@ -297,30 +326,6 @@ impl HandleTable {
         Ok(ret)
     }
 
-    /// Inserts a readable-end stream of type `ty` and with the specified `rep`
-    /// into this table.
-    ///
-    /// Returns the table-local index of the stream.
-    pub fn stream_insert_read(&mut self, ty: TypeStreamTableIndex, rep: u32) -> Result<u32> {
-        self.insert(Slot::Stream {
-            rep,
-            ty,
-            state: TransmitLocalState::Read { done: false },
-        })
-    }
-
-    /// Inserts a writable-end stream of type `ty` and with the specified `rep`
-    /// into this table.
-    ///
-    /// Returns the table-local index of the stream.
-    pub fn stream_insert_write(&mut self, ty: TypeStreamTableIndex, rep: u32) -> Result<u32> {
-        self.insert(Slot::Stream {
-            rep,
-            ty,
-            state: TransmitLocalState::Write { done: false },
-        })
-    }
-
     /// Returns the `rep` and `state` associated with the stream pointed to by
     /// `idx`.
     ///
@@ -330,10 +335,10 @@ impl HandleTable {
         &mut self,
         expected_ty: TypeStreamTableIndex,
         idx: u32,
-    ) -> Result<(u32, &mut TransmitLocalState)> {
+    ) -> Result<(u32, &mut VMTransmitLocalState)> {
         match self.get_mut(idx)? {
-            Slot::Stream { rep, ty, state } => {
-                if *ty != expected_ty {
+            VMHandleTableSlot::Stream { rep, ty, state } => {
+                if *ty != expected_ty.as_u32() {
                     bail!("handle is a stream of a different type");
                 }
                 Ok((*rep, state))
@@ -355,16 +360,18 @@ impl HandleTable {
         idx: u32,
     ) -> Result<(u32, bool)> {
         let ret = match self.get_mut(idx)? {
-            Slot::Stream { rep, ty, state } => {
-                if *ty != expected_ty {
+            VMHandleTableSlot::Stream { rep, ty, state } => {
+                if *ty != expected_ty.as_u32() {
                     bail!("handle is a stream of a different type");
                 }
-                let is_done = match state {
-                    TransmitLocalState::Read { done } => *done,
-                    TransmitLocalState::Write { .. } => {
+                let is_done = match state.kind() {
+                    TransmitLocalStateKind::Read { done } => done,
+                    TransmitLocalStateKind::Write { .. } => {
                         bail!("handle is not a readable end of a stream")
                     }
-                    TransmitLocalState::Busy => bail!("cannot remove busy stream"),
+                    TransmitLocalStateKind::Busy | TransmitLocalStateKind::Cancelling => {
+                        bail!("cannot remove busy stream")
+                    }
                 };
                 (*rep, is_done)
             }
@@ -381,16 +388,18 @@ impl HandleTable {
         idx: u32,
     ) -> Result<u32> {
         let ret = match self.get_mut(idx)? {
-            Slot::Stream { rep, ty, state } => {
-                if *ty != expected_ty {
+            VMHandleTableSlot::Stream { rep, ty, state } => {
+                if *ty != expected_ty.as_u32() {
                     bail!("handle is a stream of a different type");
                 }
-                match state {
-                    TransmitLocalState::Write { .. } => {}
-                    TransmitLocalState::Read { .. } => {
+                match state.kind() {
+                    TransmitLocalStateKind::Write { .. } => {}
+                    TransmitLocalStateKind::Read { .. } => {
                         bail!("passed read end to `stream.drop-writable`")
                     }
-                    TransmitLocalState::Busy => bail!("cannot drop busy stream"),
+                    TransmitLocalStateKind::Busy | TransmitLocalStateKind::Cancelling => {
+                        bail!("cannot drop busy stream")
+                    }
                 }
                 *rep
             }
@@ -398,30 +407,6 @@ impl HandleTable {
         };
         self.remove(idx)?;
         Ok(ret)
-    }
-
-    /// Inserts a readable-end future of type `ty` and with the specified `rep`
-    /// into this table.
-    ///
-    /// Returns the table-local index of the future.
-    pub fn future_insert_read(&mut self, ty: TypeFutureTableIndex, rep: u32) -> Result<u32> {
-        self.insert(Slot::Future {
-            rep,
-            ty,
-            state: TransmitLocalState::Read { done: false },
-        })
-    }
-
-    /// Inserts a writable-end future of type `ty` and with the specified `rep`
-    /// into this table.
-    ///
-    /// Returns the table-local index of the future.
-    pub fn future_insert_write(&mut self, ty: TypeFutureTableIndex, rep: u32) -> Result<u32> {
-        self.insert(Slot::Future {
-            rep,
-            ty,
-            state: TransmitLocalState::Write { done: false },
-        })
     }
 
     /// Returns the `rep` and `state` associated with the future pointed to by
@@ -433,10 +418,10 @@ impl HandleTable {
         &mut self,
         expected_ty: TypeFutureTableIndex,
         idx: u32,
-    ) -> Result<(u32, &mut TransmitLocalState)> {
+    ) -> Result<(u32, &mut VMTransmitLocalState)> {
         match self.get_mut(idx)? {
-            Slot::Future { rep, ty, state } => {
-                if *ty != expected_ty {
+            VMHandleTableSlot::Future { rep, ty, state } => {
+                if *ty != expected_ty.as_u32() {
                     bail!("handle is a future of a different type");
                 }
                 Ok((*rep, state))
@@ -458,16 +443,18 @@ impl HandleTable {
         idx: u32,
     ) -> Result<(u32, bool)> {
         let ret = match self.get_mut(idx)? {
-            Slot::Future { rep, ty, state } => {
-                if *ty != expected_ty {
+            VMHandleTableSlot::Future { rep, ty, state } => {
+                if *ty != expected_ty.as_u32() {
                     bail!("handle is a future of a different type");
                 }
-                let is_done = match state {
-                    TransmitLocalState::Read { done } => *done,
-                    TransmitLocalState::Write { .. } => {
+                let is_done = match state.kind() {
+                    TransmitLocalStateKind::Read { done } => done,
+                    TransmitLocalStateKind::Write { .. } => {
                         bail!("handle is not a readable end of a future")
                     }
-                    TransmitLocalState::Busy => bail!("cannot remove busy future"),
+                    TransmitLocalStateKind::Busy | TransmitLocalStateKind::Cancelling => {
+                        bail!("cannot remove busy future")
+                    }
                 };
                 (*rep, is_done)
             }
@@ -486,16 +473,18 @@ impl HandleTable {
         idx: u32,
     ) -> Result<(u32, bool)> {
         let ret = match self.get_mut(idx)? {
-            Slot::Future { rep, ty, state } => {
-                if *ty != expected_ty {
+            VMHandleTableSlot::Future { rep, ty, state } => {
+                if *ty != expected_ty.as_u32() {
                     bail!("handle is a future of a different type");
                 }
-                let is_done = match state {
-                    TransmitLocalState::Write { done } => *done,
-                    TransmitLocalState::Read { .. } => {
+                let is_done = match state.kind() {
+                    TransmitLocalStateKind::Write { done } => done,
+                    TransmitLocalStateKind::Read { .. } => {
                         bail!("passed read end to `future.drop-writable`")
                     }
-                    TransmitLocalState::Busy => bail!("cannot drop busy future"),
+                    TransmitLocalStateKind::Busy | TransmitLocalStateKind::Cancelling => {
+                        bail!("cannot drop busy future")
+                    }
                 };
                 (*rep, is_done)
             }
@@ -505,16 +494,10 @@ impl HandleTable {
         Ok(ret)
     }
 
-    /// Inserts the error-context `rep` into this table, returning the index it
-    /// now resides at.
-    pub fn error_context_insert(&mut self, rep: u32) -> Result<u32> {
-        self.insert(Slot::ErrorContext { rep })
-    }
-
     /// Returns the `rep` of an error-context pointed to by `idx`.
     pub fn error_context_rep(&mut self, idx: u32) -> Result<u32> {
         match self.get_mut(idx)? {
-            Slot::ErrorContext { rep } => Ok(*rep),
+            VMHandleTableSlot::ErrorContext { rep } => Ok(*rep),
             _ => bail!("handle is not an error-context"),
         }
     }
@@ -524,29 +507,19 @@ impl HandleTable {
     /// Returns the internal `rep`.
     pub fn error_context_drop(&mut self, idx: u32) -> Result<u32> {
         let rep = match self.get_mut(idx)? {
-            Slot::ErrorContext { rep } => *rep,
+            VMHandleTableSlot::ErrorContext { rep } => *rep,
             _ => bail!("handle is not an error-context"),
         };
         self.remove(idx)?;
         Ok(rep)
     }
 
-    /// Inserts `rep` as a guest subtask into this table.
-    pub fn subtask_insert_guest(&mut self, rep: u32) -> Result<u32> {
-        self.insert(Slot::GuestTask { rep })
-    }
-
-    /// Inserts `rep` as a host subtask into this table.
-    pub fn subtask_insert_host(&mut self, rep: u32) -> Result<u32> {
-        self.insert(Slot::HostTask { rep })
-    }
-
     /// Returns the `rep` of the subtask at `idx` as well as if it's a host
     /// task or not.
     pub fn subtask_rep(&mut self, idx: u32) -> Result<(u32, bool)> {
         match self.get_mut(idx)? {
-            Slot::GuestTask { rep } => Ok((*rep, false)),
-            Slot::HostTask { rep } => Ok((*rep, true)),
+            VMHandleTableSlot::GuestTask { rep } => Ok((*rep, false)),
+            VMHandleTableSlot::HostTask { rep } => Ok((*rep, true)),
             _ => bail!("handle is not a subtask"),
         }
     }
@@ -554,23 +527,18 @@ impl HandleTable {
     /// Removes the subtask set at `idx`, returning its `rep`.
     pub fn subtask_remove(&mut self, idx: u32) -> Result<(u32, bool)> {
         let ret = match self.get_mut(idx)? {
-            Slot::GuestTask { rep } => (*rep, false),
-            Slot::HostTask { rep } => (*rep, true),
+            VMHandleTableSlot::GuestTask { rep } => (*rep, false),
+            VMHandleTableSlot::HostTask { rep } => (*rep, true),
             _ => bail!("handle is not a subtask"),
         };
         self.remove(idx)?;
         Ok(ret)
     }
 
-    /// Inserts `rep` as a waitable set into this table.
-    pub fn waitable_set_insert(&mut self, rep: u32) -> Result<u32> {
-        self.insert(Slot::WaitableSet { rep })
-    }
-
     /// Returns the `rep` of an waitable-set pointed to by `idx`.
     pub fn waitable_set_rep(&mut self, idx: u32) -> Result<u32> {
         match self.get_mut(idx)? {
-            Slot::WaitableSet { rep, .. } => Ok(*rep),
+            VMHandleTableSlot::WaitableSet { rep, .. } => Ok(*rep),
             _ => bail!("handle is not an waitable-set"),
         }
     }
@@ -578,7 +546,7 @@ impl HandleTable {
     /// Removes the waitable set at `idx`, returning its `rep`.
     pub fn waitable_set_remove(&mut self, idx: u32) -> Result<u32> {
         let ret = match self.get_mut(idx)? {
-            Slot::WaitableSet { rep } => *rep,
+            VMHandleTableSlot::WaitableSet { rep } => *rep,
             _ => bail!("handle is not a waitable-set"),
         };
         self.remove(idx)?;
@@ -589,15 +557,156 @@ impl HandleTable {
     /// kind of waitable it is.
     pub fn waitable_rep(&mut self, idx: u32) -> Result<(u32, Waitable)> {
         match self.get_mut(idx)? {
-            Slot::GuestTask { rep } => Ok((*rep, Waitable::Subtask { is_host: false })),
-            Slot::HostTask { rep } => Ok((*rep, Waitable::Subtask { is_host: true })),
-            Slot::Future { rep, .. } => Ok((*rep, Waitable::Future)),
-            Slot::Stream { rep, .. } => Ok((*rep, Waitable::Stream)),
+            VMHandleTableSlot::GuestTask { rep } => {
+                Ok((*rep, Waitable::Subtask { is_host: false }))
+            }
+            VMHandleTableSlot::HostTask { rep } => Ok((*rep, Waitable::Subtask { is_host: true })),
+            VMHandleTableSlot::Future { rep, .. } => Ok((*rep, Waitable::Future)),
+            VMHandleTableSlot::Stream { rep, .. } => Ok((*rep, Waitable::Stream)),
             _ => bail!("handle is not a waitable"),
         }
     }
 }
 
+/// An in-progress insertion into a `HandleTable`, created by
+/// `HandleTable::insert` or `HandleTable::insert_unpublished`.
+///
+/// Keeps the copy of the table's slots pointer that compiled code reads, if
+/// any, up to date as the table grows.
+#[must_use]
+pub struct HandleTableInsertion<'a> {
+    table: &'a mut HandleTable,
+    counter: &'a mut HandleCounter,
+    /// `None` when compiled code never reads `table`.
+    vm_table: Option<&'a mut VMHandleTable>,
+}
+
+impl HandleTableInsertion<'_> {
+    fn insert(&mut self, slot: VMHandleTableSlot) -> Result<u32> {
+        let table = &mut *self.table;
+        let next = table.next;
+
+        // The component model reserves index 0 as never allocatable so add one
+        // to the table index to start the numbering at 1 instead. Also note
+        // that the component model places an upper-limit per-table on the
+        // maximum allowed index.
+        //
+        // First check to make sure the returned handle is in-bounds, then do
+        // the actual allocation below.
+        if next + 1 >= MAX_HANDLE {
+            bail!("cannot allocate another handle: index overflow");
+        }
+
+        // Growing the table is charged to the store-wide cap; `MAX_HANDLE`
+        // alone scales with the guest-controlled instance count. Reusing a
+        // free slot was already charged when it was allocated. See
+        // `HandleCounter`.
+        if next as usize == table.slots.len() {
+            if self.counter.used >= self.counter.limit {
+                bail!("cannot allocate another handle: store handle limit exceeded");
+            }
+            table.slots.push(VMHandleTableSlot::Free {
+                next: next.checked_add(1).unwrap(),
+            })?;
+            self.counter.used += 1;
+            if let Some(vm_table) = &mut self.vm_table {
+                **vm_table = table.vmhandletable();
+            }
+        }
+        table.next = match mem::replace(&mut table.slots[next as usize], slot) {
+            VMHandleTableSlot::Free { next } => next,
+            _ => unreachable!(),
+        };
+
+        Ok(next + 1)
+    }
+
+    /// Inserts a new `own` resource whose type/rep are specified by
+    /// `resource`.
+    pub fn resource_own(&mut self, resource: VMTypedResource) -> Result<u32> {
+        self.insert(VMHandleTableSlot::ResourceOwn {
+            resource,
+            lend_count: 0,
+        })
+    }
+
+    /// Inserts a new `borrow` resource whose type/rep are specified by
+    /// `resource`. The `scope` specified is used by `CallContexts` to manage
+    /// lending information.
+    pub fn resource_borrow(&mut self, resource: VMTypedResource, scope: VMScope) -> Result<u32> {
+        self.insert(VMHandleTableSlot::ResourceBorrow {
+            resource,
+            scope,
+            lend_count: 0,
+        })
+    }
+
+    /// Inserts a readable-end stream of type `ty` and with the specified `rep`.
+    ///
+    /// Returns the table-local index of the stream.
+    pub fn stream_read(&mut self, ty: TypeStreamTableIndex, rep: u32) -> Result<u32> {
+        self.insert(VMHandleTableSlot::Stream {
+            rep,
+            ty: ty.as_u32(),
+            state: VMTransmitLocalState::read(false),
+        })
+    }
+
+    /// Inserts a writable-end stream of type `ty` and with the specified `rep`.
+    ///
+    /// Returns the table-local index of the stream.
+    pub fn stream_write(&mut self, ty: TypeStreamTableIndex, rep: u32) -> Result<u32> {
+        self.insert(VMHandleTableSlot::Stream {
+            rep,
+            ty: ty.as_u32(),
+            state: VMTransmitLocalState::write(false),
+        })
+    }
+
+    /// Inserts a readable-end future of type `ty` and with the specified `rep`.
+    ///
+    /// Returns the table-local index of the future.
+    pub fn future_read(&mut self, ty: TypeFutureTableIndex, rep: u32) -> Result<u32> {
+        self.insert(VMHandleTableSlot::Future {
+            rep,
+            ty: ty.as_u32(),
+            state: VMTransmitLocalState::read(false),
+        })
+    }
+
+    /// Inserts a writable-end future of type `ty` and with the specified `rep`.
+    ///
+    /// Returns the table-local index of the future.
+    pub fn future_write(&mut self, ty: TypeFutureTableIndex, rep: u32) -> Result<u32> {
+        self.insert(VMHandleTableSlot::Future {
+            rep,
+            ty: ty.as_u32(),
+            state: VMTransmitLocalState::write(false),
+        })
+    }
+
+    /// Inserts the error-context `rep`, returning the index it now resides at.
+    pub fn error_context(&mut self, rep: u32) -> Result<u32> {
+        self.insert(VMHandleTableSlot::ErrorContext { rep })
+    }
+
+    /// Inserts `rep` as a guest subtask.
+    pub fn subtask_guest(&mut self, rep: u32) -> Result<u32> {
+        self.insert(VMHandleTableSlot::GuestTask { rep })
+    }
+
+    /// Inserts `rep` as a host subtask.
+    pub fn subtask_host(&mut self, rep: u32) -> Result<u32> {
+        self.insert(VMHandleTableSlot::HostTask { rep })
+    }
+
+    /// Inserts `rep` as a waitable set.
+    pub fn waitable_set(&mut self, rep: u32) -> Result<u32> {
+        self.insert(VMHandleTableSlot::WaitableSet { rep })
+    }
+}
+
+/// A table of guest threads, which compiled code never reads.
 #[derive(Default)]
 #[cfg(feature = "component-model-async")]
 pub struct ThreadHandleTable(HandleTable);
@@ -606,14 +715,15 @@ pub struct ThreadHandleTable(HandleTable);
 impl ThreadHandleTable {
     /// Inserts the guest thread `rep` into this table, returning the index it
     /// now resides at.
-    pub fn guest_thread_insert(&mut self, rep: u32) -> Result<u32> {
-        self.0.insert(Slot::GuestThread { rep })
+    pub fn guest_thread_insert(&mut self, counter: &mut HandleCounter, rep: u32) -> Result<u32> {
+        // SAFETY: a `ThreadHandleTable` is never published to compiled code.
+        unsafe { self.0.insert_unpublished(counter) }.insert(VMHandleTableSlot::GuestThread { rep })
     }
 
     /// Returns the `rep` of a guest thread pointed to by `idx`.
     pub fn guest_thread_rep(&mut self, idx: u32) -> Result<u32> {
         match self.0.get_mut(idx)? {
-            Slot::GuestThread { rep } => Ok(*rep),
+            VMHandleTableSlot::GuestThread { rep } => Ok(*rep),
             _ => bail!("handle is not a guest thread"),
         }
     }
@@ -623,7 +733,7 @@ impl ThreadHandleTable {
     /// Returns the internal `rep`.
     pub fn guest_thread_remove(&mut self, idx: u32) -> Result<u32> {
         let rep = match self.0.get_mut(idx)? {
-            Slot::GuestThread { rep } => *rep,
+            VMHandleTableSlot::GuestThread { rep } => *rep,
             _ => bail!("handle is not a guest thread"),
         };
         self.0.remove(idx)?;

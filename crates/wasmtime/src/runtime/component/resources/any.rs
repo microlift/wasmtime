@@ -16,7 +16,7 @@ use crate::component::resources::{HostResourceIndex, HostResourceTables};
 use crate::component::{ComponentType, Lift, Lower, Resource, ResourceDynamic, ResourceType};
 use crate::prelude::*;
 use crate::runtime::vm::{UncaughtException, ValRaw};
-use crate::{AsContextMut, StoreContextMut, Trap};
+use crate::{AsContextMut, StoreContextMut};
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use wasmtime_environ::component::{CanonicalAbiInfo, InterfaceType};
@@ -72,6 +72,15 @@ enum ResourceAnyIndex {
 /// Borrows lifted from a component have host table state and must be dropped.
 /// Synthetic borrows converted from [`Resource::new_borrow`] have no host table
 /// state; calling `resource_drop` on one is harmless but unnecessary.
+///
+/// Note that special care should be taken when handling `ResourceAny` in async
+/// functions. In this scenario an async host function can be cancelled
+/// (dropped) at any time and if `ResourceAny` isn't destroyed then what it's
+/// referring to can leak within the store. If a `ResourceAny` is a borrow
+/// internally then failing to drop it, even on cancellation, will lead to a
+/// trap being raised and poisoning the store.
+///
+/// [`LinkerInstance::func_wrap_concurrent`]: crate::component::LinkerInstance::func_wrap_concurrent
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub struct ResourceAny {
     idx: ResourceAnyIndex,
@@ -119,6 +128,35 @@ impl ResourceAny {
         store: impl AsContextMut,
     ) -> Result<Self> {
         resource.try_into_resource_any(store)
+    }
+
+    /// Creates a new owned resource of type `ty` with the `rep` specified.
+    ///
+    /// Unlike `try_from_resource`, which derives the resource type from a Rust
+    /// type parameter, this takes the type dynamically. It is used to
+    /// synthesize a handle whose type is only known at runtime, such as a
+    /// default value for an `own` result; see
+    /// `Linker::define_unknown_imports_as_default_values`.
+    ///
+    /// No destructor is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `ty` is not host-defined. A guest resource's
+    /// representation belongs to the guest that defines it, so the host
+    /// cannot conjure an instance of one.
+    pub(crate) fn new_own_dynamic(
+        ty: ResourceType,
+        rep: u32,
+        mut store: impl AsContextMut,
+    ) -> Result<Self> {
+        if !ty.is_host_defined() {
+            bail!("cannot synthesize a resource of a non-host-defined type");
+        }
+        let store = store.as_context_mut();
+        let idx =
+            HostResourceTables::new_host(store.0)?.host_resource_lower_own(rep, None, None)?;
+        Ok(ResourceAny::new(idx, ty, true))
     }
 
     /// Attempts to convert this value into a statically typed, host-defined
@@ -229,10 +267,30 @@ impl ResourceAny {
     /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
     /// memory allocation fails. See the `OutOfMemory` type's documentation for
     /// details on Wasmtime's out-of-memory handling.
+    ///
+    /// This will also return an error if called recursively from within e.g. a
+    /// `call_async` invocation.
     pub fn resource_drop(self, mut store: impl AsContextMut) -> Result<()> {
         let mut store = store.as_context_mut();
         store.0.validate_sync_call()?;
         self.resource_drop_impl(&mut store)
+    }
+
+    /// Drops this resource without the `validate_sync_call` check that the
+    /// public [`ResourceAny::resource_drop`] performs.
+    ///
+    /// This is for dropping handles that are already owned by the host while it
+    /// is servicing a guest call, such as the parameters handed to an unknown
+    /// import stubbed by
+    /// [`Linker::define_unknown_imports_as_default_values`](crate::component::Linker::define_unknown_imports_as_default_values).
+    /// Such a stub always runs on a fiber, where `validate_sync_call` would
+    /// reject the public entry point even though the drop itself is the same
+    /// bookkeeping the runtime does whenever a guest drops a handle mid-call.
+    pub(crate) fn resource_drop_in_guest_call<T: 'static>(
+        self,
+        store: &mut StoreContextMut<'_, T>,
+    ) -> Result<()> {
+        self.resource_drop_impl(store)
     }
 
     /// Same as [`ResourceAny::resource_drop`] except for use with async stores
@@ -246,6 +304,18 @@ impl ResourceAny {
     #[cfg(feature = "async")]
     pub async fn resource_drop_async(self, mut store: impl AsContextMut<Data: Send>) -> Result<()> {
         let mut store = store.as_context_mut();
+
+        // Use the event loop if concurrency support is enabled to handle thread
+        // switches, for example, if wasm is run.
+        #[cfg(feature = "component-model-async")]
+        if store.0.concurrency_support() {
+            return store
+                .run_concurrent_trap_on_idle(async |store| {
+                    self.resource_drop_concurrent(store).await
+                })
+                .await?;
+        }
+
         store
             .on_fiber(|store| self.resource_drop_impl(store))
             .await?
@@ -307,10 +377,6 @@ impl ResourceAny {
 
             _ => unreachable!(),
         };
-
-        if slot.instance.is_some() && !store.0.may_enter() {
-            bail!(Trap::CannotEnterComponent);
-        }
 
         let dtor = match slot.dtor {
             Some(dtor) => dtor.as_non_null(),

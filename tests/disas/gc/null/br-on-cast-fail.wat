@@ -21,12 +21,12 @@
 ;;     region1 = 160 ""
 ;;     region2 = 196 ""
 ;;     region3 = 206 ""
-;;     region4 = 239 ""
+;;     region4 = 77 ""
 ;;     region5 = 130 ""
-;;     region6 = 6 ""
-;;     region7 = 134 ""
-;;     region8 = 25 ""
-;;     region9 = 68 ""
+;;     region6 = 134 ""
+;;     region7 = 87 ""
+;;     region8 = 42 ""
+;;     region9 = 174 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
@@ -41,7 +41,7 @@
 ;;                                 block3:
 ;; @002e                               v7 = iconst.i32 1
 ;; @002e                               v8 = band.i32 v2, v7  ; v7 = 1
-;;                                     v38 = iconst.i32 0
+;; @002e                               v38 = iconst.i32 0
 ;; @002e                               brif v8, block5(v38), block4  ; v38 = 0
 ;;
 ;;                                 block4:
@@ -53,7 +53,7 @@
 ;; @002e                               v17 = iconst.i32 -1342177280
 ;; @002e                               v18 = band v16, v17  ; v17 = -1342177280
 ;; @002e                               v19 = icmp eq v18, v17  ; v17 = -1342177280
-;;                                     v39 = iconst.i32 0
+;; @002e                               v39 = iconst.i32 0
 ;; @002e                               brif v19, block6, block5(v39)  ; v39 = 0
 ;;
 ;;                                 block6:

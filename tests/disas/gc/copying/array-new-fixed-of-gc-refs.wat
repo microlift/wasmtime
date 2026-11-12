@@ -15,14 +15,14 @@
 ;;     region0 = 123 ""
 ;;     region1 = 160 ""
 ;;     region2 = 65 ""
-;;     region3 = 177 ""
-;;     region4 = 98 ""
+;;     region3 = 210 ""
+;;     region4 = 115 ""
 ;;     region5 = 130 ""
-;;     region6 = 6 ""
+;;     region6 = 134 ""
 ;;     region7 = 196 ""
-;;     region8 = 239 ""
-;;     region9 = 134 ""
-;;     region10 = 90 ""
+;;     region8 = 77 ""
+;;     region9 = 87 ""
+;;     region10 = 175 ""
 ;;     region11 = 108 ""
 ;;     region12 = 206 ""
 ;;     region13 = 5 ""
@@ -33,7 +33,7 @@
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
 ;;     sig0 = (i64 vmctx, i32, i32, i32, i32) -> i32 tail
-;;     fn0 = colocated u805306368:24 sig0
+;;     fn0 = colocated u805306368:23 sig0
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32, v3: i32, v4: i32):
@@ -57,15 +57,15 @@
 ;;                                     v231 = iconst.i32 32
 ;;                                     v165 = iadd.i32 v15, v231  ; v231 = 32
 ;; @0025                               store notrap aligned region3 v165, v14
-;;                                     v232 = iconst.i32 -1476394994
-;;                                     v233 = load.i64 notrap aligned readonly can_move region0 v0+8
-;;                                     v234 = load.i64 notrap aligned readonly can_move region7 v233+32
+;; @0025                               v232 = iconst.i32 -1476394994
+;; @0025                               v233 = load.i64 notrap aligned readonly can_move region0 v0+8
+;; @0025                               v234 = load.i64 notrap aligned readonly can_move region7 v233+32
 ;; @0025                               v39 = iadd v234, v22
 ;; @0025                               store user2 region8 v232, v39  ; v232 = -1476394994
-;;                                     v235 = load.i64 notrap aligned readonly can_move region5 v0+40
-;;                                     v236 = load.i32 notrap aligned readonly can_move region6 v235
+;; @0025                               v235 = load.i64 notrap aligned readonly can_move region5 v0+40
+;; @0025                               v236 = load.i32 notrap aligned readonly can_move region6 v235
 ;; @0025                               store user2 region9 v236, v39+4
-;;                                     v237 = iconst.i64 32
+;; @0025                               v237 = iconst.i64 32
 ;; @0025                               istore32 user2 region10 v237, v39+8  ; v237 = 32
 ;; @0025                               jump block4(v15, v39)
 ;;
@@ -88,8 +88,8 @@
 ;; @0025                               v46 = iadd v44, v45  ; v45 = 16
 ;; @0025                               store user2 region11 v5, v46  ; v5 = 3
 ;; @0025                               trapz v43, user16
-;;                                     v238 = load.i64 notrap aligned readonly can_move region0 v0+8
-;;                                     v239 = load.i64 notrap aligned readonly can_move region7 v238+32
+;; @0025                               v238 = load.i64 notrap aligned readonly can_move region0 v0+8
+;; @0025                               v239 = load.i64 notrap aligned readonly can_move region7 v238+32
 ;; @0025                               v48 = uextend.i64 v43
 ;; @0025                               v51 = iadd v239, v48
 ;; @0025                               v53 = iadd v51, v45  ; v45 = 16
@@ -98,8 +98,8 @@
 ;; @0025                               v57 = uextend.i64 v54
 ;;                                     v142 = iconst.i64 2
 ;;                                     v172 = ishl v57, v142  ; v142 = 2
-;;                                     v240 = iconst.i64 32
-;;                                     v241 = ushr v172, v240  ; v240 = 32
+;; @0025                               v240 = iconst.i64 32
+;; @0025                               v241 = ushr v172, v240  ; v240 = 32
 ;; @0025                               trapnz v241, user2
 ;;                                     v179 = iconst.i32 2
 ;;                                     v180 = ishl v54, v179  ; v179 = 2

@@ -168,7 +168,10 @@ impl Val {
             Val::F32(_) => ValType::F32,
             Val::F64(_) => ValType::F64,
             Val::V128(_) => ValType::V128,
-            Val::ExternRef(Some(_)) => ValType::EXTERNREF,
+            Val::ExternRef(Some(e)) => {
+                e.try_gc_ref(store)?;
+                ValType::Ref(RefType::new(false, HeapType::Extern))
+            }
             Val::ExternRef(None) => ValType::NULLEXTERNREF,
             Val::FuncRef(None) => ValType::NULLFUNCREF,
             Val::FuncRef(Some(f)) => ValType::Ref(RefType::new(
@@ -178,7 +181,10 @@ impl Val {
             Val::AnyRef(None) => ValType::NULLREF,
             Val::AnyRef(Some(a)) => ValType::Ref(RefType::new(false, a._ty(store)?)),
             Val::ExnRef(None) => ValType::NULLEXNREF,
-            Val::ExnRef(Some(e)) => ValType::Ref(RefType::new(false, e._ty(store)?.into())),
+            Val::ExnRef(Some(e)) => {
+                e.try_gc_ref(store)?;
+                ValType::Ref(RefType::new(false, HeapType::Exn))
+            }
             Val::ContRef(_) => {
                 // TODO(#10248): Return proper continuation reference type when available
                 return Err(crate::format_err!(
@@ -345,9 +351,7 @@ impl Val {
                         AnyRef::_from_raw(store, raw.get_anyref()).into()
                     }
 
-                    HeapType::Exn | HeapType::ConcreteExn(_) => {
-                        ExnRef::_from_raw(store, raw.get_exnref()).into()
-                    }
+                    HeapType::Exn => ExnRef::_from_raw(store, raw.get_exnref()).into(),
                     HeapType::NoExn => Ref::Exn(None),
 
                     HeapType::None => Ref::Any(None),
@@ -1039,7 +1043,10 @@ impl Ref {
             // `HeapType::Func`.
             match self {
                 Ref::Extern(None) => HeapType::NoExtern,
-                Ref::Extern(Some(_)) => HeapType::Extern,
+                Ref::Extern(Some(e)) => {
+                    e.try_gc_ref(store)?;
+                    HeapType::Extern
+                }
 
                 Ref::Func(None) => HeapType::NoFunc,
                 Ref::Func(Some(f)) => HeapType::ConcreteFunc(f.load_ty(store)),
@@ -1048,7 +1055,10 @@ impl Ref {
                 Ref::Any(Some(a)) => a._ty(store)?,
 
                 Ref::Exn(None) => HeapType::NoExn,
-                Ref::Exn(Some(e)) => e._ty(store)?.into(),
+                Ref::Exn(Some(e)) => {
+                    e.try_gc_ref(store)?;
+                    HeapType::Exn
+                }
             },
         ))
     }
@@ -1071,7 +1081,11 @@ impl Ref {
             return Ok(false);
         }
         Ok(match (self, ty.heap_type()) {
-            (Ref::Extern(_), HeapType::Extern) => true,
+            (Ref::Extern(Some(e)), HeapType::Extern) => {
+                e.try_gc_ref(store)?;
+                true
+            }
+            (Ref::Extern(None), HeapType::Extern) => true,
             (Ref::Extern(None), HeapType::NoExtern) => true,
             (Ref::Extern(_), _) => false,
 
@@ -1080,7 +1094,11 @@ impl Ref {
             (Ref::Func(Some(f)), HeapType::ConcreteFunc(func_ty)) => f._matches_ty(store, func_ty),
             (Ref::Func(_), _) => false,
 
-            (Ref::Any(_), HeapType::Any) => true,
+            (Ref::Any(Some(a)), HeapType::Any) => {
+                a.try_gc_ref(store)?;
+                true
+            }
+            (Ref::Any(None), HeapType::Any) => true,
             (Ref::Any(Some(a)), HeapType::I31) => a._is_i31(store)?,
             (Ref::Any(Some(a)), HeapType::Struct) => a._is_struct(store)?,
             (Ref::Any(Some(a)), HeapType::ConcreteStruct(_ty)) => match a._as_struct(store)? {
@@ -1105,11 +1123,12 @@ impl Ref {
             ) => true,
             (Ref::Any(_), _) => false,
 
-            (Ref::Exn(_), HeapType::Exn) => true,
-            (Ref::Exn(None), HeapType::NoExn | HeapType::ConcreteExn(_)) => true,
-            (Ref::Exn(Some(e)), HeapType::ConcreteExn(_)) => {
-                e._matches_ty(store, &ty.heap_type())?
+            (Ref::Exn(Some(e)), HeapType::Exn) => {
+                e.try_gc_ref(store)?;
+                true
             }
+            (Ref::Exn(None), HeapType::Exn) => true,
+            (Ref::Exn(None), HeapType::NoExn) => true,
             (Ref::Exn(_), _) => false,
         })
     }

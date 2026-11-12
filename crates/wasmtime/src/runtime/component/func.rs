@@ -66,12 +66,9 @@ impl Func {
         instance: Instance,
         index: ExportIndex,
     ) -> Func {
-        let def = {
-            let vminstance = instance.id().get(store);
-            let (_ty, def, _options) = vminstance.component().export_lifted_function(index);
-            def.clone()
-        };
-        let unsafe_func_ref = match instance.lookup_vmdef(store, &def) {
+        let (component, store) = instance.component_and_store_mut(store);
+        let (_ty, def, _options) = component.export_lifted_function(index);
+        let unsafe_func_ref = match instance.lookup_vmdef(store, def) {
             Export::Function(f) => f.vm_func_ref(store),
             _ => unreachable!(),
         }
@@ -247,6 +244,9 @@ impl Func {
     /// * The function calls a host function which returns an error
     /// * The `store` used requires the use of [`Func::call_async`] instead. See
     ///   [store documentation](crate#async) for more information.
+    /// * The call is recursive from within e.g. a `call_async` invocation.
+    /// * If the function is async-typed or async-lifted, in which case either
+    ///   [`Self::call_async`] or [`Self::call_concurrent`] must be used.
     ///
     /// See [`TypedFunc::call`] for more information in addition to
     /// [`wasmtime::Func::call`](crate::Func::call).
@@ -292,10 +292,9 @@ impl Func {
 
         #[cfg(feature = "component-model-async")]
         if store.0.concurrency_support() {
-            let call = self.start_call_concurrent(&mut store, params, results)?;
             return store
                 .run_concurrent_trap_on_idle(async |store| {
-                    self.finish_call_concurrent(store, call).await
+                    self.call_concurrent(store, params, results).await
                 })
                 .await?;
         }
@@ -341,10 +340,10 @@ impl Func {
 
         self.check_params_results(store.as_context_mut(), params, results)?;
 
-        if self.abi_async(store.0) {
-            unreachable!(
-                "async-lifted exports should have failed validation \
-                 when `component-model-async` feature disabled"
+        if self.is_async(store.0) {
+            bail!(
+                "cannot synchronously call an async function; \
+                 use `call_async` or `call_concurrent` instead"
             );
         }
 
@@ -399,11 +398,13 @@ impl Func {
         self.unsafe_func_ref.as_non_null()
     }
 
-    pub(crate) fn abi_async(&self, store: &StoreOpaque) -> bool {
+    /// Returns whether this function is async-typed or async-lifted, either of
+    /// which means it can't be called synchronously.
+    pub(crate) fn is_async(&self, store: &StoreOpaque) -> bool {
         let instance = self.instance.id().get(store);
         let component = instance.component();
-        let (_ty, _def, options) = component.export_lifted_function(self.index);
-        component.env_component().options[options].async_
+        let (ty, _def, options) = component.export_lifted_function(self.index);
+        component.types()[ty].async_ || component.env_component().options[options].async_
     }
 
     pub(crate) fn abi_info<'a>(
@@ -465,10 +466,6 @@ impl Func {
         let instance = self.instance.runtime_instance(raw_options.instance);
         let async_ = raw_options.async_;
 
-        if !store.0.may_enter() {
-            bail!(crate::Trap::CannotEnterComponent);
-        }
-
         store.0.enter_guest_sync_call(async_, instance)?;
 
         #[repr(C)]
@@ -498,7 +495,6 @@ impl Func {
             self.instance,
             store.as_context_mut(),
             options_idx,
-            flags,
             ty,
             |cx, ty| lower(cx, ty, map_maybe_uninit!(space.params)),
         )?;
@@ -681,21 +677,12 @@ impl Func {
         instance: Instance,
         mut store: StoreContextMut<T>,
         options: OptionsIndex,
-        mut flags: InstanceFlags,
         ty: TypeFuncIndex,
         lower: impl FnOnce(&mut LowerContext<T>, InterfaceType) -> Result<()>,
     ) -> Result<()> {
-        // Perform the actual lowering, where while this is running the
-        // component is forbidden from calling imports.
-        unsafe {
-            debug_assert!(flags.may_leave());
-            flags.set_may_leave(false);
-        }
         let mut cx = LowerContext::new(store.as_context_mut(), options, instance);
         let param_ty = InterfaceType::Tuple(cx.types[ty].params);
-        let result = lower(&mut cx, param_ty);
-        unsafe { flags.set_may_leave(true) };
-        result
+        lower(&mut cx, param_ty)
     }
 
     /// Creates a `LiftContext` using the provided configuration values and runs

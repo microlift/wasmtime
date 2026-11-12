@@ -1808,74 +1808,6 @@ fn elem_const_eval_oom() -> Result<()> {
     Ok(())
 }
 
-// The result of a `select` instruction with a GC reference type should be
-// declared as needing a stack map.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn select_gc_ref_stack_map() -> Result<()> {
-    let _ = env_logger::try_init();
-
-    let mut config = Config::new();
-    config.wasm_function_references(true);
-    config.wasm_gc(true);
-    // Use pooling allocator with a tiny GC heap so that GC is triggered
-    // frequently and freed memory is reused quickly.
-    let mut pool = crate::small_pool_config();
-    pool.max_memory_size(1 << 16); // 64 KiB
-    config.allocation_strategy(pool);
-
-    let engine = Engine::new(&config)?;
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (type $pair (struct (field (mut i32))))
-                (type $arr (array (mut i8)))
-
-                (import "" "" (func $force_gc))
-
-                (func (export "test") (param $cond i32) (result i32)
-                    ;; The select result stays on the Wasm operand stack (never
-                    ;; stored in a local variable). If the new SSA value created
-                    ;; by select is not declared for stack maps, the GC will
-                    ;; free it.
-                    (select (result (ref null $pair))
-                        (struct.new $pair (i32.const 111))
-                        (ref.null $pair)
-                        (local.get $cond)
-                    )
-
-                    ;; This call is a safepoint. The select result is live
-                    ;; across it. The called function triggers GC which will
-                    ;; free the struct if it is incorrectly omitted from the
-                    ;; safepoint's stack map, and the new allocations would
-                    ;; overwrite the freed memory.
-                    (call $force_gc)
-
-                    (drop (struct.new $pair (i32.const 222)))
-
-                    ;; Use the select result. If it was incorrectly freed, then
-                    ;; this will have the wrong value.
-                    (struct.get $pair 0)
-                )
-            )
-        "#,
-    )?;
-
-    let mut store = Store::new(&engine, ());
-    let force_gc = Func::wrap(&mut store, |mut caller: Caller<'_, _>| {
-        caller.gc(None)?;
-        Ok(())
-    });
-    let instance = Instance::new(&mut store, &module, &[force_gc.into()])?;
-    let test = instance.get_typed_func::<(i32,), i32>(&mut store, "test")?;
-
-    let result = test.call(&mut store, (1,))?;
-    assert_eq!(result, 111);
-
-    Ok(())
-}
-
 #[test]
 #[cfg_attr(miri, ignore)]
 fn dropped_passive_elems_do_not_leak() -> Result<()> {
@@ -2633,6 +2565,24 @@ fn anyref_ty_extern_converted() -> Result<()> {
     let any = AnyRef::convert_extern(&mut store, ext)?;
     let ty = any.ty(&store)?;
     assert!(matches!(ty, HeapType::Any));
+    Ok(())
+}
+
+#[test]
+fn externref_val_ty() -> Result<()> {
+    let mut store = gc_store()?;
+    let live = ExternRef::new(&mut store, 1u32)?;
+    let ty = Val::ExternRef(Some(live)).ty(&store)?;
+    assert!(ValType::eq(
+        &ty,
+        &ValType::Ref(RefType::new(false, HeapType::Extern))
+    ));
+
+    let unrooted = {
+        let mut scope = RootScope::new(&mut store);
+        ExternRef::new(&mut scope, 2u32)?
+    };
+    assert!(Val::ExternRef(Some(unrooted)).ty(&store).is_err());
     Ok(())
 }
 

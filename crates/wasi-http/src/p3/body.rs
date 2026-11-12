@@ -1,6 +1,7 @@
+use crate::field_map::remove_forbidden;
 use crate::p3::bindings::http::types::{ErrorCode, Trailers};
 use crate::p3::helpers::FutureReaderExt;
-use crate::{Error, FieldMap, WasiHttpCtxView};
+use crate::{Error, FieldMap, ForbiddenHeaderFilter, WasiHttpCtxView};
 use bytes::Bytes;
 use core::iter;
 use core::num::NonZeroUsize;
@@ -240,7 +241,7 @@ impl<D> StreamConsumer<D> for LimitedGuestBodyConsumer {
     ) -> Poll<wasmtime::Result<StreamResult>> {
         debug_assert!(!self.closed);
         let mut src = src.as_direct(store);
-        let buf = src.remaining();
+        let buf = src.remaining()?;
         let n = buf.len().min(self.max_chunk_size);
         let buf = &buf[..n];
 
@@ -303,7 +304,7 @@ impl<D> StreamConsumer<D> for UnlimitedGuestBodyConsumer {
         match self.contents_tx.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
                 let mut src = src.as_direct(store);
-                let buf = src.remaining();
+                let buf = src.remaining()?;
                 let n = buf.len().min(self.max_chunk_size);
                 let buf = Bytes::copy_from_slice(&buf[..n]);
                 match self.contents_tx.send_item(Ok(buf)) {
@@ -460,7 +461,10 @@ impl http_body::Body for GuestBody {
             )))),
             Ok(Ok(None)) => Poll::Ready(None),
             Ok(Err(err)) => Poll::Ready(Some(Err(err.into()))),
-            Err(..) => Poll::Ready(None),
+            // The sender was dropped without a result, e.g. because the guest
+            // trapped or the store was dropped. Treat this as an incomplete
+            // body.
+            Err(..) => Poll::Ready(Some(Err(Error::HttpProtocolError))),
         }
     }
 
@@ -529,7 +533,7 @@ where
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let res = 'result: {
-            let cap = match dst.remaining(&mut store).map(NonZeroUsize::new) {
+            let cap = match dst.remaining(&mut store)?.map(NonZeroUsize::new) {
                 Some(Some(cap)) => Some(cap),
                 Some(None) => {
                     // On 0-length the best we can do is check that underlying stream has not
@@ -568,12 +572,12 @@ where
                                         // data frame does not fit in destination, fill it and buffer the rest
                                         dst.set_buffer(frame.split_off(cap));
                                         let mut dst = dst.as_direct(store, cap);
-                                        dst.remaining().copy_from_slice(&frame);
+                                        dst.remaining()?.copy_from_slice(&frame);
                                         dst.mark_written(cap);
                                     } else {
                                         // copy the whole frame into the destination
                                         let mut dst = dst.as_direct(store, n);
-                                        dst.remaining()[..n].copy_from_slice(&frame);
+                                        dst.remaining()?[..n].copy_from_slice(&frame);
                                         dst.mark_written(n);
                                     }
                                 } else {
@@ -596,13 +600,67 @@ where
         Poll::Ready(Ok(StreamResult::Dropped))
     }
 
-    fn try_into(me: Pin<Box<Self>>, ty: TypeId) -> Result<Box<dyn Any>, Pin<Box<Self>>> {
+    fn try_into(
+        me: Pin<Box<Self>>,
+        buffer: Bytes,
+        ty: TypeId,
+    ) -> Result<Box<dyn Any>, (Pin<Box<Self>>, Bytes)> {
         if ty == TypeId::of::<Self>() {
-            let me = Pin::into_inner(me);
+            let mut me = Pin::into_inner(me);
+            if !buffer.is_empty() {
+                // Data buffered by a previous read has already been taken from
+                // `body`, so it must be yielded before the rest of `body`.
+                let body = mem::take(&mut me.body);
+                me.body = UnsyncBoxBody::new(BodyWithPrefix {
+                    prefix: buffer,
+                    body,
+                });
+            }
             Ok(me)
         } else {
-            Err(me)
+            Err((me, buffer))
         }
+    }
+}
+
+/// A wrapper around [http_body::Body], which yields `prefix` before `body`
+struct BodyWithPrefix<T> {
+    prefix: Bytes,
+    body: T,
+}
+
+impl<T> http_body::Body for BodyWithPrefix<T>
+where
+    T: http_body::Body<Data = Bytes> + Unpin,
+{
+    type Data = Bytes;
+    type Error = T::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            let prefix = std::mem::take(&mut this.prefix);
+            return Poll::Ready(Some(Ok(http_body::Frame::data(prefix))));
+        }
+        Pin::new(&mut this.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_empty() && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let n = self.prefix.len() as u64;
+        let hint = self.body.size_hint();
+        let mut res = http_body::SizeHint::new();
+        res.set_lower(hint.lower().saturating_add(n));
+        if let Some(upper) = hint.upper() {
+            res.set_upper(upper + n);
+        }
+        res
     }
 }
 
@@ -702,25 +760,75 @@ where
 
     #[inline]
     fn is_end_stream(&self) -> bool {
+        // Do not report end of stream before `limit` bytes were sent, otherwise
+        // the consumer might stop polling before a short write is detected in
+        // `poll_frame`.
+        self.sent == self.limit && self.body.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.limit.saturating_sub(self.sent))
+    }
+}
+
+/// A wrapper around [http_body::Body], which removes forbidden fields from
+/// trailers
+pub(crate) struct BodyWithFilteredTrailers<T> {
+    body: T,
+    is_forbidden: ForbiddenHeaderFilter,
+}
+
+impl<T> http_body::Body for BodyWithFilteredTrailers<T>
+where
+    T: http_body::Body<Data = Bytes> + Unpin,
+{
+    type Data = T::Data;
+    type Error = T::Error;
+
+    #[inline]
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = match ready!(Pin::new(&mut self.as_mut().body).poll_frame(cx)) {
+            Some(Ok(frame)) => frame,
+            other => return Poll::Ready(other),
+        };
+        match frame.into_trailers() {
+            Ok(mut trailers) => {
+                remove_forbidden(&mut trailers, &self.is_forbidden);
+                Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers))))
+            }
+            Err(frame) => Poll::Ready(Some(Ok(frame))),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
         self.body.is_end_stream()
     }
 
     #[inline]
     fn size_hint(&self) -> http_body::SizeHint {
-        let n = self.limit.saturating_sub(self.sent);
-        let mut hint = self.body.size_hint();
-        if hint.lower() >= n {
-            hint.set_exact(n)
-        } else if let Some(max) = hint.upper() {
-            hint.set_upper(n.min(max))
-        } else {
-            hint.set_upper(n)
-        }
-        hint
+        self.body.size_hint()
     }
 }
 
 pub(crate) trait BodyExt {
+    fn with_filtered_trailers(
+        self,
+        is_forbidden: ForbiddenHeaderFilter,
+    ) -> BodyWithFilteredTrailers<Self>
+    where
+        Self: Sized,
+    {
+        BodyWithFilteredTrailers {
+            body: self,
+            is_forbidden,
+        }
+    }
+
     fn with_state<T>(self, state: T) -> BodyWithState<Self, T>
     where
         Self: Sized,
@@ -754,7 +862,94 @@ impl<T> BodyExt for T {}
 
 #[cfg(test)]
 mod tests {
-    use super::channel_capacity;
+    use super::{BodyExt as _, channel_capacity};
+    use crate::Error;
+    use bytes::Bytes;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use http_body::Body as _;
+    use http_body_util::{BodyExt as _, Full};
+    use tokio::sync::oneshot;
+
+    /// A body shorter than its `Content-Length` must not report end of stream
+    /// or a size hint based on its actual length, otherwise a consumer like
+    /// `hyper` frames the message by the wrong length without ever observing
+    /// the short write.
+    #[test]
+    fn content_length_short_body() {
+        let (error_tx, mut error_rx) = oneshot::channel();
+        let body = Full::new(Bytes::from_static(b"hello"))
+            .map_err(|never| match never {})
+            .with_content_length(10, error_tx, Error::HttpResponseBodySize);
+        let mut body = pin!(body);
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(10));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        match body.as_mut().poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => assert_eq!(frame.into_data().unwrap(), "hello"),
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(5));
+
+        match body.as_mut().poll_frame(&mut cx) {
+            Poll::Ready(Some(Err(Error::HttpResponseBodySize(Some(5))))) => {}
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+        assert!(matches!(
+            error_rx.try_recv(),
+            Ok(Error::HttpResponseBodySize(Some(5)))
+        ));
+    }
+
+    /// A body longer than its `Content-Length` must fail before any data
+    /// exceeding the limit is produced.
+    #[test]
+    fn content_length_long_body() {
+        let (error_tx, mut error_rx) = oneshot::channel();
+        let body = Full::new(Bytes::from_static(b"helloworld"))
+            .map_err(|never| match never {})
+            .with_content_length(3, error_tx, Error::HttpResponseBodySize);
+        let mut body = pin!(body);
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(3));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        match body.as_mut().poll_frame(&mut cx) {
+            Poll::Ready(Some(Err(Error::HttpResponseBodySize(Some(10))))) => {}
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+        assert!(matches!(
+            error_rx.try_recv(),
+            Ok(Error::HttpResponseBodySize(Some(10)))
+        ));
+    }
+
+    /// A body matching its `Content-Length` is passed through unchanged.
+    #[test]
+    fn content_length_exact_body() {
+        let (error_tx, mut error_rx) = oneshot::channel();
+        let body = Full::new(Bytes::from_static(b"hello"))
+            .map_err(|never| match never {})
+            .with_content_length(5, error_tx, Error::HttpResponseBodySize);
+        let mut body = pin!(body);
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(5));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        match body.as_mut().poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => assert_eq!(frame.into_data().unwrap(), "hello"),
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(matches!(
+            body.as_mut().poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(error_rx.try_recv().is_err());
+    }
 
     /// `mpsc::channel` panics above `Semaphore::MAX_PERMITS` and at zero, so the
     /// capacity handed to it must always be clamped - including for the huge

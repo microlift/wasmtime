@@ -10,6 +10,7 @@ use http_body_util::{BodyExt as _, Collected, Empty};
 use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use test_programs_artifacts::*;
 use tokio::{fs, try_join};
@@ -23,19 +24,68 @@ use wasmtime_wasi_http::p3::Request;
 use wasmtime_wasi_http::p3::bindings::Service;
 use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
 use wasmtime_wasi_http::{
-    DEFAULT_FORBIDDEN_HEADERS, Error, RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView,
-    WasiHttpHooks, WasiHttpView, default_send_request,
+    DEFAULT_FORBIDDEN_HEADERS, Error, ForbiddenHeaderFilter, RequestOptions, WasiBody, WasiHttpCtx,
+    WasiHttpCtxView, WasiHttpHooks, WasiHttpView, default_send_request,
 };
 
 foreach_p3_http!(assert_test_exists);
 
+/// Channel over which a request forwarded to one of the `p3-test*` endpoints is
+/// sent once its body has been collected, or the error encountered while
+/// collecting it.
+type ForwardedRequestTx = oneshot::Sender<Result<http::Request<Collected<Bytes>>, Error>>;
+
+/// An extension the host attaches to a request passed to the guest.
+#[derive(Clone, Debug, PartialEq)]
+struct RequestMarker(&'static str);
+
+/// An extension `TestHooks::send_request` attaches to the response for
+/// `p3-test-extensions`.
+#[derive(Clone, Debug, PartialEq)]
+struct ResponseMarker(&'static str);
+
+#[derive(Default)]
 struct TestHooks {
-    request_tx: Option<oneshot::Sender<http::Request<WasiBody>>>,
+    request_tx: Option<ForwardedRequestTx>,
+    io_dropped_tx: Option<oneshot::Sender<()>>,
+}
+
+impl TestHooks {
+    fn new(request_tx: Option<ForwardedRequestTx>) -> Self {
+        Self {
+            request_tx,
+            ..Self::default()
+        }
+    }
+}
+
+/// Collects the body of `request`, and then sends it, or the error encountered
+/// while collecting it, over the channel if present.
+async fn collect_request(
+    request: http::Request<WasiBody>,
+    request_tx: Option<ForwardedRequestTx>,
+) -> Result<(), Error> {
+    let (parts, body) = request.into_parts();
+    let result = body.collect().await;
+    let Some(request_tx) = request_tx else {
+        return result.map(|_body| ());
+    };
+    match result {
+        Ok(body) => {
+            _ = request_tx.send(Ok(http::Request::from_parts(parts, body)));
+        }
+        Err(err) => {
+            _ = request_tx.send(Err(err));
+        }
+    }
+    Ok(())
 }
 
 impl WasiHttpHooks for TestHooks {
-    fn is_forbidden_header(&mut self, name: &http::header::HeaderName) -> bool {
-        name.as_str() == "custom-forbidden-header" || DEFAULT_FORBIDDEN_HEADERS.contains(name)
+    fn forbidden_header_filter(&mut self) -> ForbiddenHeaderFilter {
+        Arc::new(|name| {
+            name.as_str() == "custom-forbidden-header" || DEFAULT_FORBIDDEN_HEADERS.contains(name)
+        })
     }
 
     fn send_request(
@@ -56,10 +106,70 @@ impl WasiHttpHooks for TestHooks {
     > {
         _ = fut;
         if let Some("p3-test") = request.uri().authority().map(|v| v.as_str()) {
-            _ = self.request_tx.take().unwrap().send(request);
+            // The default test case reads the entire request before responding.
+            let request_tx = self.request_tx.take();
+            Box::new(async move {
+                collect_request(request, request_tx).await?;
+                Ok((
+                    http::Response::new(Default::default()),
+                    Box::new(async { Ok(()) }) as Box<dyn Future<Output = _> + Send>,
+                ))
+            })
+        } else if let Some("p3-test-immediate-response") =
+            request.uri().authority().map(|v| v.as_str())
+        {
+            // Respond immediately, collecting the request body in the
+            // background after the response is returned.
+            let request_tx = self.request_tx.take();
+            tokio::spawn(collect_request(request, request_tx));
             Box::new(async {
                 Ok((
                     http::Response::new(Default::default()),
+                    Box::new(async { Ok(()) }) as Box<dyn Future<Output = _> + Send>,
+                ))
+            })
+        } else if let Some("p3-test-keep-open") = request.uri().authority().map(|v| v.as_str()) {
+            // Simulate a long-running connection by returning an `io` future
+            // that owns the request and never resolves. `io_dropped_tx` is
+            // dropped along with it, which the test observes to tell whether
+            // the I/O was cancelled.
+            let io_dropped_tx = self.io_dropped_tx.take();
+            Box::new(async {
+                Ok((
+                    http::Response::new(Default::default()),
+                    Box::new(async move {
+                        let _request = request;
+                        let _io_dropped_tx = io_dropped_tx;
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }) as Box<dyn Future<Output = _> + Send>,
+                ))
+            })
+        } else if let Some("p3-test-extensions") = request.uri().authority().map(|v| v.as_str()) {
+            // Like `p3-test`, but the response carries an extension, for
+            // checking that extensions survive a trip through the guest.
+            let request_tx = self.request_tx.take();
+            Box::new(async move {
+                collect_request(request, request_tx).await?;
+                let mut response = http::Response::new(Default::default());
+                response
+                    .extensions_mut()
+                    .insert(ResponseMarker("from send_request"));
+                Ok((
+                    response,
+                    Box::new(async { Ok(()) }) as Box<dyn Future<Output = _> + Send>,
+                ))
+            })
+        } else if let Some("p3-test-trailers") = request.uri().authority().map(|v| v.as_str()) {
+            let request_tx = self.request_tx.take();
+            let body = http_body_util::StreamBody::new(futures::stream::iter([
+                Ok(http_body::Frame::data(Bytes::from_static(b"response"))),
+                Ok(http_body::Frame::trailers(forbidden_trailers())),
+            ]));
+            Box::new(async move {
+                collect_request(request, request_tx).await?;
+                Ok((
+                    http::Response::new(body.boxed_unsync()),
                     Box::new(async { Ok(()) }) as Box<dyn Future<Output = _> + Send>,
                 ))
             })
@@ -85,14 +195,16 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn new(request_tx: oneshot::Sender<http::Request<WasiBody>>) -> Self {
+    fn new() -> Self {
+        Self::with_hooks(TestHooks::new(None))
+    }
+
+    fn with_hooks(hooks: TestHooks) -> Self {
         Self {
             table: ResourceTable::default(),
             wasi: WasiCtxBuilder::new().inherit_stdio().build(),
             http: WasiHttpCtx::new(),
-            hooks: TestHooks {
-                request_tx: Some(request_tx),
-            },
+            hooks,
         }
     }
 }
@@ -129,7 +241,7 @@ async fn run_cli(path: &str, server: &Server) -> wasmtime::Result<()> {
                 .env("HTTP_SERVER", server.addr())
                 .inherit_stdio()
                 .build(),
-            ..Ctx::new(oneshot::channel().0)
+            ..Ctx::new()
         },
     );
     let mut linker = Linker::new(&engine);
@@ -147,10 +259,68 @@ async fn run_cli(path: &str, server: &Server) -> wasmtime::Result<()> {
         .map_err(|()| format_err!("`wasi:cli/run#run` failed"))
 }
 
+/// Run the `p3_http_api_bench` guest for a single iteration of each API to
+/// make sure it keeps working.
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_api_bench() -> Result<()> {
+    let engine = test_programs_artifacts::engine(|config| {
+        config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
+        config.wasm_component_model_async(true);
+    });
+    let component = Component::from_file(&engine, P3_HTTP_API_BENCH_COMPONENT)?;
+    let mut linker = Linker::new(&engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+        .context("failed to link `wasi:cli@0.2.x`")?;
+    wasmtime_wasi::p3::add_to_linker(&mut linker).context("failed to link `wasi:cli@0.3.x`")?;
+    wasmtime_wasi_http::p3::add_to_linker(&mut linker)
+        .context("failed to link `wasi:http@0.3.x`")?;
+
+    for api in ["request.new", "response.consume-body", "client.send"] {
+        // `TestHooks` only accepts a single request to `p3-test*`, so use a
+        // fresh store and a single iteration for each API.
+        let mut store = Store::new(
+            &engine,
+            Ctx {
+                wasi: WasiCtxBuilder::new()
+                    .args(&["p3_http_api_bench", api, "1"])
+                    .inherit_stdio()
+                    .build(),
+                ..Ctx::new()
+            },
+        );
+        let command = Command::instantiate_async(&mut store, &component, &linker).await?;
+        store
+            .run_concurrent(async |store| command.wasi_cli_run().call_run(store).await)
+            .await
+            .context("failed to call `wasi:cli/run#run`")?
+            .context("guest trapped")?
+            .map_err(|()| format_err!("`{api}` failed"))?;
+    }
+    Ok(())
+}
+
 async fn run_http<E: Into<Error> + 'static>(
     component_filename: &str,
     req: http::Request<impl Body<Data = Bytes, Error = E> + Send + Sync + 'static>,
-    request_tx: oneshot::Sender<http::Request<WasiBody>>,
+) -> wasmtime::Result<Result<http::Response<Collected<Bytes>>, Option<ErrorCode>>> {
+    run_http_with_hooks(component_filename, req, TestHooks::new(None)).await
+}
+
+/// Like [`run_http`], but sends the request forwarded by the guest to one of
+/// the `p3-test*` endpoints on `request_tx`, or the error encountered while
+/// collecting its body.
+async fn run_http_forwarded<E: Into<Error> + 'static>(
+    component_filename: &str,
+    req: http::Request<impl Body<Data = Bytes, Error = E> + Send + Sync + 'static>,
+    request_tx: ForwardedRequestTx,
+) -> wasmtime::Result<Result<http::Response<Collected<Bytes>>, Option<ErrorCode>>> {
+    run_http_with_hooks(component_filename, req, TestHooks::new(Some(request_tx))).await
+}
+
+async fn run_http_with_hooks<E: Into<Error> + 'static>(
+    component_filename: &str,
+    req: http::Request<impl Body<Data = Bytes, Error = E> + Send + Sync + 'static>,
+    hooks: TestHooks,
 ) -> wasmtime::Result<Result<http::Response<Collected<Bytes>>, Option<ErrorCode>>> {
     let engine = test_programs_artifacts::engine(|config| {
         config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
@@ -158,7 +328,7 @@ async fn run_http<E: Into<Error> + 'static>(
     });
     let component = Component::from_file(&engine, component_filename)?;
 
-    let mut store = Store::new(&engine, Ctx::new(request_tx));
+    let mut store = Store::new(&engine, Ctx::with_hooks(hooks));
 
     let mut linker = Linker::new(&engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)
@@ -195,6 +365,16 @@ async fn p3_http_outbound_request_get() -> wasmtime::Result<()> {
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_outbound_request_between_bytes_timeout() -> wasmtime::Result<()> {
+    let server = Server::http1_stalled_body(1, std::time::Duration::from_secs(5))?;
+    run_cli(
+        P3_HTTP_OUTBOUND_REQUEST_BETWEEN_BYTES_TIMEOUT_COMPONENT,
+        &server,
+    )
+    .await
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn p3_http_outbound_request_first_byte_timeout() -> wasmtime::Result<()> {
     let server = Server::http1_delayed(1, std::time::Duration::from_secs(5))?;
     run_cli(
@@ -220,6 +400,12 @@ async fn p3_http_outbound_request_post() -> wasmtime::Result<()> {
 async fn p3_http_outbound_request_large_post() -> wasmtime::Result<()> {
     let server = Server::http1(1)?;
     run_cli(P3_HTTP_OUTBOUND_REQUEST_LARGE_POST_COMPONENT, &server).await
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_outbound_request_long_path() -> wasmtime::Result<()> {
+    let server = Server::http1(1)?;
+    run_cli(P3_HTTP_OUTBOUND_REQUEST_LONG_PATH_COMPONENT, &server).await
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -275,8 +461,20 @@ async fn p3_http_outbound_request_response_build() -> wasmtime::Result<()> {
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_outbound_request_forward_duplicate_content_length() -> wasmtime::Result<()> {
+    crate::shared::forward_duplicate_content_length(async |server| {
+        run_cli(
+            P3_HTTP_OUTBOUND_REQUEST_FORWARD_DUPLICATE_CONTENT_LENGTH_COMPONENT,
+            server,
+        )
+        .await
+    })
+    .await
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn p3_http_outbound_request_content_length() -> wasmtime::Result<()> {
-    let server = Server::http1(3)?;
+    let server = Server::http1(4)?;
     run_cli(P3_HTTP_OUTBOUND_REQUEST_CONTENT_LENGTH_COMPONENT, &server).await
 }
 
@@ -296,12 +494,7 @@ async fn wasi_http_proxy_tests() -> wasmtime::Result<()> {
         .uri("http://example.com:8080/test-path")
         .method(http::Method::GET);
 
-    let res = run_http(
-        P3_API_PROXY_COMPONENT,
-        req.body(Empty::new())?,
-        oneshot::channel().0,
-    )
-    .await?;
+    let res = run_http(P3_API_PROXY_COMPONENT, req.body(Empty::new())?).await?;
 
     match res {
         Ok(res) => println!("response: {res:?}"),
@@ -319,6 +512,72 @@ async fn p3_http_echo() -> Result<()> {
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn p3_http_echo_host_to_host() -> Result<()> {
     test_http_echo(P3_HTTP_ECHO_COMPONENT, false, true).await
+}
+
+/// A guest forwarding a host body as its response body must not be able to
+/// declare a `content-length` which does not match the body.
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_echo_host_to_host_content_length() -> Result<()> {
+    async fn echo(declared: &str, body: &'static [u8]) -> Result<Result<Bytes, Error>> {
+        let engine = test_programs_artifacts::engine(|config| {
+            config.wasm_component_model_async(true);
+        });
+        let component = Component::from_file(&engine, P3_HTTP_ECHO_COMPONENT)?;
+        let mut store = Store::new(&engine, Ctx::new());
+        let mut linker = Linker::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        wasmtime_wasi::p3::add_to_linker(&mut linker)?;
+        wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
+        let service = Service::instantiate_async(&mut store, &component, &linker).await?;
+
+        // The echo service echoes the request headers, so the request's
+        // `content-length` becomes the response's. The request body is
+        // deliberately not checked against it here, to model a guest which
+        // sets a mismatched `content-length` on a forwarded host body.
+        let req = http::Request::builder()
+            .uri("http://localhost/")
+            .header("x-host-to-host", "true")
+            .header("content-length", declared)
+            .body(http_body_util::Full::new(Bytes::from_static(body)))?;
+        let (req, _io) = Request::from_http(&mut store.data_mut().hooks, req);
+        store
+            .run_concurrent(async |store| {
+                let res = service.handle(store, req).await?.unwrap();
+                let res = store.with(|store| res.into_http(store, async { Ok(()) }))?;
+                assert_eq!(res.headers()["content-length"], declared);
+                let body = res.into_body();
+                // `hyper` frames the response by the size hint and stops
+                // polling once the body reports end of stream, so these must
+                // match the declared length.
+                let declared = declared.parse::<u64>()?;
+                assert_eq!(body.size_hint().exact(), Some(declared));
+                let res = body.collect().await.map(|body| body.to_bytes());
+                Ok(res)
+            })
+            .await?
+    }
+
+    let body = echo("10", b"HELLOWORLD").await?.unwrap();
+    assert_eq!(body, "HELLOWORLD");
+
+    let err = echo("3", b"HELLOWORLD").await?.unwrap_err();
+    assert!(
+        matches!(err, Error::HttpResponseBodySize(Some(10))),
+        "{err:?}"
+    );
+
+    let err = echo("20", b"HELLOWORLD").await?.unwrap_err();
+    assert!(
+        matches!(err, Error::HttpResponseBodySize(Some(10))),
+        "{err:?}"
+    );
+
+    let err = echo("0", b"HTTP/1.1 302 Found\r\n\r\n").await?.unwrap_err();
+    assert!(
+        matches!(err, Error::HttpResponseBodySize(Some(_))),
+        "{err:?}"
+    );
+    Ok(())
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -400,7 +659,6 @@ async fn p3_http_middleware_error() -> Result<()> {
             let result = run_http(
                 path.to_str().unwrap(),
                 request.body(http_body_util::StreamBody::new(body_rx))?,
-                oneshot::channel().0,
             )
             .await;
             result
@@ -543,7 +801,6 @@ async fn test_http_echo(component: &str, use_compression: bool, host_to_host: bo
         run_http(
             component,
             request.body(http_body_util::StreamBody::new(body_rx))?,
-            oneshot::channel().0
         ),
         async {
             body_tx
@@ -615,19 +872,20 @@ async fn p3_http_proxy() -> Result<()> {
 
     let (mut body_tx, body_rx) = futures::channel::mpsc::channel::<Result<_, ErrorCode>>(1);
 
-    // Tell the guest to forward the request to `http://p3-test/`, which we
-    // handle specially in `TestHttpCtx::send_request` above, sending the
-    // request body to the oneshot sender we specify below and then immediately
-    // returning a dummy response.  We won't start sending the request body
-    // until after the guest has exited and we've dropped the store.
+    // Tell the guest to forward the request to
+    // `http://p3-test-immediate-response/`, which we handle specially in
+    // `TestHooks::send_request` above by immediately returning a dummy response
+    // and then collecting the request in the background before sending it to
+    // the oneshot sender we specify below.  We won't start sending the request
+    // body until after the guest has exited and we've dropped the store.
 
     let request = http::Request::builder()
         .uri("http://localhost/")
         .method(http::Method::GET)
-        .header("url", "http://p3-test/");
+        .header("url", "http://p3-test-immediate-response/");
 
     let (request_body_tx, request_body_rx) = oneshot::channel();
-    let response = run_http(
+    let response = run_http_forwarded(
         P3_HTTP_PROXY_COMPONENT,
         request.body(http_body_util::StreamBody::new(body_rx))?,
         request_body_tx,
@@ -637,7 +895,8 @@ async fn p3_http_proxy() -> Result<()> {
     assert!(response.status().as_u16() == 200);
 
     // The guest has exited and the store has been dropped; now we finally send
-    // the request body and assert that we've received the entire thing.
+    // the request body and assert that it was all successfully passed to the
+    // server on the other end.
 
     let ((), request_body) = futures::join!(
         async {
@@ -651,15 +910,114 @@ async fn p3_http_proxy() -> Result<()> {
             request_body_rx
                 .await
                 .unwrap()
-                .into_body()
-                .collect()
-                .await
                 .unwrap()
+                .into_body()
                 .to_bytes()
         }
     );
 
     assert_eq!(request_body, body.as_slice());
+    Ok(())
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_proxy_store_drop_cancels_io() -> Result<()> {
+    let (_body_tx, body_rx) = futures::channel::mpsc::channel::<Result<_, ErrorCode>>(1);
+
+    // Tell the guest to forward the request to `http://p3-test-keep-open/`,
+    // which we handle specially in `TestHooks::send_request` above by
+    // immediately returning a response paired with an I/O future that never
+    // resolves.
+    let request = http::Request::builder()
+        .uri("http://localhost/")
+        .method(http::Method::GET)
+        .header("url", "http://p3-test-keep-open/");
+
+    let (io_dropped_tx, io_dropped_rx) = oneshot::channel();
+    let response = run_http_with_hooks(
+        P3_HTTP_PROXY_COMPONENT,
+        request.body(http_body_util::StreamBody::new(body_rx))?,
+        TestHooks {
+            io_dropped_tx: Some(io_dropped_tx),
+            ..TestHooks::default()
+        },
+    )
+    .await?
+    .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+
+    // The guest has exited, the response body has been consumed and the store
+    // has been dropped, so nothing references the I/O task anymore and it
+    // must be cancelled.
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), io_dropped_rx).await;
+    assert_eq!(
+        result,
+        Ok(Err(oneshot::Canceled)),
+        "I/O task should have been cancelled"
+    );
+    Ok(())
+}
+
+/// Trailers containing both forbidden and allowed fields.
+fn forbidden_trailers() -> http::HeaderMap {
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("connection", HeaderValue::from_static("x-hop"));
+    trailers.insert(
+        "proxy-authorization",
+        HeaderValue::from_static("Basic c2VjcmV0OnNlY3JldA=="),
+    );
+    trailers.insert("upgrade", HeaderValue::from_static("h2c"));
+    trailers.insert("custom-forbidden-header", HeaderValue::from_static("yes"));
+    trailers.insert("x-ok", HeaderValue::from_static("1"));
+    trailers
+}
+
+#[track_caller]
+fn assert_trailers_filtered(trailers: Option<&http::HeaderMap>, what: &str) {
+    let trailers = trailers.unwrap_or_else(|| panic!("{what}: trailers missing"));
+    for name in [
+        "connection",
+        "proxy-authorization",
+        "upgrade",
+        "custom-forbidden-header",
+    ] {
+        assert!(
+            trailers.get(name).is_none(),
+            "{what}: forbidden trailer `{name}` leaked: {trailers:?}",
+        );
+    }
+    assert_eq!(
+        trailers.get("x-ok").map(|v| v.as_bytes()),
+        Some(b"1".as_slice()),
+        "{what}: allowed trailer missing: {trailers:?}",
+    );
+}
+
+// A guest which forwards a host body as-is must not let forbidden trailers
+// through, in either direction.
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_forwarded_trailers_filtered() -> Result<()> {
+    let request = http::Request::builder()
+        .uri("http://localhost/")
+        .method(http::Method::POST)
+        .header("url", "http://p3-test-trailers/");
+    let body = http_body_util::StreamBody::new(futures::stream::iter([
+        Ok::<_, ErrorCode>(http_body::Frame::data(Bytes::from_static(b"request"))),
+        Ok(http_body::Frame::trailers(forbidden_trailers())),
+    ]));
+
+    let (request_tx, request_rx) = oneshot::channel();
+    let response = run_http_forwarded(P3_HTTP_PROXY_COMPONENT, request.body(body)?, request_tx)
+        .await?
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let response = response.into_body();
+    assert_trailers_filtered(response.trailers(), "response to client");
+    assert_eq!(response.to_bytes(), b"response".as_slice());
+
+    let upstream = request_rx.await.unwrap().unwrap().into_body();
+    assert_trailers_filtered(upstream.trailers(), "request to upstream");
+    assert_eq!(upstream.to_bytes(), b"request".as_slice());
     Ok(())
 }
 
@@ -674,7 +1032,7 @@ async fn p3_http_forbidden_headers() -> Result<()> {
         .header("foo", "bar");
 
     let (request_tx, request_rx) = oneshot::channel();
-    let response = run_http(
+    let response = run_http_forwarded(
         P3_HTTP_FORBIDDEN_HEADERS_COMPONENT,
         request.body(Empty::new())?,
         request_tx,
@@ -685,7 +1043,7 @@ async fn p3_http_forbidden_headers() -> Result<()> {
 
     // Grab the headers that actually reached the backend and assert that none
     // of the forbidden inbound headers leaked across the trust boundary.
-    let outbound = request_rx.await.unwrap();
+    let outbound = request_rx.await.unwrap().unwrap();
     let headers = outbound.headers();
 
     // Forbidden headers shouldn't have gotten forwarded.
@@ -709,6 +1067,67 @@ async fn p3_http_forbidden_headers() -> Result<()> {
     assert_eq!(
         headers.get("foo").map(|v| v.as_bytes()),
         Some(b"bar".as_slice()),
+    );
+
+    Ok(())
+}
+
+/// Ensure that extensions survive a trip through the guest in both directions
+/// when the guest forwards the HTTP request or response rather than making a
+/// new one.
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_extensions() -> Result<()> {
+    let request = http::Request::builder()
+        .uri("http://localhost/")
+        .method(http::Method::GET)
+        .extension(RequestMarker("from host"));
+
+    let (request_tx, request_rx) = oneshot::channel();
+    let response = run_http_forwarded(
+        P3_HTTP_EXTENSIONS_COMPONENT,
+        request.body(Empty::new())?,
+        request_tx,
+    )
+    .await?
+    .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response.extensions().get::<ResponseMarker>(),
+        Some(&ResponseMarker("from send_request")),
+    );
+
+    let outbound = request_rx.await.unwrap().unwrap();
+    assert_eq!(
+        outbound.extensions().get::<RequestMarker>(),
+        Some(&RequestMarker("from host")),
+    );
+
+    Ok(())
+}
+
+/// A non-canonical http/1 reason phrase from the backend, which `hyper`'s
+/// client records as a `ReasonPhrase` extension, survives the guest returning
+/// the backend's response.
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_proxy_reason_phrase() -> Result<()> {
+    let (server, _requests) = Server::raw(1, |_head| {
+        b"HTTP/1.1 200 Quite Ok\r\ncontent-length: 0\r\n\r\n".to_vec()
+    })?;
+
+    let request = http::Request::builder()
+        .uri("http://localhost/")
+        .method(http::Method::GET)
+        .header("url", format!("http://{}/", server.addr()));
+    let response = run_http(P3_HTTP_PROXY_COMPONENT, request.body(Empty::new())?)
+        .await?
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response
+            .extensions()
+            .get::<hyper::ext::ReasonPhrase>()
+            .map(|r| r.as_bytes()),
+        Some(b"Quite Ok".as_slice()),
     );
 
     Ok(())
@@ -783,11 +1202,7 @@ async fn p3_http_empty_frame_at_end_of_stream() -> Result<()> {
 
     // Use the echo component which actually reads from the stream
     let response = futures::join!(
-        run_http(
-            P3_HTTP_ECHO_COMPONENT,
-            request.body(wrapped_body)?,
-            oneshot::channel().0
-        ),
+        run_http(P3_HTTP_ECHO_COMPONENT, request.body(wrapped_body)?),
         async {
             body_tx
                 .send(Ok(http_body::Frame::data(raw_body)))
@@ -835,11 +1250,7 @@ async fn p3_http_data_frame_at_end_of_stream() -> Result<()> {
 
     // Use the echo component which actually reads from the stream
     let response = futures::join!(
-        run_http(
-            P3_HTTP_ECHO_COMPONENT,
-            request.body(wrapped_body)?,
-            oneshot::channel().0
-        ),
+        run_http(P3_HTTP_ECHO_COMPONENT, request.body(wrapped_body)?),
         async {
             body_tx
                 .send(Ok(http_body::Frame::data(raw_body)))
@@ -923,11 +1334,7 @@ async fn p3_http_empty_frames_interleaved() -> Result<()> {
         .method(http::Method::GET);
 
     let response = futures::join!(
-        run_http(
-            P3_HTTP_ECHO_COMPONENT,
-            request.body(wrapped_body)?,
-            oneshot::channel().0
-        ),
+        run_http(P3_HTTP_ECHO_COMPONENT, request.body(wrapped_body)?),
         async {
             body_tx
                 .send(Ok(http_body::Frame::data(Bytes::from_static(b"hello "))))
@@ -980,4 +1387,62 @@ async fn p3_http_named_imports() -> Result<()> {
         },
     )
     .await
+}
+
+/// A guest forwarding a host body it has partly read, or with its own
+/// trailers, as its response body.
+mod p3_http_forward_body {
+    use super::*;
+
+    async fn forward(mode: &str) -> Result<Collected<Bytes>> {
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-host", HeaderValue::from_static("host"));
+        // Response body consists of "hello world" two frames followed by a
+        // trailer.
+        let frames = [
+            http_body::Frame::data(Bytes::from_static(b"hello ")),
+            http_body::Frame::data(Bytes::from_static(b"world")),
+            http_body::Frame::trailers(trailers),
+        ];
+        let req = http::Request::builder()
+            .uri("http://localhost/")
+            .header("x-mode", mode)
+            .body(http_body_util::StreamBody::new(futures::stream::iter(
+                frames.map(Ok::<_, ErrorCode>),
+            )))?;
+        let res = run_http(P3_HTTP_FORWARD_BODY_COMPONENT, req)
+            .await?
+            .unwrap();
+        Ok(res.into_body())
+    }
+
+    fn assert_host_trailers(body: &Collected<Bytes>) {
+        let trailers = body.trailers().expect("missing trailers");
+        assert_eq!(trailers.len(), 1, "{trailers:?}");
+        assert_eq!(trailers["x-host"], "host");
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn read_0() -> Result<()> {
+        let body = forward("read-0").await?;
+        assert_host_trailers(&body);
+        assert_eq!(body.to_bytes(), "hello world");
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn read_1() -> Result<()> {
+        let body = forward("read-1").await?;
+        assert_host_trailers(&body);
+        assert_eq!(body.to_bytes(), "ello world");
+        Ok(())
+    }
+
+    #[ignore = "Enable when https://github.com/bytecodealliance/wasmtime/issues/15026 has been fixed."]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn trailers_error() -> Result<()> {
+        let res = forward("trailers-error").await;
+        assert!(res.is_err(), "{res:?}");
+        Ok(())
+    }
 }

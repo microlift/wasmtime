@@ -2,11 +2,13 @@ use crate::common::{HttpHooks, Profile, RunCommon, RunTarget};
 use clap::Parser;
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
-use hyper::server::conn::http1;
+use hyper_util::rt::TokioExecutor;
+use hyper_util::server::conn::auto;
 use pin_project_lite::pin_project;
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -26,7 +28,7 @@ use wasmtime::error::Context as _;
 use wasmtime::{
     AsContextMut as _, Engine, Result, Store, StoreContextMut, StoreLimits, UpdateDeadline, bail,
 };
-use wasmtime_cli_flags::opt::WasmtimeOptionValue;
+use wasmtime_cli_flags::opt::{NonzeroDuration, WasmtimeOptionValue};
 use wasmtime_wasi::p2::{StreamError, StreamResult};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::handler::{
@@ -101,6 +103,10 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     Duration::parse(Some(s)).map_err(|e| e.to_string())
 }
 
+fn parse_nonzero_duration(s: &str) -> Result<NonzeroDuration, String> {
+    NonzeroDuration::parse(Some(s)).map_err(|e| e.to_string())
+}
+
 /// Runs a WebAssembly module
 #[derive(Parser)]
 pub struct ServeCommand {
@@ -108,13 +114,16 @@ pub struct ServeCommand {
     run: RunCommon,
 
     /// Socket addresses for the web server to bind to.
-    #[arg(long , value_name = "SOCKADDR", default_values_t = DEFAULT_ADDRS)]
+    ///
+    /// Defaults to `0.0.0.0:8080`.
+    #[arg(long, value_name = "SOCKADDR", conflicts_with = "systemd_listenfd")]
     addr: Vec<SocketAddr>,
 
     /// Socket address where, when connected to, will initiate a graceful
     /// shutdown.
     ///
-    /// Note that graceful shutdown is also supported on ctrl-c.
+    /// Note that graceful shutdown is also supported on ctrl-c and, on Unix,
+    /// SIGTERM.
     #[arg(long, value_name = "SOCKADDR")]
     shutdown_addr: Option<SocketAddr>,
 
@@ -157,6 +166,29 @@ pub struct ServeCommand {
     #[arg(long, default_value = "1s", value_parser = parse_duration)]
     idle_instance_timeout: Duration,
 
+    /// Maximum time a component instance may keep running after all of its
+    /// requests have produced responses or timed out, for example while it is
+    /// still streaming a response body or running tasks it spawned.
+    ///
+    /// The time is measured from the moment the instance's last outstanding
+    /// request produced its response or timed out, so it starts over whenever
+    /// a reused instance finishes another request. Once no requests are
+    /// outstanding, it also bounds how long the handler of a timed-out request
+    /// keeps running in the background. If it elapses, the whole instance is
+    /// dropped, which cuts off every response body it is still streaming.
+    ///
+    /// Defaults to the value of `-W timeout`, or no limit if that is not set
+    /// either. Like `-W timeout`, setting this option enables epoch
+    /// interruption and runs blocking WASI filesystem calls on background
+    /// threads, so the limit is enforced even if guest code never yields or
+    /// is blocked in a filesystem call.
+    ///
+    /// A number with no suffix or with an `s` suffix is interpreted as seconds;
+    /// other accepted suffixes include `ms` (milliseconds), `us` or `μs`
+    /// (microseconds), and `ns` (nanoseconds).
+    #[arg(long, value_parser = parse_nonzero_duration)]
+    post_return_timeout: Option<NonzeroDuration>,
+
     /// Optional maximum idle time before exiting the process.
     ///
     /// If no connection is open for this interval after the first connection has been received, the
@@ -178,15 +210,26 @@ pub struct ServeCommand {
 
     /// Maximum number of concurrent requests that can be processed at any one
     /// point in time.
-    #[arg(long)]
-    max_concurrent_requests: Option<usize>,
+    #[arg(long, value_parser = parse_concurrency_limit)]
+    max_concurrent_requests: Option<NonZeroUsize>,
     /// Maximum number of concurrent connections that can be held at any one
     /// point in time.
-    #[arg(long)]
-    max_concurrent_connections: Option<usize>,
+    #[arg(long, value_parser = parse_concurrency_limit)]
+    max_concurrent_connections: Option<NonZeroUsize>,
 
     #[arg(skip)]
     inherited_sockets: InheritedSockets,
+}
+
+/// Both limits are handed to a semaphore, which panics above its permit limit.
+fn parse_concurrency_limit(s: &str) -> Result<NonZeroUsize, String> {
+    let n: NonZeroUsize = s
+        .parse()
+        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+    if n.get() > Semaphore::MAX_PERMITS {
+        return Err(format!("maximum is {}", Semaphore::MAX_PERMITS));
+    }
+    Ok(n)
 }
 
 impl ServeCommand {
@@ -379,7 +422,10 @@ impl ServeCommand {
 
     fn new_store(&self, engine: &Engine, instance_id: Option<u64>) -> Result<Store<Host>> {
         let mut builder = WasiCtxBuilder::new();
-        self.run.configure_wasip2(&mut builder)?;
+        self.run.configure_wasip2(
+            &mut builder,
+            self.run.common.wasm.timeout.is_none() && self.post_return_timeout.is_none(),
+        )?;
 
         if let Some(instance_id) = instance_id {
             builder.env("INSTANCE_ID", instance_id.to_string());
@@ -567,7 +613,7 @@ impl ServeCommand {
             .config(use_pooling_allocator_by_default().unwrap_or(None))?;
         config.wasm_component_model(true);
 
-        if self.run.common.wasm.timeout.is_some() {
+        if self.run.common.wasm.timeout.is_some() || self.post_return_timeout.is_some() {
             config.epoch_interruption(true);
         }
 
@@ -619,13 +665,13 @@ impl ServeCommand {
         let instance = ProxyPre::P2(wasmtime_wasi_http::p2::bindings::ProxyPre::new(instance)?);
 
         // Spawn background task(s) waiting for graceful shutdown signals. This
-        // always listens for ctrl-c but additionally can listen for a TCP
-        // connection to the specified address.
+        // always listens for ctrl-c (and SIGTERM on Unix) but additionally can
+        // listen for a TCP connection to the specified address.
         let shutdown = Arc::new(GracefulShutdown::default());
         tokio::task::spawn({
             let shutdown = shutdown.clone();
             async move {
-                tokio::signal::ctrl_c().await.unwrap();
+                wait_for_shutdown_signal().await;
                 shutdown.request_shutdown();
             }
         });
@@ -663,8 +709,13 @@ impl ServeCommand {
                 listeners
             }
             None => {
+                let addrs = if self.addr.is_empty() {
+                    DEFAULT_ADDRS.to_vec()
+                } else {
+                    self.addr.clone()
+                };
                 let mut servers = vec![];
-                for addr in &self.addr {
+                for addr in &addrs {
                     let socket = match addr {
                         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
                         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
@@ -691,8 +742,12 @@ impl ServeCommand {
 
         let epoch_interval = if let Some(Profile::Guest { interval, .. }) = self.run.profile {
             Some(interval)
-        } else if let Some(t) = self.run.common.wasm.timeout {
-            Some(EPOCH_INTERRUPT_PERIOD.min(t))
+        } else if let Some(t) = [self.run.common.wasm.timeout, self.post_return_timeout]
+            .into_iter()
+            .flatten()
+            .min()
+        {
+            Some(EPOCH_INTERRUPT_PERIOD.min(*t))
         } else if debuggee_store.is_some() {
             Some(Duration::from_millis(1))
         } else {
@@ -717,9 +772,11 @@ impl ServeCommand {
 
         let max_concurrent_connections = self
             .max_concurrent_connections
+            .map(|n| n.get())
             .unwrap_or(if debuggee_store.is_some() { 1 } else { 1000 });
         let max_concurrent_requests = self
             .max_concurrent_requests
+            .map(|n| n.get())
             .unwrap_or(if debuggee_store.is_some() { 1 } else { 1000 });
         if debuggee_store.is_some() && max_concurrent_connections != 1 {
             bail!("cannot have more than 1 max concurrent connections with a debugger");
@@ -733,10 +790,24 @@ impl ServeCommand {
 
         let sem_connections = Arc::new(Semaphore::new(max_concurrent_connections));
 
+        // `--profile=guest` starts a new profiler for every instance, so the
+        // component's modules are prepared for profiling once, up front.
+        #[cfg(feature = "profiling")]
+        let guest_profiler_modules = match &self.run.profile {
+            Some(Profile::Guest { .. }) => Some(wasmtime::GuestProfilerModules::new_component(
+                engine,
+                &component,
+                std::iter::empty(),
+            )?),
+            _ => None,
+        };
+
         let handler = ProxyHandler::new(HostHandlerState {
             sem_requests: Semaphore::new(max_concurrent_requests),
             cmd: self,
             component,
+            #[cfg(feature = "profiling")]
+            guest_profiler_modules,
             request_headers,
             max_instance_reuse_count,
             max_instance_concurrent_reuse_count,
@@ -798,11 +869,11 @@ impl ServeCommand {
         // connections but there may still be outstanding connections
         // processing in child tasks. If there are wait for those to complete
         // before shutting down completely. Also enable short-circuiting this
-        // wait with a second ctrl-c signal.
+        // wait with a second ctrl-c (or SIGTERM) signal.
         if let Some(wait_for_remaining) = shutdown.close() {
             eprintln!("Waiting for child tasks to exit, ctrl-c again to quit sooner...");
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = wait_for_shutdown_signal() => {}
                 _ = wait_for_remaining => {}
             }
         }
@@ -839,12 +910,14 @@ impl ServeCommand {
             // concurrent requests can't be served. Otherwise though spawn a
             // task to handle this client.
             match &mut debuggee_store {
-                Some(store) => handle_client(stream, &handler, &shutdown, Some(store)).await,
+                Some(store) => {
+                    handle_client(stream, handler.clone(), shutdown.clone(), Some(store)).await
+                }
                 None => {
                     let handler = handler.clone();
                     let shutdown = shutdown.clone();
                     tokio::task::spawn(async move {
-                        handle_client(stream, &handler, &shutdown, None).await;
+                        handle_client(stream, handler, shutdown, None).await;
                         drop(shutdown_guard);
                         drop(connection_permit);
                     });
@@ -858,6 +931,7 @@ pin_project! {
     struct HostWorkerExpiration {
         idle_timeout: Duration,
         request_timeout: Duration,
+        post_return_timeout: Duration,
         #[pin]
         sleep: tokio::time::Sleep,
     }
@@ -874,10 +948,8 @@ impl WorkerExpiration for HostWorkerExpiration {
 
         let timeout = match status {
             WorkerStatus::Idle => *me.idle_timeout,
-            // TODO: add a dedicated `post_return_timeout` config setting
-            // instead of reusing `request_timeout` for
-            // `WorkerStatus::PostReturn` here
-            WorkerStatus::Requests | WorkerStatus::PostReturn => *me.request_timeout,
+            WorkerStatus::Requests => *me.request_timeout,
+            WorkerStatus::PostReturn => *me.post_return_timeout,
         };
 
         if let Some(deadline) = start.checked_add(timeout) {
@@ -897,6 +969,10 @@ struct HostWorkerState {
     max_instance_reuse_count: usize,
     max_instance_concurrent_reuse_count: usize,
     request_timeout: Duration,
+    #[cfg(feature = "coredump")]
+    coredump: Option<String>,
+    #[cfg(feature = "coredump")]
+    coredump_name: String,
 }
 
 impl WorkerState for HostWorkerState {
@@ -930,6 +1006,8 @@ impl WorkerState for HostWorkerState {
     fn drop(&self, mut store: Store<Self::StoreData>, result: Result<(), wasmtime::Error>) {
         if let Err(error) = result {
             eprintln!("worker failed: {error:?}");
+            #[cfg(feature = "coredump")]
+            write_serve_coredump(self, &mut store, &error);
         }
 
         if let Some(write_profile) = store.data_mut().write_profile.take() {
@@ -940,9 +1018,27 @@ impl WorkerState for HostWorkerState {
     }
 }
 
+#[cfg(feature = "coredump")]
+fn write_serve_coredump(state: &HostWorkerState, store: &mut Store<Host>, error: &wasmtime::Error) {
+    let Some(path) = &state.coredump else {
+        return;
+    };
+    if error.downcast_ref::<wasmtime::WasmCoreDump>().is_none() {
+        return;
+    }
+    match super::write_core_dump(store, error, &state.coredump_name, path) {
+        Ok(()) => eprintln!("core dumped at {path}"),
+        Err(coredump_err) => eprintln!("warning: coredump failed to generate: {coredump_err}"),
+    }
+}
+
 struct HostHandlerState {
     cmd: ServeCommand,
     component: Component,
+    /// The component's modules prepared for `--profile=guest`, shared by every
+    /// instance's profiler; `None` when guest profiling is disabled.
+    #[cfg(feature = "profiling")]
+    guest_profiler_modules: Option<wasmtime::GuestProfilerModules>,
     request_headers: RequestHeaders,
     max_instance_reuse_count: usize,
     max_instance_concurrent_reuse_count: usize,
@@ -955,7 +1051,7 @@ struct HostHandlerState {
 
 impl HostHandlerState {
     async fn instantiate_into(&self, store: &mut Store<Host>) -> Result<Proxy> {
-        let write_profile = setup_epoch_handler(&self.cmd, &mut *store, self.component.clone())?;
+        let write_profile = setup_epoch_handler(self, &mut *store)?;
         store.data_mut().write_profile = Some(write_profile);
         self.instance.instantiate_async(&mut *store).await
     }
@@ -975,26 +1071,61 @@ impl HandlerState for HostHandlerState {
             .new_store(self.component.engine(), Some(instance_id))?;
         let proxy = self.instantiate_into(&mut store).await?;
 
+        let request_timeout = self
+            .cmd
+            .run
+            .common
+            .wasm
+            .timeout
+            .map(|t| *t)
+            .unwrap_or(Duration::MAX);
+        let post_return_timeout = self
+            .cmd
+            .post_return_timeout
+            .map(|t| *t)
+            .unwrap_or(request_timeout);
+
         Ok(Instance {
             store,
             proxy,
             view: wasmtime_wasi_http::WasiHttpView::http,
             expiration: HostWorkerExpiration {
                 idle_timeout: self.cmd.idle_instance_timeout,
-                request_timeout: self.cmd.run.common.wasm.timeout.unwrap_or(Duration::MAX),
+                request_timeout,
+                post_return_timeout,
                 sleep: tokio::time::sleep(Duration::MAX),
             },
             state: HostWorkerState {
                 max_instance_reuse_count: self.max_instance_reuse_count,
                 max_instance_concurrent_reuse_count: self.max_instance_concurrent_reuse_count,
                 instance_id,
-                request_timeout: self.cmd.run.common.wasm.timeout.unwrap_or(Duration::MAX),
+                request_timeout,
+                #[cfg(feature = "coredump")]
+                coredump: self.cmd.run.common.debug.coredump.clone(),
+                #[cfg(feature = "coredump")]
+                coredump_name: self.cmd.component.to_str().unwrap_or("unknown").to_string(),
             },
         })
     }
 }
 
 use shutdown::GracefulShutdown;
+
+/// Waits for ctrl-c or, on Unix, SIGTERM (as sent by systemd and docker).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).unwrap();
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r.unwrap(),
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.unwrap();
+}
+
 mod shutdown {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1166,15 +1297,18 @@ impl Drop for EpochThread {
 
 type WriteProfile = Box<dyn FnOnce(StoreContextMut<Host>) + Send>;
 
-fn setup_epoch_handler(
-    cmd: &ServeCommand,
-    store: &mut Store<Host>,
-    component: Component,
-) -> Result<WriteProfile> {
+fn setup_epoch_handler(state: &HostHandlerState, store: &mut Store<Host>) -> Result<WriteProfile> {
+    let cmd = &state.cmd;
     // Profiling Enabled
     if let Some(Profile::Guest { interval, path }) = &cmd.run.profile {
         #[cfg(feature = "profiling")]
-        return setup_guest_profiler(store, path.clone(), *interval, component.clone());
+        {
+            let modules = state
+                .guest_profiler_modules
+                .as_ref()
+                .expect("modules are prepared when guest profiling is enabled");
+            return setup_guest_profiler(store, path.clone(), *interval, modules);
+        }
         #[cfg(not(feature = "profiling"))]
         {
             let _ = (path, interval);
@@ -1182,8 +1316,11 @@ fn setup_epoch_handler(
         }
     }
 
-    // Profiling disabled but there's a global request timeout
-    if cmd.run.common.wasm.timeout.is_some() || cmd.run.common.debug.debugger.is_some() {
+    // Profiling disabled but there's a global request or post-return timeout
+    if cmd.run.common.wasm.timeout.is_some()
+        || cmd.post_return_timeout.is_some()
+        || cmd.run.common.debug.debugger.is_some()
+    {
         store.epoch_deadline_async_yield_and_update(1);
         store.set_epoch_deadline(1);
     }
@@ -1196,19 +1333,17 @@ fn setup_guest_profiler(
     store: &mut Store<Host>,
     path: String,
     interval: Duration,
-    component: Component,
+    modules: &wasmtime::GuestProfilerModules,
 ) -> Result<WriteProfile> {
     use wasmtime::{AsContext, GuestProfiler, StoreContext, StoreContextMut};
 
     let module_name = "<main>";
 
-    store.data_mut().guest_profiler = Some(Arc::new(GuestProfiler::new_component(
-        store.engine(),
+    store.data_mut().guest_profiler = Some(Arc::new(GuestProfiler::new_with_modules(
         module_name,
         interval,
-        component,
-        std::iter::empty(),
-    )?));
+        modules,
+    )));
 
     fn sample(
         mut store: wasmtime::StoreHookState<Host>,
@@ -1258,36 +1393,82 @@ fn setup_guest_profiler(
 
 type Request = hyper::Request<hyper::body::Incoming>;
 
+/// Drive a connection until it completes or the server shuts down.
+async fn drive_connection<F, G, E>(conn: F, shutdown: &GracefulShutdown, graceful: G)
+where
+    F: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Debug,
+    G: FnOnce(std::pin::Pin<&mut F>),
+{
+    let mut conn = std::pin::pin!(conn);
+    let result = tokio::select! {
+        result = conn.as_mut() => result,
+        _ = shutdown.requested() => {
+            graceful(conn.as_mut());
+            conn.await
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e:?}");
+    }
+}
+
 async fn handle_client(
     client: impl AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
-    handler: &ProxyHandler<HostHandlerState>,
-    shutdown: &GracefulShutdown,
+    handler: ProxyHandler<HostHandlerState>,
+    shutdown: Arc<GracefulShutdown>,
     debuggee_store: Option<&mut Store<Host>>,
 ) {
-    // Hyper's `service_fn` takes an `Fn` closure, so to bridge the need to
-    // transfer a mutable store to each request for debugging a tokio mutex is
-    // used. The tokio mutex is required as the returned future must also be
-    // `Send`.
-    let lock = &debuggee_store.map(tokio::sync::Mutex::new);
+    // A debugger drives one connection synchronously, so keep that path on
+    // HTTP/1.1; the auto builder needs a `'static` service future.
+    if let Some(store) = debuggee_store {
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(store));
+        let conn = hyper::server::conn::http1::Builder::new()
+            .keep_alive(true)
+            .serve_connection(
+                TokioIo::new(client),
+                hyper::service::service_fn(move |req| {
+                    let lock = lock.clone();
+                    let handler = handler.clone();
+                    async move {
+                        let mut store = lock.lock().await;
+                        match handle_request(&handler, Some(&mut store), req).await {
+                            Ok(r) => Ok::<_, Infallible>(r),
+                            Err(e) => Ok(error_response(e)),
+                        }
+                    }
+                }),
+            );
+        drive_connection(conn, &shutdown, |conn| conn.graceful_shutdown()).await;
+        return;
+    }
 
-    let conn = http1::Builder::new().keep_alive(true).serve_connection(
+    let builder = auto::Builder::new(TokioExecutor::new());
+    let conn = builder.serve_connection_with_upgrades(
         TokioIo::new(client),
-        hyper::service::service_fn(move |req| async move {
-            let mut debuggee_store = match &lock {
-                Some(store) => Some(store.lock().await),
-                None => None,
-            };
-            let debuggee_store = debuggee_store.as_mut().map(|s| &mut ***s);
-            match handle_request(handler, debuggee_store, req).await {
-                Ok(r) => Ok::<_, Infallible>(r),
-                Err(e) => {
-                    eprintln!("error: {e:?}");
-                    let status = e
-                        .downcast_ref::<ErrorResponse>()
-                        .map(|e| e.status())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    let error_html = format!(
-                        "\
+        hyper::service::service_fn(move |req| {
+            let handler = handler.clone();
+            async move {
+                match handle_request(&handler, None, req).await {
+                    Ok(r) => Ok::<_, Infallible>(r),
+                    Err(e) => Ok(error_response(e)),
+                }
+            }
+        }),
+    );
+    // Use hyper's built-in support for graceful shutdown whenever the server
+    // here gets a shutdown request.
+    drive_connection(conn, &shutdown, |conn| conn.graceful_shutdown()).await;
+}
+
+fn error_response(e: wasmtime::Error) -> Response<wasmtime_wasi_http::WasiBody> {
+    eprintln!("error: {e:?}");
+    let status = e
+        .downcast_ref::<ErrorResponse>()
+        .map(|e| e.status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let error_html = format!(
+        "\
 <!doctype html>
 <html>
 <head>
@@ -1301,34 +1482,16 @@ async fn handle_client(
     </center>
 </body>
 </html>"
-                    );
-                    Ok(Response::builder()
-                        .status(status)
-                        .header("Content-Type", "text/html; charset=UTF-8")
-                        .body(
-                            Full::new(bytes::Bytes::from(error_html))
-                                .map_err(|_| unreachable!())
-                                .boxed_unsync(),
-                        )
-                        .unwrap())
-                }
-            }
-        }),
     );
-    let mut conn = std::pin::pin!(conn);
-
-    // Use hyper's built-in support for graceful shutdown whenever the server
-    // here gets a shutdown request.
-    let result = tokio::select! {
-        result = conn.as_mut() => result,
-        _ = shutdown.requested() => {
-            conn.as_mut().graceful_shutdown();
-            conn.await
-        }
-    };
-    if let Err(e) = result {
-        eprintln!("error: {e:?}");
-    }
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "text/html; charset=UTF-8")
+        .body(
+            Full::new(bytes::Bytes::from(error_html))
+                .map_err(|_| unreachable!())
+                .boxed_unsync(),
+        )
+        .unwrap()
 }
 
 async fn handle_request(
@@ -1514,8 +1677,15 @@ impl wasmtime_wasi::cli::IsTerminal for LogStream {
     }
 }
 
+const LOG_WRITE_BUDGET: usize = 64 * 1024;
+
 impl wasmtime_wasi::p2::OutputStream for LogStream {
     fn write(&mut self, bytes: bytes::Bytes) -> StreamResult<()> {
+        if bytes.len() > LOG_WRITE_BUDGET {
+            return Err(StreamError::Trap(wasmtime::format_err!(
+                "write exceeded budget"
+            )));
+        }
         self.write_all(&bytes)
             .map_err(|e| StreamError::LastOperationFailed(e.into()))?;
         Ok(())
@@ -1526,7 +1696,7 @@ impl wasmtime_wasi::p2::OutputStream for LogStream {
     }
 
     fn check_write(&mut self) -> StreamResult<usize> {
-        Ok(64 * 1024)
+        Ok(LOG_WRITE_BUDGET)
     }
 }
 

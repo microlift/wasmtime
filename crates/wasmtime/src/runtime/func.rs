@@ -943,6 +943,7 @@ impl Func {
     ///   via [`Func::new`], for example.
     /// * The `store` provided is configured to require `call_async` to be used
     ///   instead, such as with epochs or fuel.
+    /// * The call is recursive from within e.g. a `call_async` invocation.
     ///
     /// Errors typically indicate that execution of WebAssembly was halted
     /// mid-way and did not complete after the error condition happened.
@@ -1004,6 +1005,7 @@ impl Func {
     ///   types and such.
     /// * Reference types like `externref` and `funcref` are valid at the
     ///   time of this call and for the `store` specified.
+    /// * The call is _not_ recursive from within e.g. a `call_async` invocation.
     ///
     /// These invariants are all upheld for you with [`Func::call`] and
     /// [`TypedFunc::call`].
@@ -1467,6 +1469,13 @@ pub(crate) fn invoke_wasm_and_catch_traps<T>(
     uncaught_exception: crate::runtime::vm::UncaughtException,
     closure: impl FnMut(NonNull<VMContext>, Option<InterpreterRef<'_>>) -> bool,
 ) -> Result<()> {
+    // A store containing components is poisoned once anything in it traps, and
+    // no wasm may run in it afterwards.
+    #[cfg(feature = "component-model")]
+    if !store.0.may_enter() {
+        return Err(crate::Trap::CannotEnterComponent.into());
+    }
+
     // The `enter_wasm` call below will reset the store context's
     // `stack_chain` to a new `InitialStack`, pointing to the
     // stack-allocated `initial_stack_csi`.
@@ -2769,10 +2778,6 @@ impl HostFunc {
     unsafe fn into_func(self, store: &mut StoreOpaque) -> Result<Func, OutOfMemory> {
         self.validate_store(store);
 
-        // This function could be called by a guest at any time, and it requires
-        // fibers, so the store now required async entrypoints.
-        store.set_async_required(self.asyncness);
-
         let (funcrefs, modules) = store.func_refs_and_modules();
         let funcref = funcrefs.push_box_host(try_new::<Box<_>>(self)?, modules)?;
         // SAFETY: this funcref was just pushed within `store`, so it's safe to
@@ -2789,6 +2794,10 @@ impl HostFunc {
             Engine::same(&self.engine, store.engine()),
             "cannot use a store with a different engine than a linker was created with",
         );
+
+        // This function could be called by a guest at any time, and it requires
+        // fibers, so the store now required async entrypoints.
+        store.set_async_required(self.asyncness);
     }
 
     pub(crate) fn engine(&self) -> &Engine {

@@ -4,6 +4,7 @@ use crate::runtime::{AbortOnDropJoinHandle, spawn_blocking};
 use crate::{NamedId, WasiCtxNamedView};
 use std::collections::hash_map;
 use std::marker;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::SystemTime;
 use tracing::debug;
@@ -65,10 +66,21 @@ impl HasData for WasiFilesystem {
     type Data<'a> = WasiFilesystemCtxView<'a>;
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WasiFilesystemCtx {
     pub(crate) allow_blocking_current_thread: bool,
     pub(crate) preopens: Vec<(Dir, String)>,
+    pub(crate) max_io_size: NonZeroUsize,
+}
+
+impl Default for WasiFilesystemCtx {
+    fn default() -> Self {
+        Self {
+            allow_blocking_current_thread: false,
+            preopens: Vec::new(),
+            max_io_size: crate::DEFAULT_MAX_IO_SIZE,
+        }
+    }
 }
 
 pub struct WasiFilesystemCtxView<'a> {
@@ -1309,9 +1321,11 @@ pub trait WasiFilesystemNamedView: Send + 'static {
     /// embedder-allocated id is then passed back here when the corresponding
     /// imported function is invoked.
     ///
-    /// Note that the [`ResourceTable`] referenced in the returned
-    /// [`WasiFilesystemCtxView`] need not be unique. It's ok to use the same
-    /// [`ResourceTable`] for all imports. This is not a guest-visible
-    /// abstraction and just helps the host allocate and manage state.
+    /// It's strongly recommended, though not always required, that the
+    /// [`ResourceTable`] in the returned [`WasiFilesystemCtxView`] is the same
+    /// table that the default context, [`WasiFilesystemView::filesystem`],
+    /// uses. Resources created through a named import can be used through
+    /// interfaces bound to the default context (and vice versa), and with
+    /// separate tables those lookups fail or find another context's resources.
     fn filesystem(&mut self, id: NamedId) -> WasiFilesystemCtxView<'_>;
 }

@@ -10,7 +10,7 @@
 
 use crate::{
     FrameInstPos, FrameStackShape, FrameStateSlotOffset, FrameTableDescriptorIndex, FrameValType,
-    FuncKey, ModulePC, WasmHeapTopType, WasmValType, prelude::*,
+    FuncKey, ModulePC, StaticModuleIndex, WasmHeapTopType, WasmValType, prelude::*,
 };
 use object::{LittleEndian, U32};
 use std::collections::{HashMap, hash_map::Entry};
@@ -197,6 +197,7 @@ impl FrameStateSlotBuilder {
 /// - `num_slot_descriptors`: u32
 /// - `num_progpoints`: u32
 /// - `num_breakpoints`: u32
+/// - `num_funcs`: u32
 /// - `frame_descriptor_pool_length`: u32
 /// - `progpoint_descriptor_pool_length`: u32
 /// - `breakpoint_patch_pool_length`: u32
@@ -211,13 +212,17 @@ impl FrameStateSlotBuilder {
 /// - `num_progpoints` times:
 ///   - progpoint descriptor offset: u32
 /// - `num_breakpoints` times:
-///    - Wasm PC: u32 (sorted order; may repeat)
+///    - static module index of the Wasm PC: u32
+/// - `num_breakpoints` times:
+///    - Wasm PC, relative to that module: u32 (sorted order; may repeat)
 /// - `num_breakpoints` times:
 ///    - patch offset in text: u32
 /// - `num_breakpoints` times:
 ///    - end of breakpoint patch data in pool: u32
 ///      (find the start by end of previous; patches are in the
 ///      pool in order and this saves storing redundant start/end values)
+/// - `num_funcs` times:
+///    - function start offset in text: u32 (sorted order)
 /// - frame descriptors (format described above; `frame_descriptor_pool_length` bytes)
 /// - progpoint descriptors (`progpoint_descriptor_pool_length` bytes)
 ///   - each descriptor: sequence of frames
@@ -240,11 +245,15 @@ pub struct FrameTableBuilder {
     progpoint_descriptor_offsets: Vec<U32<LittleEndian>>,
     progpoint_descriptor_data: Vec<U32<LittleEndian>>,
 
+    breakpoint_modules: Vec<U32<LittleEndian>>,
     breakpoint_pcs: Vec<U32<LittleEndian>>,
     breakpoint_patch_offsets: Vec<U32<LittleEndian>>,
     breakpoint_patch_data_ends: Vec<U32<LittleEndian>>,
 
     breakpoint_patch_data: Vec<u8>,
+
+    /// Start offsets of every function in the text section.
+    func_starts: Vec<U32<LittleEndian>>,
 }
 
 impl FrameTableBuilder {
@@ -271,6 +280,21 @@ impl FrameTableBuilder {
             .push(U32::new(LittleEndian, end));
 
         index
+    }
+
+    /// Record the start of a function in the text section.
+    ///
+    /// This must be called for every function in the text section
+    /// (whether or not it has any program points), in ascending
+    /// order of offset, so that program-point lookups do not fall
+    /// through into a preceding function's metadata.
+    pub fn add_func_start(&mut self, native_pc: u32) {
+        debug_assert!(
+            self.func_starts
+                .last()
+                .map_or(true, |last| last.get(LittleEndian) <= native_pc)
+        );
+        self.func_starts.push(U32::new(LittleEndian, native_pc));
     }
 
     /// Add one program point.
@@ -313,13 +337,18 @@ impl FrameTableBuilder {
         }
     }
 
-    /// Add one breakpoint patch.
+    /// Add one breakpoint patch, for a Wasm PC in the given module.
+    ///
+    /// Patches must be added in order of Wasm PC.
     pub fn add_breakpoint_patch(
         &mut self,
+        module: StaticModuleIndex,
         wasm_pc: ModulePC,
         patch_start_native_pc: u32,
         patch: &[u8],
     ) {
+        self.breakpoint_modules
+            .push(U32::new(LittleEndian, module.as_u32()));
         self.breakpoint_pcs
             .push(U32::new(LittleEndian, wasm_pc.raw()));
         self.breakpoint_patch_offsets
@@ -330,7 +359,7 @@ impl FrameTableBuilder {
             .push(U32::new(LittleEndian, end));
     }
 
-    /// Serialize the framd-table data section, taking a closure to
+    /// Serialize the frame-table data section, taking a closure to
     /// consume slices.
     pub fn serialize<F: FnMut(&[u8])>(&mut self, mut f: F) {
         // Pad `frame_descriptor_data` to a multiple of 4 bytes so
@@ -345,6 +374,8 @@ impl FrameTableBuilder {
         f(&num_prog_points.to_le_bytes());
         let num_breakpoints = u32::try_from(self.breakpoint_pcs.len()).unwrap();
         f(&num_breakpoints.to_le_bytes());
+        let num_funcs = u32::try_from(self.func_starts.len()).unwrap();
+        f(&num_funcs.to_le_bytes());
 
         let frame_descriptor_pool_length = u32::try_from(self.frame_descriptor_data.len()).unwrap();
         f(&frame_descriptor_pool_length.to_le_bytes());
@@ -358,9 +389,11 @@ impl FrameTableBuilder {
         f(object::bytes_of_slice(&self.frame_descriptor_fp_offsets));
         f(object::bytes_of_slice(&self.progpoint_pcs));
         f(object::bytes_of_slice(&self.progpoint_descriptor_offsets));
+        f(object::bytes_of_slice(&self.breakpoint_modules));
         f(object::bytes_of_slice(&self.breakpoint_pcs));
         f(object::bytes_of_slice(&self.breakpoint_patch_offsets));
         f(object::bytes_of_slice(&self.breakpoint_patch_data_ends));
+        f(object::bytes_of_slice(&self.func_starts));
         f(&self.frame_descriptor_data);
         f(object::bytes_of_slice(&self.progpoint_descriptor_data));
         f(&self.breakpoint_patch_data);

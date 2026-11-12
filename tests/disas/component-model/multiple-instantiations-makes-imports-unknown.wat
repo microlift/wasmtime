@@ -112,7 +112,7 @@
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
 ;;     sig0 = (i64 vmctx, i32, i64) -> i64 tail
-;;     fn0 = colocated u805306368:7 sig0
+;;     fn0 = colocated u805306368:6 sig0
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64):
@@ -129,7 +129,7 @@
 ;; @0080                               brif v13, block3(v15), block2
 ;;
 ;;                                 block2 cold:
-;;                                     v25 = iconst.i32 0
+;; @007e                               v25 = iconst.i32 0
 ;;                                     v26 = iconst.i64 0
 ;; @0080                               v19 = call fn0(v0, v25, v26)  ; v25 = 0, v26 = 0
 ;; @0080                               jump block3(v19)
@@ -188,7 +188,7 @@
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
 ;;     sig0 = (i64 vmctx, i32, i64) -> i64 tail
-;;     fn0 = colocated u805306368:7 sig0
+;;     fn0 = colocated u805306368:6 sig0
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64):
@@ -205,7 +205,7 @@
 ;; @010d                               brif v13, block3(v15), block2
 ;;
 ;;                                 block2 cold:
-;;                                     v25 = iconst.i32 0
+;; @010b                               v25 = iconst.i32 0
 ;;                                     v26 = iconst.i64 0
 ;; @010d                               v19 = call fn0(v0, v25, v26)  ; v25 = 0, v26 = 0
 ;; @010d                               jump block3(v19)
@@ -220,7 +220,7 @@
 ;; function u2:0(i64 vmctx, i64) -> i32 tail {
 ;;     region0 = 123 ""
 ;;     region1 = 160 ""
-;;     region2 = 13 ""
+;;     region2 = 75 ""
 ;;     region3 = 215 ""
 ;;     region4 = 105 ""
 ;;     region5 = 61 ""
@@ -242,7 +242,7 @@
 ;; function u2:1(i64 vmctx, i64) -> i32 tail {
 ;;     region0 = 123 ""
 ;;     region1 = 160 ""
-;;     region2 = 44 ""
+;;     region2 = 57 ""
 ;;     region3 = 87 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
@@ -261,7 +261,7 @@
 ;; function u2:2(i64 vmctx, i64) -> i64 tail {
 ;;     region0 = 123 ""
 ;;     region1 = 160 ""
-;;     region2 = 21 ""
+;;     region2 = 13 ""
 ;;     region3 = 93 ""
 ;;     region4 = 211 ""
 ;;     region5 = 99 ""
@@ -269,7 +269,7 @@
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
 ;;     sig0 = (i64 vmctx, i32, i64) -> i64 tail
-;;     fn0 = colocated u805306368:7 sig0
+;;     fn0 = colocated u805306368:6 sig0
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64):
@@ -287,7 +287,7 @@
 ;; @0190                               brif v15, block3(v17), block2
 ;;
 ;;                                 block2 cold:
-;;                                     v27 = iconst.i32 0
+;; @018e                               v27 = iconst.i32 0
 ;;                                     v28 = iconst.i64 0
 ;; @0190                               v21 = call fn0(v0, v27, v28)  ; v27 = 0, v28 = 0
 ;; @0190                               jump block3(v21)

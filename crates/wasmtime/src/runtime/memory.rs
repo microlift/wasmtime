@@ -6,11 +6,14 @@ use crate::trampoline::generate_memory_export;
 #[cfg(feature = "async")]
 use crate::vm::VMStore;
 use crate::{AsContext, AsContextMut, Engine, MemoryType, StoreContext, StoreContextMut};
+use alloc::sync::Arc;
+use core::any::Any;
 use core::cell::UnsafeCell;
 use core::fmt;
+use core::ops::Range;
 use core::slice;
 use core::time::Duration;
-use wasmtime_environ::DefinedMemoryIndex;
+use wasmtime_environ::{DefinedMemoryIndex, MemoryTunables};
 
 pub use crate::runtime::vm::WaitResult;
 
@@ -303,6 +306,7 @@ impl Memory {
         if ty.is_shared() {
             bail!("shared memories must be created through `SharedMemory`")
         }
+        store.bump_memory_count()?;
         Ok(generate_memory_export(store, limiter, &ty, None)
             .await?
             .unshared()
@@ -397,6 +401,33 @@ impl Memory {
         Ok(())
     }
 
+    /// Returns the [`LinearMemory`] backing this memory if it is of the concrete type `M`.
+    ///
+    /// This is intended for embedders that create memories with a custom
+    /// [`MemoryCreator`] (see [`Config::with_host_memory`](crate::Config::with_host_memory))
+    /// and need to inspect the created [`LinearMemory`] object after instantiation.
+    ///
+    /// Returns `None` if the memory is not of type `M`.
+    /// Keeping the concrete `M` returned by a [`MemoryCreator`] private
+    /// ensures that no other code with access to the store can obtain it.
+    ///
+    /// Note that this method will consider the entire store context provided as
+    /// borrowed for the duration of the lifetime of the returned reference.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this memory doesn't belong to `store`.
+    pub fn linear_memory<'a, M: LinearMemory, T: 'static>(
+        &self,
+        store: impl Into<StoreContext<'a, T>>,
+    ) -> Option<&'a M> {
+        let store: &'a StoreOpaque = store.into().0;
+        let memory: &'a dyn Any = store[self.instance]
+            .get_defined_memory(self.index)
+            .as_linear_memory()?;
+        memory.downcast_ref()
+    }
+
     /// Returns this memory as a native Rust slice.
     ///
     /// Note that this method will consider the entire store context provided as
@@ -465,6 +496,85 @@ impl Memory {
             let data = &mut *(store.data_mut() as *mut T);
             (self.data_mut(store), data)
         }
+    }
+
+    /// Returns `range` of this memory as a native Rust slice, or an error if
+    /// it is out of bounds.
+    ///
+    /// Note that this method will consider the entire store context provided as
+    /// borrowed for the duration of the lifetime of the returned slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this memory doesn't belong to `store`.
+    pub fn data_range<'a, T: 'static>(
+        &self,
+        store: impl Into<StoreContext<'a, T>>,
+        range: Range<usize>,
+    ) -> Result<&'a [u8], MemoryAccessError> {
+        self.data(store)
+            .get(range)
+            .ok_or(MemoryAccessError { _private: () })
+    }
+
+    /// Returns `range` of this memory as a native Rust mutable slice, or an
+    /// error if it is out of bounds.
+    ///
+    /// Unlike [`Memory::data_mut`], which hands out all of memory,
+    /// only this range is borrowed for modification, so that Wasmtime
+    /// knows precisely what the host may modify. Prefer this method
+    /// over `data_mut` plus a sub-slice operation: the additional
+    /// semantic information about written memory may be useful to
+    /// Wasmtime for efficiency reasons in some cases.
+    ///
+    /// Note that this method will consider the entire store context provided as
+    /// borrowed for the duration of the lifetime of the returned slice. See
+    /// [`Memory::data_ranges_and_store_data_mut`] to access multiple ranges
+    /// while also borrowing the store's data.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this memory doesn't belong to `store`.
+    pub fn data_range_mut<'a, T: 'static>(
+        &self,
+        store: impl Into<StoreContextMut<'a, T>>,
+        range: Range<usize>,
+    ) -> Result<&'a mut [u8], MemoryAccessError> {
+        let store = store.into();
+        MemoryRanges {
+            memory: *self,
+            store: store.0,
+        }
+        .into_range_mut(range)
+    }
+
+    /// Like [`Memory::data_and_store_mut`], but returns a [`MemoryRanges`]
+    /// through which ranges of memory are read and modified, rather than one
+    /// slice of all of memory, alongside the store's data (the `T` in
+    /// [`Store<T>`](crate::Store)).
+    ///
+    /// This is useful for host code that works with the store's `T` while
+    /// accessing several parts of memory, such as the bindings of a WASI
+    /// implementation: as with [`Memory::data_range_mut`], only the ranges
+    /// borrowed for modification are considered modified.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this memory doesn't belong to `store`.
+    pub fn data_ranges_and_store_data_mut<'a, T: 'static>(
+        &self,
+        store: impl Into<StoreContextMut<'a, T>>,
+    ) -> (MemoryRanges<'a>, &'a mut T) {
+        let store = store.into();
+        assert!(self.comes_from_same_store(store.0));
+        let (data, opaque) = store.0.data_and_opaque_mut();
+        (
+            MemoryRanges {
+                memory: *self,
+                store: opaque,
+            },
+            data,
+        )
     }
 
     /// Returns the base pointer, in the host's address space, that the memory
@@ -606,9 +716,10 @@ impl Memory {
     /// [`Store::limiter_async`](`crate::Store::limiter_async`). When using an
     /// async resource limiter, use [`Memory::grow_async`] instead.
     ///
-    /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
-    /// memory allocation fails. See the `OutOfMemory` type's documentation for
-    /// details on Wasmtime's out-of-memory handling.
+    /// This function will handle out-of-memory conditions and report an error
+    /// in such cases, see the `OutOfMemory` type's documentation for details on
+    /// Wasmtime's out-of-memory handling. Note that the `OutOfMemory` type may
+    /// not literally be returned for detecting this condition.
     ///
     /// # Panics
     ///
@@ -650,9 +761,8 @@ impl Memory {
     ///
     /// # Errors
     ///
-    /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
-    /// memory allocation fails. See the `OutOfMemory` type's documentation for
-    /// details on Wasmtime's out-of-memory handling.
+    /// This function will return errors for the same reasons as
+    /// [`Memory::grow`].
     #[cfg(feature = "async")]
     pub async fn grow_async(&self, mut store: impl AsContextMut, delta: u64) -> Result<u64> {
         let store = store.as_context_mut();
@@ -705,6 +815,32 @@ impl Memory {
         store.id() == self.instance.store_id()
     }
 
+    /// This memory's watchpoint shadow, if compiled code checks it.
+    pub(crate) fn vm_shadow<'a>(
+        &self,
+        store: &'a StoreOpaque,
+    ) -> Option<&'a crate::runtime::vm::ShadowMemory> {
+        store[self.instance].get_defined_memory(self.index).shadow()
+    }
+
+    /// This memory's watchpoint shadow, if compiled code checks it.
+    #[cfg(feature = "debug")]
+    pub(crate) fn vm_shadow_mut<'a>(
+        &self,
+        store: &'a mut StoreOpaque,
+    ) -> Option<&'a mut crate::runtime::vm::ShadowMemory> {
+        self.instance
+            .get_mut(store)
+            .get_defined_memory_mut(self.index)
+            .shadow_mut()
+    }
+
+    /// Whether this is the same memory as `other`.
+    #[cfg(feature = "debug")]
+    pub(crate) fn same(&self, other: &Memory) -> bool {
+        self.instance == other.instance && self.index == other.index
+    }
+
     /// Returns a stable identifier for this memory within its store.
     ///
     /// This allows distinguishing memories when introspecting them
@@ -731,24 +867,79 @@ impl Memory {
 /// MemoryCreator, one can supply wasmtime with custom allocated host managed
 /// memory.
 ///
-/// # Safety
-///
-/// The memory should be page aligned and a multiple of page size.
-/// To prevent possible silent overflows, the memory should be protected by a
-/// guard page.  Additionally the safety concerns explained in ['Memory'], for
-/// accessing the memory apply here as well.
-///
-/// The value returned by [`LinearMemory::byte_size`] must be at least the
-/// `minimum` size the memory was created with, must be at least `new_size`
-/// after a successful [`LinearMemory::grow_to`], and must never decrease.
-/// At least that many bytes starting at [`LinearMemory::as_ptr`] must be
-/// valid to read and write. Compiled WebAssembly code relies on these
-/// properties when performing bounds checks, so violating them can lead to
-/// out-of-bounds memory accesses.
-///
 /// Note that this is a relatively advanced feature and it is recommended to be
 /// familiar with wasmtime runtime code to use it.
-pub unsafe trait LinearMemory: Send + Sync + 'static {
+///
+/// In the following, `minimum`, `reserved_size_in_bytes`, and `guard_size_in_bytes` arguments are given to a
+/// [`MemoryCreator::new_memory`] implementation.
+///
+/// # Safety
+///
+/// Wasmtime's compiled code and runtime rely on the following invariants for memory safety.
+/// Note that while we strive to be thorough in this documentation, we do not guarantee that the
+/// following points are exhaustive.
+/// When using a custom memory backend in a security-sensitive context auditing just the external
+/// implementation of this trait is not sufficient.
+///
+/// - **Valid region.** From creation until the memory is dropped, the first
+/// [`byte_size`] bytes starting at the [`as_ptr`]
+/// memory location must be allocated, initialized, readable, and writeable.
+/// The pointer must be non-null.
+/// Nothing other than Wasmtime may read, write, unmap, or otherwise modify this region while the
+/// memory is in use by Wasmtime.
+/// If the memory moves (although see conditions on stability below), the previous region is no
+/// longer in use by Wasmtime.
+/// Moreover, be aware that Wasmtime currently has a soundness hole for shared memory,
+/// as multiple threads may access the same slice of memory mutably at the same time (aliasing) (see
+/// [issue #4203](https://github.com/bytecodealliance/wasmtime/issues/4203)).
+///
+/// - **Size.** [`byte_size`] must be at least `minimum` after creation
+/// and at least `new_size` after a successful call to [`grow_to`],
+/// and it must never decrease.
+///
+/// - **Base pointer stability.** A call to [`as_ptr`] must return the same
+/// address until the next successful call to [`grow_to`].
+/// Moreover, a successful [`grow_to(new_size)`][`grow_to`] call where `new_size` is at most the [`byte_capacity`](LinearMemory::byte_capacity)
+/// reported before the call must not change the result of [`as_ptr`].
+/// If static memory is forced (e.g. when using shared memory or when [`Config::memory_may_move`](crate::Config::memory_may_move) is disabled), Wasmtime will never ask the memory to grow beyond its [`byte_capacity`].
+///
+/// - **Base pointer alignment.** The base pointer returned by [`as_ptr`] must always be 8-byte aligned.
+/// Moreover, if `guard_size_in_bytes` is non-zero, or `reserved_size_in_bytes` is `Some` and non-zero, then [`as_ptr`] must be
+/// aligned to the host page size at all times.
+///
+/// - **Inaccessible region.** If: `guard_size_in_bytes` is non-zero, or `reserved_size_in_bytes` is `Some` and non-zero;
+/// then every byte from `as_ptr() + byte_size()`, rounded up to the next host page boundary, up to
+/// `as_ptr() + max(reserved_size_in_bytes, byte_size()) + guard_size_in_bytes` must be
+/// inaccessible, so that any access to it faults. This must hold at all times, including after growth.
+///
+/// - **Shared access.** Embedders can obtain `&Self` through [`Memory::linear_memory`] whenever
+/// the owning store is not in use. Methods taking `&self` must therefore be safe to call at any
+/// such time, from any thread, and must not hand out mutable access to state that Wasmtime or
+/// WebAssembly code also mutates, such as the memory's contents.
+///
+/// Additionally, observe the safety requirements when the memory is accessed, as explained in [`Memory`].
+///
+/// # Correctness
+///
+/// The following constraints do not cause memory safety issues, but break WebAssembly semantics,
+/// or expose potentially unwanted data to WebAssembly programs:
+///
+/// - [`byte_size`] should be exactly `minimum` after creation and exactly `new_size` after a
+/// successful call to [`grow_to(new_size)`][`grow_to`]. Wasmtime only requests sizes that are
+/// multiples of the Wasm page size.
+///
+/// - The memory's contents must be zeroed at creation, and bytes made accessible by [`grow_to`] must
+/// be zeroed.
+///
+/// - If [`init_from_image`] returns `Ok(true)`, then the bytes at [`MemoryImage::linear_memory_offset`]
+/// must equal the image and all other bytes must be zero.
+///
+/// [`grow_to`]: LinearMemory::grow_to
+/// [`byte_size`]: LinearMemory::byte_size
+/// [`as_ptr`]: LinearMemory::as_ptr
+/// [`byte_capacity`]: LinearMemory::byte_capacity
+/// [`init_from_image`]: LinearMemory::init_from_image
+pub unsafe trait LinearMemory: Any + Send + Sync {
     /// Returns the number of allocated bytes which are accessible at this time.
     fn byte_size(&self) -> usize;
 
@@ -767,6 +958,151 @@ pub unsafe trait LinearMemory: Send + Sync + 'static {
 
     /// Return the allocated memory as a mutable pointer to u8.
     fn as_ptr(&self) -> *mut u8;
+
+    /// Optionally initializes this memory's contents from a copy-on-write
+    /// [`MemoryImage`].
+    ///
+    /// When [copy-on-write memory initialization][cow_config] is enabled and a
+    /// module's data segments for this memory can be represented as an image,
+    /// Wasmtime calls this method once, right after the memory is created
+    /// and before anything else reads or writes it.
+    ///
+    /// If the function succeeds with `false`, the runtime assumes the memory was not initialized.
+    /// It then fully copies the module's data segments into the memory region.
+    /// This is always correct and is essentially equivalent to CoW being disabled.
+    ///
+    /// If the function succeeds with `true`, the runtime assumes the memory's contents match `image` exactly.
+    /// The bytes of the image must start at [`MemoryImage::linear_memory_offset`] and all other bytes must be zero.
+    ///
+    /// ## Shortcut for memory maps
+    ///
+    /// [`MemoryImage`] exposes a shortcut, [`MemoryImage::map_at`], which allows an implementation
+    /// backed by a memory map to replace a portion of its mapping with the pages of the image.
+    /// Consult that function's documentation for safety notes.
+    ///
+    /// Returning an error causes instantiation to fail with that error.
+    ///
+    /// [cow_config]: crate::Config::memory_init_cow
+    fn init_from_image(&mut self, image: &MemoryImage) -> Result<bool> {
+        let _ = image;
+        Ok(false)
+    }
+}
+
+/// A copy-on-write image of the initial contents of a linear memory.
+///
+/// When [`Config::memory_init_cow`](crate::Config::memory_init_cow) is enabled
+/// Wasmtime prepares, where possible, an image of a module's data segments for
+/// each of its linear memories that can be mapped into memory copy-on-write
+/// instead of being copied byte-by-byte. Such images are handed to
+/// [`LinearMemory::init_from_image`] for the specific memory implementation to map into its
+/// underlying representation.
+///
+/// An image covers [`len()`](MemoryImage::len) bytes of the linear memory starting at
+/// [`linear_memory_offset()`](MemoryImage::linear_memory_offset).
+/// Both values are multiples of the host page size, and the image always lies within
+/// the minimum size of the memory it was created for.
+/// All other bytes are expected to be zero.
+///
+/// Cloning a `MemoryImage` is cheap and keeps the underlying image alive.
+#[derive(Clone)]
+pub struct MemoryImage {
+    image: Arc<vm::MemoryImage>,
+}
+
+impl MemoryImage {
+    pub(crate) fn new(image: Arc<vm::MemoryImage>) -> MemoryImage {
+        MemoryImage { image }
+    }
+
+    /// This is a convenience method for the internal `MmapMemory` to access the underlying image
+    /// directly and use its [`map_at`](vm::MemoryImage::map_at) function.
+    #[cfg(has_virtual_memory)]
+    pub(crate) fn vm(&self) -> &vm::MemoryImage {
+        &self.image
+    }
+
+    /// Returns the offset, in bytes, within linear memory where this image
+    /// starts.
+    ///
+    /// This is guaranteed to be a multiple of the host page size.
+    pub fn linear_memory_offset(&self) -> usize {
+        self.image.linear_memory_offset()
+    }
+
+    /// Returns the length, in bytes, of this image.
+    ///
+    /// This is guaranteed to be a multiple of the host page size.
+    pub fn len(&self) -> usize {
+        self.image.len()
+    }
+
+    /// Returns whether this image is empty (length equal to zero).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the bytes of this image.
+    ///
+    /// The returned slice is [`len()`](MemoryImage::len) bytes long and holds
+    /// the initial contents of linear memory starting at
+    /// [`linear_memory_offset()`](MemoryImage::linear_memory_offset). All
+    /// bytes of the memory outside of that range are initially zero.
+    pub fn data(&self) -> &[u8] {
+        self.image.data()
+    }
+
+    /// Maps this image copy-on-write into the linear memory starting at
+    /// `base`.
+    ///
+    /// The bytes `base + linear_memory_offset()` up to
+    /// `base + linear_memory_offset() + len()` are replaced with a private,
+    /// readable and writable copy-on-write mapping of the image. Nothing
+    /// outside of that range is modified.
+    ///
+    /// Returns an error if `base` is not aligned to the host page size or if
+    /// the underlying mapping operation fails.
+    ///
+    /// # Safety
+    ///
+    /// The caller must exclusively own the virtual memory range being mapped
+    /// over, nothing may hold references into it, and it must be valid for
+    /// its pages to be replaced by a new mapping (for example by `mmap` with
+    /// `MAP_FIXED` on Unix). Any previous contents and memory protections of
+    /// that range are lost. The mapping lives until the range is unmapped or
+    /// mapped over again by its owner. In particular, the runtime does not unmap the image by itself.
+    /// The owner of the virtual memory range must clean it up after usage.
+    ///
+    /// The typical usage is owning a memory-mapped region and requesting the image to be mapped
+    /// into a subrange of that mapping. Unmapping the entire region at the end of the memory's
+    /// lifetime takes care of the cleanup.
+    pub unsafe fn map_at(&self, base: *mut u8) -> Result<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.image.map_at_ptr(base) }
+    }
+}
+
+impl fmt::Debug for MemoryImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryImage")
+            .field("linear_memory_offset", &self.linear_memory_offset())
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for MemoryImage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.image, &other.image)
+    }
+}
+
+impl Eq for MemoryImage {}
+
+impl core::hash::Hash for MemoryImage {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::ptr::hash(Arc::as_ptr(&self.image), state)
+    }
 }
 
 /// A memory creator. Can be used to provide a memory creator
@@ -782,45 +1118,138 @@ pub unsafe trait LinearMemory: Send + Sync + 'static {
 /// Note that this is a relatively advanced feature and it is recommended to be
 /// familiar with Wasmtime runtime code to use it.
 pub unsafe trait MemoryCreator: Send + Sync {
-    /// Create a new `LinearMemory` object from the specified parameters.
+    /// Create a new [`LinearMemory`] object from the specified parameters.
     ///
-    /// The type of memory being created is specified by `ty` which indicates
+    /// The returned memory must satisfy all of the properties of the [`MemoryRequest`]
+    /// and be zero filled.
+    fn new_memory(&self, request: &MemoryRequest<'_>) -> Result<Box<dyn LinearMemory>>;
+}
+
+/// The kind of memory that [`MemoryCreator`] is asked to create.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MemoryKind {
+    /// A standard WebAssembly linear memory (module or host).
+    LinearMemory,
+    /// The memory backing a store's GC heap.
+    ///
+    /// It differs from standard linear memory:
+    /// - It is created lazily, at most once per store: when a module that needs a GC heap is
+    ///   instantiated or when the first GC object is allocated. This might happen in the middle of
+    ///   execution of WebAssembly code.
+    /// - It grows as GC objects are allocated, independently of `memory.grow`.
+    /// - Its contents are Wasmtime's internal representation of GC objects, not data of the guest
+    ///   program. They are only meaningful to the store that created the GC heap, so they should not
+    ///   be shared, persisted, copied to other memories, etc.
+    GcHeap,
+}
+
+impl From<wasmtime_environ::MemoryKind> for MemoryKind {
+    fn from(value: wasmtime_environ::MemoryKind) -> Self {
+        match value {
+            wasmtime_environ::MemoryKind::LinearMemory => Self::LinearMemory,
+            wasmtime_environ::MemoryKind::GcHeap => Self::GcHeap,
+        }
+    }
+}
+
+/// A request to a [`MemoryCreator::new_memory`].
+pub struct MemoryRequest<'a> {
+    ty: &'a wasmtime_environ::Memory,
+    tunables: &'a MemoryTunables<'a>,
+    minimum: usize,
+    maximum: Option<usize>,
+}
+
+impl<'a> MemoryRequest<'a> {
+    pub(crate) fn new(
+        ty: &'a wasmtime_environ::Memory,
+        tunables: &'a MemoryTunables<'a>,
+        minimum: usize,
+        maximum: Option<usize>,
+    ) -> Self {
+        Self {
+            ty,
+            tunables,
+            minimum,
+            maximum,
+        }
+    }
+
+    /// The type of memory being created. Indicates
     /// both the minimum and maximum size, in wasm pages. The minimum and
-    /// maximum sizes, in bytes, are also specified as parameters to avoid
-    /// integer conversion if desired.
-    ///
-    /// The `reserved_size_in_bytes` value indicates the expected size of the
-    /// reservation that is to be made for this memory. If this value is `None`
-    /// than the implementation is free to allocate memory as it sees fit. If
-    /// the value is `Some`, however, then the implementation is expected to
-    /// reserve that many bytes for the memory's allocation, plus the guard
+    /// maximum sizes, in bytes, are also specified as [`minimum`](Self::minimum) and [`maximum`](Self::maximum)
+    /// to avoid integer conversion if desired.
+    pub fn ty(&self) -> MemoryType {
+        MemoryType::from_wasmtime_memory(self.ty)
+    }
+
+    /// Minimum size of the memory in bytes.
+    /// Same as the minimum of [`ty`](Self::ty), but in bytes.
+    pub fn minimum(&self) -> usize {
+        self.minimum
+    }
+
+    /// Limit on the maximum size of the memory in bytes, if any.
+    /// Same as the maximum of [`ty`](Self::ty), but in bytes.
+    pub fn maximum(&self) -> Option<usize> {
+        self.maximum
+    }
+
+    /// Indicates the expected size of the reservation that is to be made for this memory.
+    /// The implementation must reserve this many bytes for the memory's allocation, plus the guard
     /// size at the end. Note that this reservation need only be a virtual
     /// memory reservation, physical memory does not need to be allocated
-    /// immediately. In this case `grow` should never move the base pointer and
-    /// the maximum size of `ty` is guaranteed to fit within
-    /// `reserved_size_in_bytes`.
+    /// immediately.
     ///
-    /// The `guard_size_in_bytes` parameter indicates how many bytes of space,
-    /// after the memory allocation, is expected to be unmapped. JIT code will
+    /// If this value is not zero, [`grow_to`](LinearMemory::grow_to) should never move the base pointer and
+    /// the maximum size of [`ty`](Self::ty) is guaranteed to fit within `reserved_size_in_bytes`.
+    ///
+    /// This value is tuned from the various [`Config`](crate::Config) methods about
+    /// memory sizes/guards. It is guaranteed to be a multiple of the system page size.
+    pub fn reserved_size_in_bytes(&self) -> usize {
+        usize::try_from(self.tunables.reservation()).unwrap()
+    }
+
+    /// Indicates how many bytes of space after the memory allocation is expected to be unmapped. JIT code will
     /// elide bounds checks based on the `guard_size_in_bytes` provided, so for
     /// JIT code to work correctly the memory returned will need to be properly
     /// guarded with `guard_size_in_bytes` bytes left unmapped after the base
     /// allocation.
     ///
-    /// Note that the `reserved_size_in_bytes` and `guard_size_in_bytes` options
-    /// are tuned from the various [`Config`](crate::Config) methods about
-    /// memory sizes/guards. Additionally these two values are guaranteed to be
-    /// multiples of the system page size.
-    ///
-    /// Memory created from this method should be zero filled.
-    fn new_memory(
-        &self,
-        ty: MemoryType,
-        minimum: usize,
-        maximum: Option<usize>,
-        reserved_size_in_bytes: Option<usize>,
-        guard_size_in_bytes: usize,
-    ) -> Result<Box<dyn LinearMemory>, String>;
+    /// This value is tuned from the various [`Config`](crate::Config) methods about
+    /// memory sizes/guards. It is guaranteed to be a multiple of the system page size.
+    pub fn guard_size_in_bytes(&self) -> usize {
+        usize::try_from(self.tunables.guard_size()).unwrap()
+    }
+
+    /// What kind of memory is requested.
+    pub fn kind(&self) -> MemoryKind {
+        self.tunables.kind().into()
+    }
+
+    /// Internal parameter: detailed internal representation of the memory being created.
+    pub(crate) fn wasmtime_memory(&self) -> &'a wasmtime_environ::Memory {
+        self.ty
+    }
+
+    /// Internal parameter: all the tunables, including those not exposed to the public API.
+    pub(crate) fn tunables(&self) -> &'a MemoryTunables<'a> {
+        self.tunables
+    }
+}
+
+impl fmt::Debug for MemoryRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryRequest")
+            .field("ty", &self.ty())
+            .field("minimum", &self.minimum)
+            .field("maximum", &self.maximum)
+            .field("reserved_size_in_bytes", &self.reserved_size_in_bytes())
+            .field("guard_size_in_bytes", &self.guard_size_in_bytes())
+            .field("kind", &self.kind())
+            .finish()
+    }
 }
 
 /// A constructor for externally-created shared memory.
@@ -967,14 +1396,8 @@ impl SharedMemory {
     ///
     /// # Errors
     ///
-    /// Returns an error if memory could not be grown, for example if it exceeds
-    /// the maximum limits of this memory. A
-    /// [`ResourceLimiter`](crate::ResourceLimiter) is another example of
-    /// preventing a memory to grow.
-    ///
-    /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
-    /// memory allocation fails. See the `OutOfMemory` type's documentation for
-    /// details on Wasmtime's out-of-memory handling.
+    /// This function will return errors for a similar reason as
+    /// [`Memory::grow`].
     pub fn grow(&self, delta: u64) -> Result<u64> {
         match self.vm.grow(delta)? {
             Some((old_size, _new_size)) => {
@@ -1170,5 +1593,194 @@ mod tests {
         assert!(m1.hash_key(&store.as_context().0) != m3.hash_key(&store.as_context().0));
 
         Ok(())
+    }
+
+    /// Offset of the data segment used by the `MemoryImage` tests: inside the
+    /// second Wasm page, but not at the start of a host page.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    const IMAGE_DATA_OFFSET: usize = 0x10000 + 8;
+
+    /// Compiles a module whose single memory is initialized by one data segment
+    /// at `IMAGE_DATA_OFFSET` and returns the CoW image Wasmtime builds for it.
+    /// The module is never instantiated, we just take the image of the memory.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn memory_image_for_data(data: &str) -> Result<MemoryImage> {
+        let mut config = Config::new();
+        config.memory_init_cow(true);
+        let engine = Engine::new(&config)?;
+        let module = Module::new(
+            &engine,
+            // Module with (at least) 2 pages of memory with data written at IMAGE_DATA_OFFSET.
+            format!("(module (memory 2) (data (i32.const {IMAGE_DATA_OFFSET}) \"{data}\"))"),
+        )?;
+        let images = module.memory_images()?.expect("module has memory images");
+        let image = images
+            .get_memory_image(wasmtime_environ::DefinedMemoryIndex::from_u32(0))
+            .expect("memory 0 has an image");
+        Ok(MemoryImage::new(image.clone()))
+    }
+
+    /// The public accessors report the internal image's placement, and:
+    /// - both values are multiples of the host page size; and
+    /// - the image covers the module's data.
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn memory_image_accessors() -> Result<()> {
+        let page_size = crate::runtime::vm::host_page_size();
+        let image = memory_image_for_data("hello")?;
+        let offset = image.linear_memory_offset();
+        let len = image.len();
+
+        assert_eq!(offset, image.vm().linear_memory_offset());
+        assert_eq!(len, image.vm().len());
+        assert_eq!(offset % page_size, 0);
+        assert_eq!(len % page_size, 0);
+        assert!(!image.is_empty());
+        // Image starts at or before the data...
+        assert!(offset <= IMAGE_DATA_OFFSET);
+        // ... and reaches past the end of the data.
+        assert!(offset + len >= IMAGE_DATA_OFFSET + "hello".len());
+
+        let data = image.data();
+        assert_eq!(data.len(), len);
+        assert_eq!(data, image.vm().data());
+        let data_start = IMAGE_DATA_OFFSET - offset;
+        assert_eq!(&data[data_start..][..5], b"hello");
+        assert!(data[..data_start].iter().all(|b| *b == 0));
+        assert!(data[data_start + 5..].iter().all(|b| *b == 0));
+
+        // Clones share the same underlying image.
+        let clone = image.clone();
+        assert!(core::ptr::eq(clone.vm(), image.vm()));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn memory_image_identity() -> Result<()> {
+        use std::hash::{BuildHasher, RandomState};
+
+        let mut config = Config::new();
+        config.memory_init_cow(true);
+        let engine = Engine::new(&config)?;
+        let wat = r#"(module (memory 1) (data (i32.const 0) "hello"))"#;
+        let image_of = |module: &Module| -> Result<MemoryImage> {
+            let images = module.memory_images()?.expect("module has memory images");
+            let image = images
+                .get_memory_image(wasmtime_environ::DefinedMemoryIndex::from_u32(0))
+                .expect("memory 0 has an image");
+            Ok(MemoryImage::new(image.clone()))
+        };
+
+        let module = Module::new(&engine, wat)?;
+        let image = image_of(&module)?;
+        let same = image_of(&module)?; // Same module instance gives the same image.
+        let clone = image.clone(); // Clone just clones an Arc.
+
+        assert_eq!(image, same);
+        assert_eq!(image, clone);
+
+        let hasher = RandomState::new();
+        assert_eq!(hasher.hash_one(&image), hasher.hash_one(&same));
+        assert_eq!(hasher.hash_one(&image), hasher.hash_one(&clone));
+
+        Ok(())
+    }
+
+    /// `MemoryImage::map_at` places the image's bytes at
+    /// `base + linear_memory_offset()` and zeroes the rest.
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn memory_image_map_at() -> Result<()> {
+        use crate::runtime::vm::{HostAlignedByteCount, Mmap};
+
+        let image = memory_image_for_data("hello")?;
+        let size =
+            HostAlignedByteCount::new_rounded_up(image.linear_memory_offset() + image.len())?;
+        let mmap = Mmap::accessible_reserved(HostAlignedByteCount::ZERO, size)?;
+        let base = mmap.as_non_null().as_ptr();
+
+        // SAFETY: `mmap` was just created, is owned by this test and covers
+        // the whole range the image is mapped into.
+        unsafe { image.map_at(base)? };
+
+        // SAFETY: `map_at` made the image's range readable.
+        let mapped = unsafe {
+            core::slice::from_raw_parts(base.add(image.linear_memory_offset()), image.len())
+        };
+        let data_start = IMAGE_DATA_OFFSET - image.linear_memory_offset();
+
+        assert_eq!(mapped, image.data());
+        assert_eq!(&mapped[data_start..][..5], b"hello");
+        assert!(mapped[..data_start].iter().all(|b| *b == 0));
+        assert!(mapped[data_start + 5..].iter().all(|b| *b == 0));
+
+        Ok(())
+    }
+}
+
+/// Access to ranges of a [`Memory`], from
+/// [`Memory::data_ranges_and_store_data_mut`].
+///
+/// Ranges are read with [`MemoryRanges::data_range`] (or all of memory with
+/// [`MemoryRanges::data`]) and modified with
+/// [`MemoryRanges::data_range_mut`], which considers only the range it
+/// returns modified.
+pub struct MemoryRanges<'a> {
+    memory: Memory,
+    store: &'a mut StoreOpaque,
+}
+
+impl<'a> MemoryRanges<'a> {
+    /// The length of the memory, in bytes.
+    pub fn len(&self) -> usize {
+        self.memory.internal_data_size(self.store)
+    }
+
+    /// Whether the memory is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// All of the memory, for reading.
+    pub fn data(&self) -> &[u8] {
+        let definition = self.store[self.memory.instance].memory(self.memory.index);
+        // SAFETY: the store owns this non-shared memory, and this borrow of
+        // `self` excludes modification through it.
+        unsafe { slice::from_raw_parts(definition.base.as_ptr(), definition.current_length()) }
+    }
+
+    /// `range` of the memory, for reading, or an error if it is out of
+    /// bounds.
+    pub fn data_range(&self, range: Range<usize>) -> Result<&[u8], MemoryAccessError> {
+        self.data()
+            .get(range)
+            .ok_or(MemoryAccessError { _private: () })
+    }
+
+    /// `range` of the memory, for modification, or an error if it is out of
+    /// bounds. Only this range is considered modified.
+    pub fn data_range_mut(&mut self, range: Range<usize>) -> Result<&mut [u8], MemoryAccessError> {
+        MemoryRanges {
+            memory: self.memory,
+            store: &mut *self.store,
+        }
+        .into_range_mut(range)
+    }
+
+    fn into_range_mut(self, range: Range<usize>) -> Result<&'a mut [u8], MemoryAccessError> {
+        let len = self.len();
+        if range.start > range.end || range.end > len {
+            return Err(MemoryAccessError { _private: () });
+        }
+        let definition = self.store[self.memory.instance].memory(self.memory.index);
+        // SAFETY: the range is in bounds, and the store, which owns this
+        // non-shared memory, is borrowed for the slice's lifetime.
+        unsafe {
+            Ok(slice::from_raw_parts_mut(
+                definition.base.as_ptr().add(range.start),
+                range.len(),
+            ))
+        }
     }
 }

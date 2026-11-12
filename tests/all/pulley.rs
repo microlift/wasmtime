@@ -58,6 +58,21 @@ fn pulley_wrong_architecture_is_rejected() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn memory_tunables_must_fit_in_target_address_space() -> Result<()> {
+    let mut config = Config::new();
+    config.target("pulley32")?;
+    config.memory_reservation(1 << 32);
+    assert!(Engine::new(&config).is_err());
+    config.memory_reservation(0).memory_guard_size(1 << 32);
+    assert!(Engine::new(&config).is_err());
+
+    config.target("pulley64")?;
+    config.memory_reservation(1 << 32);
+    Engine::new(&config)?;
+    Ok(())
+}
+
 // CLI subcommands should support `--target`
 #[test]
 #[cfg(not(miri))]
@@ -146,7 +161,7 @@ fn pulley_provenance_test() -> Result<()> {
                 .unwrap()
                 .unwrap();
             assert_eq!(caller_func.as_u32(), 3);
-            assert_eq!(pc.raw(), 418);
+            assert_eq!(pc.raw(), 465);
             let parent_frame = caller_frame.parent(&mut caller).unwrap();
             assert!(parent_frame.is_none());
 
@@ -216,6 +231,17 @@ fn pulley_provenance_test() -> Result<()> {
     instance
         .get_typed_func::<(), ()>(&mut store, "ref-func-myself")?
         .call(&mut store, ())?;
+
+    // Read a funcref global that was written by wasm, both by its initializer
+    // and by `global.set`.
+    let global = instance.get_global(&mut store, "funcref-global").unwrap();
+    for _ in 0..2 {
+        let func = global.get(&mut store).unwrap_funcref().copied().unwrap();
+        func.typed::<(), ()>(&store)?.call(&mut store, ())?;
+        instance
+            .get_typed_func::<(), ()>(&mut store, "set-funcref-global")?
+            .call(&mut store, ())?;
+    }
 
     Ok(())
 }

@@ -160,7 +160,7 @@ impl Func {
 
     /// Completes a call that was initiated via
     /// [`Func::start_call_concurrent`].
-    pub async fn finish_call_concurrent<T: Send>(
+    pub async fn finish_call_concurrent<T: Send + 'static>(
         self,
         accessor: impl AsAccessor<Data = T>,
         call: FuncCallConcurrent<'_, T>,
@@ -185,7 +185,7 @@ impl Func {
         params: Vec<Val>,
     ) -> Result<PreparedCall<Vec<Val>>> {
         let store = store.as_context_mut();
-        let (options, flags, ty, raw_options) = self.abi_info(store.0);
+        let (options, _, ty, raw_options) = self.abi_info(store.0);
         let async_ = raw_options.async_;
         let instance = self.instance();
 
@@ -193,9 +193,8 @@ impl Func {
             store,
             self,
             MAX_FLAT_PARAMS,
-            false,
             move |store, params_out| {
-                Func::with_lower_context(instance, store, options, flags, ty, |cx, ty| {
+                Func::with_lower_context(instance, store, options, ty, |cx, ty| {
                     Self::lower_args(cx, &params, ty, params_out)
                 })
             },
@@ -235,8 +234,10 @@ where
         Return: 'static,
     {
         let mut store = store.as_context_mut();
+        // See `Func::call_async` for why this is checked up front.
+        store.0.check_event_loop_not_running()?;
         let ptr = SendSyncPtr::from(NonNull::from(&params).cast::<u8>());
-        let prepared = self.prepare_call(store.as_context_mut(), true, move |cx, ty, dst| {
+        let prepared = self.prepare_call(store.as_context_mut(), move |cx, ty, dst| {
             // SAFETY: The goal here is to get `Params`, a non-`'static`
             // value, to live long enough to the lowering of the
             // parameters. We're guaranteed that `Params` lives in the
@@ -249,12 +250,12 @@ where
             // of rustc and the signature of `prepare_call`.
             //
             // Note the use of `SignalOnDrop` in the code that follows
-            // this closure, which ensures that the task will be removed
-            // from the concurrent state to which it belongs when the
-            // containing `Future` is dropped, so long as the parameters
-            // have not yet been lowered. Since this closure is removed from
-            // the task after the parameters are lowered, it will never be called
-            // after the containing `Future` is dropped.
+            // this closure, which removes this closure from its task when
+            // the containing `Future` is dropped, so long as the parameters
+            // have not yet been lowered (see `TaskId::host_future_dropped`).
+            // Since this closure is also removed from the task when the
+            // parameters are lowered, it will never be called after the
+            // containing `Future` is dropped.
             let params = unsafe { ptr.cast::<Params>().as_ref() };
             Self::lower_args(cx, ty, dst, params)
         })?;
@@ -270,16 +271,18 @@ where
             }
         }
 
-        let mut wrapper = SignalOnDrop {
-            store,
-            task: prepared.task_id(),
-        };
+        // This will increment the task's refcount, and the
+        // `TaskId::host_future_dropped` function called from
+        // `SignalOnDrop::drop` wiil decrement it.
+        let task = prepared.acquire_task_id(store.0)?;
+
+        let mut wrapper = SignalOnDrop { store, task };
 
         let result = concurrent::StagedCall::new(wrapper.store.as_context_mut(), prepared)?;
         wrapper
             .store
             .as_context_mut()
-            .run_concurrent_trap_on_idle(async |_| Ok(result.await?))
+            .run_concurrent_trap_on_idle(async |_| result.await)
             .await?
     }
 
@@ -382,7 +385,7 @@ where
             "cannot use `call_concurrent` Config::concurrency_support disabled",
         );
 
-        let prepared = self.prepare_call(store.as_context_mut(), false, move |cx, ty, dst| {
+        let prepared = self.prepare_call(store.as_context_mut(), move |cx, ty, dst| {
             Self::lower_args(cx, ty, dst, &params)
         })?;
         let call = concurrent::StagedCall::new(store, prepared)?;
@@ -404,8 +407,8 @@ where
         Params: 'static,
         Return: 'static,
     {
-        // This is intentionally part of the public API but not used yet.
-        // This'll likely want to be used in future refactorings.
+        // Intentionally not used today, but left here for future API
+        // compatibility with using this.
         let _ = accessor;
         call.call.await
     }
@@ -417,7 +420,6 @@ where
     fn prepare_call<T>(
         self,
         store: StoreContextMut<'_, T>,
-        host_future_present: bool,
         lower: impl FnOnce(
             &mut LowerContext<T>,
             InterfaceType,
@@ -438,7 +440,7 @@ where
         } else {
             1
         };
-        let (options, flags, ty, raw_options) = self.func().abi_info(store.0);
+        let (options, _, ty, raw_options) = self.func().abi_info(store.0);
         let instance = self.func().instance();
         let max_results = if raw_options.async_ {
             MAX_FLAT_PARAMS
@@ -450,9 +452,8 @@ where
             store,
             *self.func(),
             param_count,
-            host_future_present,
             move |store, params_out| {
-                Func::with_lower_context(instance, store, options, flags, ty, |cx, ty| {
+                Func::with_lower_context(instance, store, options, ty, |cx, ty| {
                     lower(cx, ty, params_out)
                 })
             },

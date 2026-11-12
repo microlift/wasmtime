@@ -32,7 +32,7 @@ type BoxReturnCallInfo = Box<ReturnCallInfo<ExternalName>>;
 type BoxReturnCallIndInfo = Box<ReturnCallInfo<Reg>>;
 type BoxExternalName = Box<ExternalName>;
 type VecMachLabel = Vec<MachLabel>;
-type VecArgPair = Vec<ArgPair>;
+type BoxedSliceArgPair = Box<[ArgPair]>;
 
 pub(crate) struct RV64IsleContext<'a, 'b, I, B>
 where
@@ -574,7 +574,7 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
         let i = self
             .lower_ctx
             .abi()
-            .sized_stackslot_addr(slot, i64::from(offset) as u32, result);
+            .sized_stackslot_addr(slot, i32::from(offset), result);
         self.emit(&i);
         result.to_reg()
     }

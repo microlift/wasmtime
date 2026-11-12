@@ -13,20 +13,20 @@
 ;;     region0 = 123 ""
 ;;     region1 = 160 ""
 ;;     region2 = 65 ""
-;;     region3 = 237 ""
+;;     region3 = 177 ""
 ;;     region4 = 206 ""
 ;;     region5 = 196 ""
 ;;     region6 = 130 ""
-;;     region7 = 6 ""
-;;     region8 = 239 ""
-;;     region9 = 134 ""
+;;     region7 = 134 ""
+;;     region8 = 77 ""
+;;     region9 = 87 ""
 ;;     region10 = 108 ""
 ;;     region11 = 5 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
 ;;     sig0 = (i64 vmctx, i64) -> i8 tail
-;;     fn0 = colocated u805306368:23 sig0
+;;     fn0 = colocated u805306368:22 sig0
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i64, v3: i32):
@@ -60,8 +60,8 @@
 ;; @0022                               v33 = iconst.i32 -1476395008
 ;;                                     v99 = bor.i32 v11, v33  ; v33 = -1476395008
 ;; @0022                               v30 = load.i64 notrap aligned readonly can_move region5 v24+32
-;;                                     v118 = band.i32 v19, v98  ; v98 = -8
-;;                                     v119 = uextend.i64 v118
+;; @0022                               v118 = band.i32 v19, v98  ; v98 = -8
+;; @0022                               v119 = uextend.i64 v118
 ;; @0022                               v32 = iadd v30, v119
 ;; @0022                               store user2 region8 v99, v32
 ;; @0022                               v35 = load.i64 notrap aligned readonly can_move region6 v0+40
@@ -86,8 +86,8 @@
 ;;
 ;;                                 block4(v77: i64):
 ;; @0022                               store.i64 user2 little region11 v2, v77
-;;                                     v120 = iconst.i64 8
-;;                                     v121 = iadd v77, v120  ; v120 = 8
+;; @0022                               v120 = iconst.i64 8
+;; @0022                               v121 = iadd v77, v120  ; v120 = 8
 ;; @0022                               v80 = icmp eq v121, v74
 ;; @0022                               brif v80, block5, block4(v121)
 ;;
@@ -100,6 +100,6 @@
 ;; @0022                               jump block2
 ;;
 ;;                                 block1:
-;;                                     v122 = band.i32 v19, v98  ; v98 = -8
+;; @0022                               v122 = band.i32 v19, v98  ; v98 = -8
 ;; @0025                               return v122
 ;; }

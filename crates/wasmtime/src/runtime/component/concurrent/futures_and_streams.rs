@@ -1,6 +1,6 @@
 use super::table::{TableDebug, TableId};
 use super::{Event, GlobalErrorContextRefCount, Waitable, WaitableCommon};
-use crate::component::concurrent::{ConcurrentState, QualifiedThreadId, WorkItem, tls};
+use crate::component::concurrent::{ConcurrentState, CurrentThread, WorkItem, tls};
 use crate::component::func::{self, LiftContext, LowerContext};
 use crate::component::matching::InstanceType;
 use crate::component::resources::{HostResourceIndex, HostResourceTables};
@@ -13,7 +13,9 @@ use crate::component::{
 use crate::prelude::*;
 use crate::store::{StoreOpaque, StoreToken};
 use crate::try_mutex::{TryMutex, TryMutexGuard};
-use crate::vm::component::{ComponentInstance, HandleTable, TransmitLocalState};
+use crate::vm::VMTransmitLocalState;
+use crate::vm::component::TransmitLocalStateKind;
+use crate::vm::component::{ComponentInstance, HandleCounter, HandleTable, HandleTableInsertion};
 use crate::vm::{AlwaysMut, VMStore};
 use crate::{AsContext, AsContextMut, StoreContextMut, ValRaw};
 use crate::{
@@ -230,7 +232,7 @@ fn get_mut_by_index_from(
     handle_table: &mut HandleTable,
     ty: TransmitIndex,
     index: u32,
-) -> Result<(u32, &mut TransmitLocalState)> {
+) -> Result<(u32, &mut VMTransmitLocalState)> {
     match ty {
         TransmitIndex::Stream(ty) => handle_table.stream_rep(ty, index),
         TransmitIndex::Future(ty) => handle_table.future_rep(ty, index),
@@ -240,7 +242,6 @@ fn get_mut_by_index_from(
 fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
     mut store: StoreContextMut<U>,
     instance: Instance,
-    caller_thread: QualifiedThreadId,
     options: OptionsIndex,
     ty: TransmitIndex,
     address: usize,
@@ -249,37 +250,24 @@ fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
 ) -> Result<()> {
     let count = buffer.remaining().len().min(count);
 
-    // If lowering may call realloc in the guest, then the guest may need
-    // to access its thread context, so we need to set the current thread before lowering
-    // and restore the old one afterward.
-    let (lower, old_thread) = if T::MAY_REQUIRE_REALLOC {
-        let old_thread = store.0.set_thread(caller_thread)?;
-        (
-            &mut LowerContext::new(store.as_context_mut(), options, instance),
-            Some(old_thread),
-        )
+    let lower = &mut if T::MAY_REQUIRE_REALLOC {
+        LowerContext::new(store.as_context_mut(), options, instance)
     } else {
-        (
-            &mut LowerContext::new_without_realloc(store.as_context_mut(), options, instance),
-            None,
-        )
+        LowerContext::new_without_realloc(store.as_context_mut(), options, instance)
     };
 
-    if address % usize::try_from(T::ALIGN32)? != 0 {
-        bail!("read pointer not aligned");
-    }
-    lower
-        .as_slice_mut()
-        .get_mut(address..)
-        .and_then(|b| b.get_mut(..T::SIZE32 * count))
-        .ok_or_else(|| crate::format_err!("read pointer out of bounds of memory"))?;
+    // Note that validation only happens with operations that have a payload.
+    if let Some(ty) = ty.payload(lower.types).copied() {
+        if address % usize::try_from(T::ALIGN32)? != 0 {
+            bail!("read pointer not aligned");
+        }
+        lower
+            .as_slice()
+            .get(address..)
+            .and_then(|b| b.get(..T::SIZE32 * count))
+            .ok_or_else(|| crate::format_err!("read pointer out of bounds of memory"))?;
 
-    if let Some(ty) = ty.payload(lower.types) {
-        T::linear_store_list_to_memory(lower, *ty, address, &buffer.remaining()[..count])?;
-    }
-
-    if let Some(old_thread) = old_thread {
-        store.0.set_thread(old_thread)?;
+        T::linear_store_list_to_memory(lower, ty, address, &buffer.remaining()[..count])?;
     }
 
     buffer.skip(count);
@@ -410,11 +398,8 @@ impl<'a, T, B> Destination<'a, T, B> {
     /// Readiness" in the component-model repo][docs].
     ///
     /// [docs]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md#stream-readiness
-    pub fn remaining(&self, mut store: impl AsContextMut) -> Option<usize> {
-        // Note that this unwrap should only trigger for bugs in Wasmtime, and
-        // this is modeled here to centralize the `.unwrap()` for this method in
-        // one location.
-        self.remaining_(store.as_context_mut().0).unwrap()
+    pub fn remaining(&self, mut store: impl AsContextMut) -> Result<Option<usize>> {
+        self.remaining_(store.as_context_mut().0)
     }
 
     fn remaining_(&self, store: &mut StoreOpaque) -> Result<Option<usize>> {
@@ -472,7 +457,7 @@ pub struct DirectDestination<'a, D: 'static> {
 #[cfg(feature = "std")]
 impl<D: 'static> std::io::Write for DirectDestination<'_, D> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let rem = self.remaining();
+        let rem = self.remaining().map_err(std::io::Error::other)?;
         let n = rem.len().min(buf.len());
         rem[..n].copy_from_slice(&buf[..n]);
         self.mark_written(n);
@@ -486,16 +471,9 @@ impl<D: 'static> std::io::Write for DirectDestination<'_, D> {
 
 impl<D: 'static> DirectDestination<'_, D> {
     /// Provide direct access to the writer's buffer.
-    pub fn remaining(&mut self) -> &mut [u8] {
-        // Note that this unwrap should only trigger for bugs in Wasmtime, and
-        // this is modeled here to centralize the `.unwrap()` for this method in
-        // one location.
-        self.remaining_().unwrap()
-    }
-
-    fn remaining_(&mut self) -> Result<&mut [u8]> {
+    pub fn remaining(&mut self) -> Result<&mut [u8]> {
         if let Some(buffer) = self.host_buffer.as_mut() {
-            return Ok(buffer.dst);
+            return Ok(&mut buffer.dst[*buffer.marked_written..]);
         }
         let transmit = self
             .store
@@ -519,10 +497,12 @@ impl<D: 'static> DirectDestination<'_, D> {
             bail_bug!("expected WriteState::HostReady")
         };
 
-        let memory = instance
-            .options_memory_mut(self.store.0, options)
-            .get_mut((address + guest_offset.as_usize())..)
-            .and_then(|b| b.get_mut(..(count.as_usize() - guest_offset.as_usize())));
+        let memory = instance.options_memory_range_mut(
+            self.store.0,
+            options,
+            address + guest_offset.as_usize(),
+            count.as_usize() - guest_offset.as_usize(),
+        );
         match memory {
             Some(memory) => Ok(memory),
             None => bail_bug!("guest buffer unexpectedly out of bounds"),
@@ -753,10 +733,20 @@ pub trait StreamProducer<D>: Send + 'static {
     /// Attempt to convert the specified object into a `Box<dyn Any>` which may
     /// be downcast to the specified type.
     ///
+    /// `buffer` contains any items which this producer previously passed to
+    /// [`Destination::set_buffer`] but which have not yet been delivered to
+    /// the reader. If the implementation returns `Ok(_)`, it must ensure those
+    /// items are retained by the returned value, since they are otherwise
+    /// lost.
+    ///
     /// The implementation must ensure that, if it returns `Ok(_)`, a downcast
     /// to the specified type is guaranteed to succeed.
-    fn try_into(me: Pin<Box<Self>>, _ty: TypeId) -> Result<Box<dyn Any>, Pin<Box<Self>>> {
-        Err(me)
+    fn try_into(
+        me: Pin<Box<Self>>,
+        buffer: Self::Buffer,
+        _ty: TypeId,
+    ) -> Result<Box<dyn Any>, (Pin<Box<Self>>, Self::Buffer)> {
+        Err((me, buffer))
     }
 }
 
@@ -937,14 +927,11 @@ impl<'a, T> Source<'a, T> {
 
     /// Return the number of items remaining to be read from the current write
     /// operation.
-    pub fn remaining(&self, mut store: impl AsContextMut) -> usize
+    pub fn remaining(&self, mut store: impl AsContextMut) -> Result<usize>
     where
         T: 'static,
     {
-        // Note that this unwrap should only trigger for bugs in Wasmtime, and
-        // this is modeled here to centralize the `.unwrap()` for this method in
-        // one location.
-        self.remaining_(store.as_context_mut().0).unwrap()
+        self.remaining_(store.as_context_mut().0)
     }
 
     fn remaining_(&self, store: &mut StoreOpaque) -> Result<usize>
@@ -989,7 +976,7 @@ pub struct DirectSource<'a, D: 'static> {
 #[cfg(feature = "std")]
 impl<D: 'static> std::io::Read for DirectSource<'_, D> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let rem = self.remaining();
+        let rem = self.remaining().map_err(std::io::Error::other)?;
         let n = rem.len().min(buf.len());
         buf[..n].copy_from_slice(&rem[..n]);
         self.mark_read(n);
@@ -999,14 +986,7 @@ impl<D: 'static> std::io::Read for DirectSource<'_, D> {
 
 impl<D: 'static> DirectSource<'_, D> {
     /// Provide direct access to the writer's buffer.
-    pub fn remaining(&mut self) -> &[u8] {
-        // Note that this unwrap should only trigger for bugs in Wasmtime, and
-        // this is modeled here to centralize the `.unwrap()` for this method in
-        // one location.
-        self.remaining_().unwrap()
-    }
-
-    fn remaining_(&mut self) -> Result<&[u8]> {
+    pub fn remaining(&mut self) -> Result<&[u8]> {
         if let Some(buffer) = self.host_buffer.as_deref_mut() {
             return Ok(buffer.remaining());
         }
@@ -1034,7 +1014,7 @@ impl<D: 'static> DirectSource<'_, D> {
 
         let memory = instance
             .options_memory(self.store.0, options)
-            .get((address + guest_offset.as_usize())..)
+            .get(address + guest_offset.as_usize()..)
             .and_then(|b| b.get(..(count.as_usize() - guest_offset.as_usize())));
         match memory {
             Some(memory) => Ok(memory),
@@ -1385,7 +1365,7 @@ impl<T> FutureReader<T> {
                     finish
                 ))?;
 
-                Poll::Ready(Ok(if source.remaining(store) == 0 {
+                Poll::Ready(Ok(if source.remaining(store)? == 0 {
                     // Here we return `StreamResult::Completed` even though
                     // we've consumed the last item we'll ever consume.  That's
                     // because the ABI expects `ReturnCode::Completed(1)` rather
@@ -1499,6 +1479,39 @@ pub(super) fn lift_index_to_future(
     }
 }
 
+/// Checks that the host-owned read end `idx` may be lowered into a guest as a
+/// future or stream with the payload type `payload`.
+///
+/// Note that this is technically redundant for `StreamReader<T>` where its
+/// static typecheck already verified this, but this is otherwise required in
+/// the face of the `{Stream,Future}Any` abstraction to handle various use cases
+/// of types dynamically being labeled or possibly switched.
+fn typecheck_lowered_transmit<U>(
+    idx: HostResourceIndex,
+    cx: &mut LowerContext<'_, U>,
+    payload: Option<&InterfaceType>,
+) -> Result<()> {
+    let origin = cx.store.0.transmit_origin(idx)?;
+    let dst = cx.instance_type();
+    let equivalent = match origin {
+        TransmitOrigin::Host { typecheck } => {
+            return typecheck(payload, &dst).context("future or stream payload types differ");
+        }
+        TransmitOrigin::GuestFuture(id, ty) => {
+            let src = InstanceType::new(cx.store.0.component_instance(id));
+            types::FutureType::from(src.types[ty].ty, &src).equivalent_payload_guest(&dst, payload)
+        }
+        TransmitOrigin::GuestStream(id, ty) => {
+            let src = InstanceType::new(cx.store.0.component_instance(id));
+            types::StreamType::from(src.types[ty].ty, &src).equivalent_payload_guest(&dst, payload)
+        }
+    };
+    if !equivalent {
+        bail!("future or stream payload types differ");
+    }
+    Ok(())
+}
+
 /// Transfer ownership of the read end of a future from the host to a guest.
 pub(super) fn lower_future_to_index<U>(
     idx: HostResourceIndex,
@@ -1507,6 +1520,8 @@ pub(super) fn lower_future_to_index<U>(
 ) -> Result<u32> {
     match ty {
         InterfaceType::Future(dst) => {
+            let types = cx.types;
+            typecheck_lowered_transmit(idx, cx, types[types[dst].ty].payload.as_ref())?;
             let id = cx.store.0.host_reader_take(idx)?;
             cx.instance_handle()
                 .lower_transmit_to_index(cx.store.0, TransmitIndex::Future(dst), id)
@@ -1863,6 +1878,8 @@ pub(super) fn lower_stream_to_index<U>(
 ) -> Result<u32> {
     match ty {
         InterfaceType::Stream(dst) => {
+            let types = cx.types;
+            typecheck_lowered_transmit(idx, cx, types[types[dst].ty].payload.as_ref())?;
             let id = cx.store.0.host_reader_take(idx)?;
             cx.instance_handle()
                 .lower_transmit_to_index(cx.store.0, TransmitIndex::Stream(dst), id)
@@ -2051,8 +2068,13 @@ pub(crate) fn lower_error_context_to_index<U>(
 ) -> Result<u32> {
     match ty {
         InterfaceType::ErrorContext(dst) => {
-            let tbl = cx.instance_mut().table_for_error_context(dst);
-            tbl.error_context_insert(rep)
+            let (instance, counter) = cx
+                .instance_handle()
+                .id()
+                .get_mut_and_handle_counter(cx.store.0);
+            instance
+                .error_context_table_insertion(dst, counter)
+                .error_context(rep)
         }
         _ => func::bad_type_info(),
     }
@@ -2156,14 +2178,18 @@ struct TransmitState {
     read: ReadState,
     /// Whether further values may be transmitted via this stream or future.
     done: bool,
-    /// The original creator of this stream, used for type-checking with
-    /// `{Future,Stream}Any`.
+    /// The original creator of this stream or future, whose payload type is
+    /// checked against a guest's whenever the host lowers the read end into
+    /// that guest, and which `{Future,Stream}Any` use as their initial type.
     pub(super) origin: TransmitOrigin,
 }
 
 #[derive(Copy, Clone)]
 pub(super) enum TransmitOrigin {
-    Host,
+    Host {
+        /// Type-checks the producer's items against the guest-supplied payload.
+        typecheck: fn(Option<&InterfaceType>, &InstanceType<'_>) -> Result<()>,
+    },
     GuestFuture(ComponentInstanceId, TypeFutureTableIndex),
     GuestStream(ComponentInstanceId, TypeStreamTableIndex),
 }
@@ -2248,7 +2274,6 @@ enum ReadState {
     GuestReady {
         ty: TransmitIndex,
         caller_instance: RuntimeComponentInstanceIndex,
-        caller_thread: QualifiedThreadId,
         flat_abi: Option<FlatAbi>,
         instance: Instance,
         options: OptionsIndex,
@@ -2292,11 +2317,26 @@ impl fmt::Debug for ReadState {
     }
 }
 
-fn return_code(kind: TransmitKind, state: StreamResult, count: ItemCount) -> Result<ReturnCode> {
-    Ok(match state {
-        StreamResult::Dropped => ReturnCode::Dropped(count),
-        StreamResult::Completed => ReturnCode::completed(kind, count),
-        StreamResult::Cancelled => ReturnCode::Cancelled(count),
+fn return_code(
+    kind: TransmitKind,
+    state: StreamResult,
+    count: ItemCount,
+    cancel: bool,
+) -> Result<ReturnCode> {
+    // The spec says that for streams the priority of return codes is
+    //
+    //   DROPPED > CANCELLED > COMPLETED
+    //
+    // where for futures it's
+    //
+    //   COMPLETED > DROPPED > CANCELLED
+    //
+    // which is what's implemented here.
+    Ok(match (state, kind) {
+        (StreamResult::Dropped, _) => ReturnCode::Dropped(count),
+        (StreamResult::Completed, TransmitKind::Stream) if cancel => ReturnCode::Cancelled(count),
+        (StreamResult::Completed, _) => ReturnCode::completed(kind, count),
+        (StreamResult::Cancelled, _) => ReturnCode::Cancelled(count),
     })
 }
 
@@ -2308,12 +2348,13 @@ fn settle_host_read(
     let ReadState::HostReady {
         consume,
         guest_offset,
+        cancel,
         ..
     } = mem::replace(&mut transmit.read, ReadState::Open)
     else {
         bail_bug!("expected ReadState::HostReady")
     };
-    let code = return_code(kind, state, guest_offset)?;
+    let code = return_code(kind, state, guest_offset, cancel)?;
     transmit.read = match state {
         StreamResult::Dropped => ReadState::Dropped,
         StreamResult::Completed | StreamResult::Cancelled => ReadState::HostReady {
@@ -2335,12 +2376,13 @@ fn settle_host_write(
         produce,
         try_into,
         guest_offset,
+        cancel,
         ..
     } = mem::replace(&mut transmit.write, WriteState::Open)
     else {
         bail_bug!("expected WriteState::HostReady")
     };
-    let code = return_code(kind, state, guest_offset)?;
+    let code = return_code(kind, state, guest_offset, cancel)?;
     transmit.write = match state {
         StreamResult::Dropped => WriteState::Dropped,
         StreamResult::Completed | StreamResult::Cancelled => WriteState::HostReady {
@@ -2432,6 +2474,7 @@ impl StoreOpaque {
         };
 
         let write_handle = transmit.write_handle;
+        let done = transmit.done;
 
         match mem::replace(&mut transmit.write, new_state) {
             // If a guest is waiting to write, notify it that the read end has
@@ -2452,6 +2495,9 @@ impl StoreOpaque {
                 )?;
             }
 
+            // Otherwise notify the idle write end that the read end has been
+            // dropped, unless it's already done.
+            WriteState::Open if done => {}
             WriteState::Open => {
                 state.update_event(
                     write_handle.rep(),
@@ -2528,6 +2574,7 @@ impl StoreOpaque {
         };
 
         let read_handle = transmit.read_handle;
+        let done = transmit.done;
 
         // Swap in the new read state
         match mem::replace(&mut transmit.read, new_state) {
@@ -2551,7 +2598,8 @@ impl StoreOpaque {
                 )?;
             }
 
-            // If the read state is open, then there are no registered readers of the stream/future
+            // Notify the read-end of the drop, unless we're already done.
+            ReadState::Open if done => {}
             ReadState::Open => {
                 self.concurrent_state_mut()?.update_event(
                     read_handle.rep(),
@@ -2622,7 +2670,9 @@ impl<T> StoreContextMut<'_, T> {
     {
         let token = StoreToken::new(self.as_context_mut());
         let state = self.0.concurrent_state_mut()?;
-        let (_, read) = state.new_transmit(TransmitOrigin::Host)?;
+        let (_, read) = state.new_transmit(TransmitOrigin::Host {
+            typecheck: types::typecheck_payload::<P::Item>,
+        })?;
         let producer = Arc::new(LockedState::new((Box::pin(producer), P::Buffer::default())));
         let id = state.get_mut(read)?.state;
         let mut dropped = false;
@@ -2685,7 +2735,6 @@ impl<T> StoreContextMut<'_, T> {
                                 {
                                     let WriteState::HostReady {
                                         guest_offset,
-                                        cancel,
                                         cancel_waker,
                                         ..
                                     } = &mut transmit.write
@@ -2693,7 +2742,7 @@ impl<T> StoreContextMut<'_, T> {
                                         bail_bug!("expected WriteState::HostReady")
                                     };
 
-                                    if poll.is_pending() {
+                                    *cancel_waker = if poll.is_pending() {
                                         if !buffer.remaining().is_empty()
                                             || *guest_offset > 0
                                             || host_offset > 0
@@ -2703,11 +2752,10 @@ impl<T> StoreContextMut<'_, T> {
                                                  after producing at least one item"
                                             )
                                         }
-                                        *cancel_waker = Some(cx.waker().clone());
+                                         Some(cx.waker().clone())
                                     } else {
-                                        *cancel_waker = None;
-                                        *cancel = false;
-                                    }
+                                         None
+                                    };
                                 }
 
                                 Ok(poll.map(|v| v.map(|result| (result, cancel))))
@@ -2789,9 +2837,9 @@ impl<T> StoreContextMut<'_, T> {
         });
         let try_into = Box::new(move |ty| {
             let (mine, buffer) = producer.try_lock().ok()?.take()?;
-            match P::try_into(mine, ty) {
+            match P::try_into(mine, buffer, ty) {
                 Ok(value) => Some(value),
-                Err(mine) => {
+                Err((mine, buffer)) => {
                     *producer.try_lock().ok()? = Some((mine, buffer));
                     None
                 }
@@ -2845,18 +2893,14 @@ impl<T> StoreContextMut<'_, T> {
                             cancel,
                         );
 
-                        if let ReadState::HostReady {
-                            cancel_waker,
-                            cancel,
-                            ..
-                        } = &mut store.concurrent_state_mut()?.get_mut(id)?.read
+                        if let ReadState::HostReady { cancel_waker, .. } =
+                            &mut store.concurrent_state_mut()?.get_mut(id)?.read
                         {
-                            if poll.is_pending() {
-                                *cancel_waker = Some(cx.waker().clone());
+                            *cancel_waker = if poll.is_pending() {
+                                Some(cx.waker().clone())
                             } else {
-                                *cancel_waker = None;
-                                *cancel = false;
-                            }
+                                None
+                            };
                         }
 
                         Ok(poll.map(|v| v.map(|result| (result, cancel))))
@@ -2981,7 +3025,7 @@ impl<T> StoreContextMut<'_, T> {
                 transmit.read = ReadState::HostToHost {
                     accept: Box::new(move |input| {
                         let consume = consume_with_buffer.clone();
-                        async move { consume(Some(input.get_mut::<C::Item>())).await }.boxed()
+                        async move { consume(Some(input.get_mut::<C::Item>()?)).await }.boxed()
                     }),
                     buffer: Vec::new(),
                     limit: 0,
@@ -3055,7 +3099,6 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
             handle,
             instance,
             caller_instance,
-            caller_thread,
         } => {
             let guest_offset = match guest_offset {
                 Some(i) => i,
@@ -3077,7 +3120,6 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
                     lower::<T, B, D>(
                         store.as_context_mut(),
                         instance,
-                        caller_thread,
                         options,
                         ty,
                         address + (T::SIZE32 * guest_offset.as_usize()),
@@ -3148,7 +3190,6 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
                     handle,
                     instance,
                     caller_instance,
-                    caller_thread,
                 };
 
                 crate::error::Ok(())
@@ -3199,8 +3240,28 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
     }
 }
 
+/// Polls a `StreamProducer` or `StreamConsumer` future once, inline, from
+/// within a guest's `{stream,future}.{read,write}` intrinsic.
+///
+/// The producer or consumer is embedder code which doesn't belong to the
+/// reading or writing guest's task, so it's polled as though from the
+/// top-level host, just as it is when it's later polled from the event loop.
+fn poll_inline(
+    store: &mut dyn VMStore,
+    future: &mut Pin<Box<dyn Future<Output = Result<StreamResult>> + Send + 'static>>,
+) -> Result<Poll<Result<StreamResult>>> {
+    let old_thread = store.set_thread(CurrentThread::None)?;
+    let poll = tls::set(store, || {
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(&Waker::noop()))
+    });
+    store.set_thread(old_thread)?;
+    Ok(poll)
+}
+
 impl Instance {
-    /// Handle a host- or guest-initiated write by delivering the item(s) to the
+    /// Handle a guest-initiated write by delivering the item(s) to the
     /// `StreamConsumer` for the specified stream or future.
     fn consume(
         self,
@@ -3218,11 +3279,7 @@ impl Instance {
             cancel,
             cancel_waker: None,
         };
-        let poll = tls::set(store, || {
-            future
-                .as_mut()
-                .poll(&mut Context::from_waker(&Waker::noop()))
-        });
+        let poll = poll_inline(store, &mut future)?;
 
         Ok(match poll {
             Poll::Ready(state) => {
@@ -3238,8 +3295,8 @@ impl Instance {
         })
     }
 
-    /// Handle a host- or guest-initiated read by polling the `StreamProducer`
-    /// for the specified stream or future for items.
+    /// Handle a guest-initiated read by polling the `StreamProducer` for the
+    /// specified stream or future for items.
     fn produce(
         self,
         store: &mut dyn VMStore,
@@ -3258,11 +3315,7 @@ impl Instance {
             cancel,
             cancel_waker: None,
         };
-        let poll = tls::set(store, || {
-            future
-                .as_mut()
-                .poll(&mut Context::from_waker(&Waker::noop()))
-        });
+        let poll = poll_inline(store, &mut future)?;
 
         Ok(match poll {
             Poll::Ready(state) => {
@@ -3320,7 +3373,6 @@ impl Instance {
         write_options: OptionsIndex,
         write_address: usize,
         read_runtime_instance: RuntimeInstance,
-        read_caller_thread: QualifiedThreadId,
         read_ty: TransmitIndex,
         read_options: OptionsIndex,
         read_address: usize,
@@ -3335,8 +3387,12 @@ impl Instance {
         let read_types = read_component.types();
         let count = count.as_usize();
 
-        // Validate `write_ty` w.r.t. `write_address` to ensure it's properly
-        // aligned and in-bounds.
+        // Double-check that both buffers are properly aligned and in-bounds.
+        // This was already validated in `check_bounds` when the read/write was
+        // issued, so failure here is a bug.
+        //
+        // FIXME(#4311): this and the rest of this function use the 32-bit
+        // layout of payloads, which needs memory64 handling.
         let write_payload_ty = write_ty.payload(write_types);
         let write_abi = match write_payload_ty {
             Some(ty) => write_types.canonical_abi(ty),
@@ -3346,15 +3402,18 @@ impl Instance {
             Some(abi) => usize::try_from(abi.size)? * count,
             None => usize::try_from(write_abi.size32)? * count,
         };
-        if write_length_in_bytes > 0 {
+        if write_payload_ty.is_some() {
             if write_address % usize::try_from(write_abi.align32)? != 0 {
-                bail!("write pointer not aligned");
+                bail_bug!("write pointer not aligned");
             }
-            write_instance
+            if write_instance
                 .options_memory(store, write_options)
                 .get(write_address..)
                 .and_then(|b| b.get(..write_length_in_bytes))
-                .ok_or_else(|| crate::format_err!("write pointer out of bounds"))?;
+                .is_none()
+            {
+                bail_bug!("write pointer out of bounds");
+            }
         }
 
         let read_payload_ty = read_ty.payload(read_types);
@@ -3366,15 +3425,18 @@ impl Instance {
             Some(abi) => usize::try_from(abi.size)? * count,
             None => usize::try_from(read_abi.size32)? * count,
         };
-        if read_length_in_bytes > 0 {
+        if read_payload_ty.is_some() {
             if read_address % usize::try_from(read_abi.align32)? != 0 {
-                bail!("read pointer not aligned");
+                bail_bug!("read pointer not aligned");
             }
-            read_instance
+            if read_instance
                 .options_memory(store, read_options)
                 .get(read_address..)
                 .and_then(|b| b.get(..read_length_in_bytes))
-                .ok_or_else(|| crate::format_err!("read pointer out of bounds"))?;
+                .is_none()
+            {
+                bail_bug!("read pointer out of bounds");
+            }
         }
 
         if write_runtime_instance == read_runtime_instance
@@ -3400,15 +3462,11 @@ impl Instance {
                     .transpose()?;
 
                 if let Some(val) = val {
-                    // Serializing the value may require calling the guest's realloc function, so we
-                    // set the guest's thread context in case realloc requires it, and restore the original
-                    // thread context after the copy is complete.
-                    let old_thread = store.set_thread(read_caller_thread)?;
                     let lower =
                         &mut LowerContext::new(store.as_context_mut(), read_options, read_instance);
                     let ptr = func::validate_inbounds_dynamic(
                         read_abi,
-                        lower.as_slice_mut(),
+                        lower.as_slice(),
                         &ValRaw::u32(read_address.try_into()?),
                     )?;
                     let ty = match read_payload_ty {
@@ -3416,7 +3474,6 @@ impl Instance {
                         None => bail_bug!("expected read payload type to be present"),
                     };
                     val.store(lower, *ty, ptr)?;
-                    store.set_thread(old_thread)?;
                 }
             }
             (TransmitIndex::Stream(_), TransmitIndex::Stream(_)) => {
@@ -3431,7 +3488,13 @@ impl Instance {
                     Some(ty) => ty,
                     None => bail_bug!("expected read payload type to be present"),
                 };
-                if flat_abi.is_some() {
+                let lift =
+                    &mut LiftContext::new(store.store_opaque_mut(), write_options, write_instance)?;
+                if let Some(abi) = flat_abi {
+                    // The host copies these bytes itself rather than wasm, so
+                    // charge them against hostcall fuel.
+                    lift.consume_fuel_array(count, usize::try_from(abi.size)?)?;
+
                     // Fast path memcpy for "flat" (i.e. no pointers or handles) payloads:
                     let store_opaque = store.store_opaque_mut();
 
@@ -3453,8 +3516,14 @@ impl Instance {
                         let src = write_instance.options_memory(store_opaque, write_options)
                             [write_address..][..write_length_in_bytes]
                             .as_ptr();
-                        let dst = read_instance.options_memory_mut(store_opaque, read_options)
-                            [read_address..][..read_length_in_bytes]
+                        let dst = read_instance
+                            .options_memory_range_mut(
+                                store_opaque,
+                                read_options,
+                                read_address,
+                                read_length_in_bytes,
+                            )
+                            .unwrap()
                             .as_mut_ptr();
 
                         // SAFETY: Both `src` and `dst` have been validated
@@ -3471,8 +3540,6 @@ impl Instance {
                         }
                     }
                 } else {
-                    let store_opaque = store.store_opaque_mut();
-                    let lift = &mut LiftContext::new(store_opaque, write_options, write_instance)?;
                     let bytes = &lift.memory()[write_address..][..write_length_in_bytes];
                     lift.consume_fuel_array(count, size_of::<Val>())?;
 
@@ -3486,10 +3553,6 @@ impl Instance {
                     let id = TableId::<TransmitHandle>::new(rep);
                     log::trace!("copy values {values:?} for {id:?}");
 
-                    // Serializing the value may require calling the guest's realloc function, so we
-                    // set the guest's thread context in case realloc requires it, and restore the original
-                    // thread context after the copy is complete.
-                    let old_thread = store.set_thread(read_caller_thread)?;
                     let lower =
                         &mut LowerContext::new(store.as_context_mut(), read_options, read_instance);
                     let mut ptr = read_address;
@@ -3497,7 +3560,6 @@ impl Instance {
                         value.store(lower, *read_payload_ty, ptr)?;
                         ptr += usize::try_from(read_abi.size32)?;
                     }
-                    store.set_thread(old_thread)?;
                 }
             }
             _ => bail_bug!("mismatched transmit types in copy"),
@@ -3519,15 +3581,13 @@ impl Instance {
             TransmitIndex::Future(ty) => types[types[ty].ty].payload,
             TransmitIndex::Stream(ty) => types[types[ty].ty].payload,
         };
+        // Empty payloads ignore the pointer entirely, but otherwise the
+        // alignment and bounds checks apply even to zero-length reads/writes.
         let Some(payload) = payload else {
             return Ok(());
         };
-        // As-written the spec currently exempts zero-length reads/writes from
-        // bounds/alignment checks.
-        if count == 0 {
-            return Ok(());
-        }
         let abi = types.canonical_abi(&payload);
+        // FIXME(#4311): needs memory64 handling
         let size = usize::try_from(abi.size32)?;
         let align = usize::try_from(abi.align32)?;
         if address % align != 0 {
@@ -3556,12 +3616,13 @@ impl Instance {
 
         let address = usize::try_from(address)?;
         self.check_bounds(store.0, options, ty, address, count.as_usize())?;
+        let async_ = self.options(store.0, options).async_;
         let (rep, state) = self.id().get_mut(store.0).get_mut_by_index(ty, handle)?;
-        let TransmitLocalState::Write { done } = *state else {
+        let TransmitLocalStateKind::Write { done } = state.kind() else {
             bail!(Trap::ConcurrentFutureStreamOp);
         };
 
-        *state = TransmitLocalState::Busy;
+        *state = VMTransmitLocalState::busy();
         let transmit_handle = TableId::<TransmitHandle>::new(rep);
         let concurrent_state = store.0.concurrent_state_mut()?;
         let transmit_id = concurrent_state.get_mut(transmit_handle)?.state;
@@ -3577,6 +3638,11 @@ impl Instance {
                 TransmitIndex::Stream(_) => Trap::WriteToDroppedStream,
             });
         }
+
+        if !async_ {
+            Waitable::Transmit(transmit_handle).trap_if_in_waitable_set(concurrent_state)?;
+        }
+        let transmit = concurrent_state.get_mut(transmit_id)?;
 
         let new_state = if let ReadState::Dropped = &transmit.read {
             ReadState::Dropped
@@ -3612,7 +3678,6 @@ impl Instance {
                 handle: read_handle,
                 instance: read_instance,
                 caller_instance: read_caller_instance,
-                caller_thread: read_caller_thread,
             } => {
                 if flat_abi != read_flat_abi {
                     bail_bug!("expected flat ABI calculations to be the same");
@@ -3660,7 +3725,6 @@ impl Instance {
                     options,
                     address,
                     read_instance.runtime_instance(read_caller_instance),
-                    read_caller_thread,
                     read_ty,
                     read_options,
                     read_address,
@@ -3670,6 +3734,7 @@ impl Instance {
 
                 let instance = read_instance.id().get(store.0);
                 let types = instance.component().types();
+                // FIXME(#4311): needs memory64 handling
                 let item_size = match read_ty.payload(types) {
                     Some(ty) => usize::try_from(types.canonical_abi(ty).size32)?,
                     None => 0,
@@ -3708,7 +3773,6 @@ impl Instance {
                         handle: read_handle,
                         instance: read_instance,
                         caller_instance: read_caller_instance,
-                        caller_thread: read_caller_thread,
                     };
                 }
 
@@ -3734,10 +3798,6 @@ impl Instance {
                 }
                 if guest_offset != 0 {
                     bail_bug!("expected guest_offset to be 0");
-                }
-
-                if let TransmitIndex::Future(_) = ty {
-                    transmit.done = true;
                 }
 
                 set_guest_ready(concurrent_state)?;
@@ -3781,15 +3841,13 @@ impl Instance {
             }
         };
 
-        if result == ReturnCode::Blocked && !self.options(store.0, options).async_ {
+        if result == ReturnCode::Blocked && !async_ {
             result = self.wait_for_write(store.0, caller, transmit_handle)?;
         }
 
         if result != ReturnCode::Blocked {
             *self.id().get_mut(store.0).get_mut_by_index(ty, handle)?.1 =
-                TransmitLocalState::Write {
-                    done: matches!(result, ReturnCode::Dropped(_)),
-                };
+                VMTransmitLocalState::write(matches!(result, ReturnCode::Dropped(_)));
         }
 
         log::trace!(
@@ -3815,14 +3873,14 @@ impl Instance {
 
         let address = usize::try_from(address)?;
         self.check_bounds(store.0, options, ty, address, count.as_usize())?;
+        let async_ = self.options(store.0, options).async_;
         let (rep, state) = self.id().get_mut(store.0).get_mut_by_index(ty, handle)?;
-        let TransmitLocalState::Read { done } = *state else {
+        let TransmitLocalStateKind::Read { done } = state.kind() else {
             bail!(Trap::ConcurrentFutureStreamOp);
         };
 
-        *state = TransmitLocalState::Busy;
+        *state = VMTransmitLocalState::busy();
         let transmit_handle = TableId::<TransmitHandle>::new(rep);
-        let caller_thread = store.0.current_guest_thread()?;
         let concurrent_state = store.0.concurrent_state_mut()?;
         let transmit_id = concurrent_state.get_mut(transmit_handle)?.state;
         let transmit = concurrent_state.get_mut(transmit_id)?;
@@ -3839,6 +3897,11 @@ impl Instance {
                 TransmitIndex::Stream(_) => bail!(Trap::ReadFromDroppedStream),
             }
         }
+
+        if !async_ {
+            Waitable::Transmit(transmit_handle).trap_if_in_waitable_set(concurrent_state)?;
+        }
+        let transmit = concurrent_state.get_mut(transmit_id)?;
 
         let new_state = if let WriteState::Dropped = &transmit.write {
             WriteState::Dropped
@@ -3860,7 +3923,6 @@ impl Instance {
                 handle,
                 instance: self,
                 caller_instance,
-                caller_thread,
             };
             Ok::<_, crate::Error>(())
         };
@@ -3904,7 +3966,6 @@ impl Instance {
                     write_options,
                     write_address,
                     self.runtime_instance(caller_instance),
-                    caller_thread,
                     ty,
                     options,
                     address,
@@ -3914,6 +3975,7 @@ impl Instance {
 
                 let instance = write_instance.id().get(store.0);
                 let types = instance.component().types();
+                // FIXME(#4311): needs memory64 handling
                 let item_size = match write_ty.payload(types) {
                     Some(ty) => usize::try_from(types.canonical_abi(ty).size32)?,
                     None => 0,
@@ -4023,18 +4085,16 @@ impl Instance {
             }
         };
 
-        if result == ReturnCode::Blocked && !self.options(store.0, options).async_ {
+        if result == ReturnCode::Blocked && !async_ {
             result = self.wait_for_read(store.0, caller_instance, transmit_handle)?;
         }
 
         if result != ReturnCode::Blocked {
             *self.id().get_mut(store.0).get_mut_by_index(ty, handle)?.1 =
-                TransmitLocalState::Read {
-                    done: matches!(
-                        (result, ty),
-                        (ReturnCode::Dropped(_), TransmitIndex::Stream(_))
-                    ),
-                };
+                VMTransmitLocalState::read(matches!(
+                    (result, ty),
+                    (ReturnCode::Dropped(_), TransmitIndex::Stream(_))
+                ));
         }
 
         log::trace!(
@@ -4080,6 +4140,7 @@ impl Instance {
         );
         let waitable = Waitable::Transmit(transmit.write_handle);
 
+        waitable.trap_if_has_sync_waiter(state)?;
         if !async_ {
             waitable.trap_if_in_waitable_set(state)?;
         }
@@ -4174,6 +4235,7 @@ impl Instance {
 
         let waitable = Waitable::Transmit(transmit.read_handle);
 
+        waitable.trap_if_has_sync_waiter(state)?;
         if !async_ {
             waitable.trap_if_in_waitable_set(state)?;
         }
@@ -4246,24 +4308,28 @@ impl Instance {
             get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, writer)?;
         let id = TableId::<TransmitHandle>::new(rep);
         log::trace!("guest cancel write {id:?} (handle {writer})");
-        match state {
-            TransmitLocalState::Write { .. } => {
+        match state.kind() {
+            TransmitLocalStateKind::Write { .. } => {
                 bail!("stream or future write cancelled when no write is pending")
             }
-            TransmitLocalState::Read { .. } => {
+            TransmitLocalStateKind::Read { .. } => {
                 bail!("passed read end to `{{stream|future}}.cancel-write`")
             }
-            TransmitLocalState::Busy => {}
+            TransmitLocalStateKind::Cancelling => {
+                bail!("stream or future write cancelled when a cancellation is already pending")
+            }
+            TransmitLocalStateKind::Busy => {}
         }
         let transmit_id = store.concurrent_state_mut()?.get_mut(id)?.state;
         let code = self.cancel_write(store, caller, transmit_id, async_)?;
-        if !matches!(code, ReturnCode::Blocked) {
-            let state =
-                get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, writer)?
-                    .1;
-            if let TransmitLocalState::Busy = state {
-                *state = TransmitLocalState::Write { done: false };
-            }
+        let state =
+            get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, writer)?.1;
+        if let TransmitLocalStateKind::Busy = state.kind() {
+            *state = if matches!(code, ReturnCode::Blocked) {
+                VMTransmitLocalState::cancelling()
+            } else {
+                VMTransmitLocalState::write(false)
+            };
         }
         Ok(code)
     }
@@ -4281,24 +4347,28 @@ impl Instance {
             get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, reader)?;
         let id = TableId::<TransmitHandle>::new(rep);
         log::trace!("guest cancel read {id:?} (handle {reader})");
-        match state {
-            TransmitLocalState::Read { .. } => {
+        match state.kind() {
+            TransmitLocalStateKind::Read { .. } => {
                 bail!("stream or future read cancelled when no read is pending")
             }
-            TransmitLocalState::Write { .. } => {
+            TransmitLocalStateKind::Write { .. } => {
                 bail!("passed write end to `{{stream|future}}.cancel-read`")
             }
-            TransmitLocalState::Busy => {}
+            TransmitLocalStateKind::Cancelling => {
+                bail!("stream or future read cancelled when a cancellation is already pending")
+            }
+            TransmitLocalStateKind::Busy => {}
         }
         let transmit_id = store.concurrent_state_mut()?.get_mut(id)?.state;
         let code = self.cancel_read(store, caller, transmit_id, async_)?;
-        if !matches!(code, ReturnCode::Blocked) {
-            let state =
-                get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, reader)?
-                    .1;
-            if let TransmitLocalState::Busy = state {
-                *state = TransmitLocalState::Read { done: false };
-            }
+        let state =
+            get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, reader)?.1;
+        if let TransmitLocalStateKind::Busy = state.kind() {
+            *state = if matches!(code, ReturnCode::Blocked) {
+                VMTransmitLocalState::cancelling()
+            } else {
+                VMTransmitLocalState::read(false)
+            };
         }
         Ok(code)
     }
@@ -4358,11 +4428,10 @@ impl Instance {
         // Here we reflect the newly created global concurrent error context state into the
         // component instance's locally tracked count, along with the appropriate key into the global
         // ref tracking data structures to enable later lookup
-        let local_idx = self
-            .id()
-            .get_mut(store)
-            .table_for_error_context(ty)
-            .error_context_insert(table_id.rep())?;
+        let (instance, counter) = self.id().get_mut_and_handle_counter(store);
+        let local_idx = instance
+            .error_context_table_insertion(ty, counter)
+            .error_context(table_id.rep())?;
 
         Ok(local_idx)
     }
@@ -4400,7 +4469,7 @@ impl Instance {
         // memory, the ptr+length. This'll need to be updated when `memory64`
         // comes along. (FIXME(#4311))
         let offset = lower_cx
-            .as_slice_mut()
+            .as_slice()
             .get(debug_msg_address..)
             .and_then(|b| b.get(..8))
             .map(|_| debug_msg_address)
@@ -4492,15 +4561,16 @@ impl Instance {
             .concurrent_state_mut()?
             .new_transmit(TransmitOrigin::guest(self.id().instance(), ty))?;
 
-        let table = self.id().get_mut(store).table_for_transmit(ty);
+        let (instance, counter) = self.id().get_mut_and_handle_counter(store);
+        let mut insertion = instance.transmit_table_insertion(ty, counter);
         let (read_handle, write_handle) = match ty {
             TransmitIndex::Future(ty) => (
-                table.future_insert_read(ty, read.rep())?,
-                table.future_insert_write(ty, write.rep())?,
+                insertion.future_read(ty, read.rep())?,
+                insertion.future_write(ty, write.rep())?,
             ),
             TransmitIndex::Stream(ty) => (
-                table.stream_insert_read(ty, read.rep())?,
-                table.stream_insert_write(ty, write.rep())?,
+                insertion.stream_read(ty, read.rep())?,
+                insertion.stream_write(ty, write.rep())?,
             ),
         };
 
@@ -4574,7 +4644,7 @@ impl Instance {
         ty: TransmitIndex,
         src_idx: u32,
     ) -> Result<TableId<TransmitHandle>> {
-        let (state, _, _, instance) = store.lift_context_parts(self);
+        let (state, _, _, _, instance) = store.lift_context_parts(self);
         lift_index_to_transmit(instance, state.concurrent_state_mut(), ty, src_idx)
     }
 
@@ -4584,8 +4654,8 @@ impl Instance {
         ty: TransmitIndex,
         id: TableId<TransmitHandle>,
     ) -> Result<u32> {
-        let (state, _, _, instance) = store.lift_context_parts(self);
-        lower_transmit_to_index(instance, state.concurrent_state_mut(), ty, id)
+        let (state, _, counter, _, instance) = store.lift_context_parts(self);
+        lower_transmit_to_index(instance, counter, state.concurrent_state_mut(), ty, id)
     }
 
     /// Implements the `future.new` intrinsic.
@@ -4648,14 +4718,14 @@ impl Instance {
         src: TypeComponentLocalErrorContextTableIndex,
         dst: TypeComponentLocalErrorContextTableIndex,
     ) -> Result<u32> {
-        let mut instance = self.id().get_mut(store);
+        let (mut instance, counter) = self.id().get_mut_and_handle_counter(store);
         let rep = instance
             .as_mut()
             .table_for_error_context(src)
             .error_context_rep(src_idx)?;
         let dst_idx = instance
-            .table_for_error_context(dst)
-            .error_context_insert(rep)?;
+            .error_context_table_insertion(dst, counter)
+            .error_context(rep)?;
 
         // Update the global (cross-subcomponent) count for error contexts
         // as the new component has essentially created a new reference that will
@@ -4720,45 +4790,67 @@ fn lift_index_to_transmit(
 /// an instance.
 fn lower_transmit_to_index(
     instance: Pin<&mut ComponentInstance>,
+    counter: &mut HandleCounter,
     concurrent_state: &mut ConcurrentState,
     ty: TransmitIndex,
     id: TableId<TransmitHandle>,
 ) -> Result<u32> {
     let state = concurrent_state.get_mut(id)?.state;
     debug_assert_eq!(concurrent_state.get_mut(state)?.read_handle, id);
-    let handle_table = instance.table_for_transmit(ty);
+    let mut insertion = instance.transmit_table_insertion(ty, counter);
     let handle = match ty {
-        TransmitIndex::Future(idx) => handle_table.future_insert_read(idx, id.rep()),
-        TransmitIndex::Stream(idx) => handle_table.stream_insert_read(idx, id.rep()),
+        TransmitIndex::Future(idx) => insertion.future_read(idx, id.rep()),
+        TransmitIndex::Stream(idx) => insertion.stream_read(idx, id.rep()),
     }?;
     concurrent_state.get_mut(id)?.common.handle = Some(handle);
     Ok(handle)
 }
 
 impl ComponentInstance {
-    fn table_for_transmit(self: Pin<&mut Self>, ty: TransmitIndex) -> &mut HandleTable {
-        let (states, types) = self.instance_states();
-        let runtime_instance = match ty {
+    fn transmit_instance(&self, ty: TransmitIndex) -> RuntimeComponentInstanceIndex {
+        let types = self.component().types();
+        match ty {
             TransmitIndex::Stream(ty) => types[ty].instance,
             TransmitIndex::Future(ty) => types[ty].instance,
-        };
-        states[runtime_instance].handle_table()
+        }
+    }
+
+    fn table_for_transmit(self: Pin<&mut Self>, ty: TransmitIndex) -> &mut HandleTable {
+        let runtime_instance = self.transmit_instance(ty);
+        self.instance_state(runtime_instance).handle_table()
+    }
+
+    fn transmit_table_insertion<'a>(
+        self: Pin<&'a mut Self>,
+        ty: TransmitIndex,
+        counter: &'a mut HandleCounter,
+    ) -> HandleTableInsertion<'a> {
+        let runtime_instance = self.transmit_instance(ty);
+        self.handle_table_insertion(runtime_instance, counter)
     }
 
     fn table_for_error_context(
         self: Pin<&mut Self>,
         ty: TypeComponentLocalErrorContextTableIndex,
     ) -> &mut HandleTable {
-        let (states, types) = self.instance_states();
-        let runtime_instance = types[ty].instance;
-        states[runtime_instance].handle_table()
+        let runtime_instance = self.component().types()[ty].instance;
+        self.instance_state(runtime_instance).handle_table()
+    }
+
+    fn error_context_table_insertion<'a>(
+        self: Pin<&'a mut Self>,
+        ty: TypeComponentLocalErrorContextTableIndex,
+        counter: &'a mut HandleCounter,
+    ) -> HandleTableInsertion<'a> {
+        let runtime_instance = self.component().types()[ty].instance;
+        self.handle_table_insertion(runtime_instance, counter)
     }
 
     fn get_mut_by_index(
         self: Pin<&mut Self>,
         ty: TransmitIndex,
         index: u32,
-    ) -> Result<(u32, &mut TransmitLocalState)> {
+    ) -> Result<(u32, &mut VMTransmitLocalState)> {
         get_mut_by_index_from(self.table_for_transmit(ty), ty, index)
     }
 }
@@ -4882,6 +4974,9 @@ impl ConcurrentState {
         &mut self,
         origin: TransmitOrigin,
     ) -> Result<(TableId<TransmitHandle>, TableId<TransmitHandle>)> {
+        // All three entries must fit before inserting any of them so a full
+        // table does not leave an inaccessible state or handle behind.
+        self.table().ensure_capacity(3)?;
         let state_id = self.push(TransmitState::new(origin))?;
 
         let write = self.push(TransmitHandle::new(state_id))?;
@@ -4986,16 +5081,17 @@ impl Waitable {
         if rep != self.rep() {
             bail_bug!("unexpected rep mismatch");
         }
-        if *state != TransmitLocalState::Busy {
-            bail_bug!("expected state to be busy");
+        if !matches!(
+            state.kind(),
+            TransmitLocalStateKind::Busy | TransmitLocalStateKind::Cancelling
+        ) {
+            bail_bug!("expected state to be busy or cancelling");
         }
         let done = matches!(code, ReturnCode::Dropped(_));
         *state = match event {
-            Event::FutureRead { .. } | Event::StreamRead { .. } => {
-                TransmitLocalState::Read { done }
-            }
+            Event::FutureRead { .. } | Event::StreamRead { .. } => VMTransmitLocalState::read(done),
             Event::FutureWrite { .. } | Event::StreamWrite { .. } => {
-                TransmitLocalState::Write { done }
+                VMTransmitLocalState::write(done)
             }
             _ => bail_bug!("unexpected event for stream"),
         };
@@ -5223,5 +5319,34 @@ mod tests {
             poll_future_producer(rx.as_mut(), true),
             Poll::Ready(Err(..)),
         ));
+    }
+
+    #[test]
+    fn direct_destination_successive_writes() {
+        use std::io::Write;
+
+        let mut store = Store::new(&ENGINE, ());
+        let mut buffer = ();
+        let mut dst = Vec::new();
+        let mut marked_written = 0;
+        let destination = Destination::<u8, ()> {
+            id: TableId::new(0),
+            buffer: &mut buffer,
+            host_buffer: Some(HostBuffer {
+                dst: &mut dst,
+                marked_written: &mut marked_written,
+            }),
+            _phantom: PhantomData,
+        };
+
+        // Each write must land after the bytes already marked as written,
+        // not overwrite them.
+        let mut direct = destination.as_direct(store.as_context_mut(), 6);
+        direct.write_all(&[1, 2, 3]).unwrap();
+        direct.write_all(&[4, 5, 6]).unwrap();
+        drop(direct);
+
+        assert_eq!(marked_written, 6);
+        assert_eq!(dst, [1, 2, 3, 4, 5, 6]);
     }
 }

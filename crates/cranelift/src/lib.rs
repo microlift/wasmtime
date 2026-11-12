@@ -22,6 +22,7 @@ use cranelift_codegen::{
     settings,
 };
 use cranelift_entity::PrimaryMap;
+use cranelift_frontend::FunctionBuilder;
 
 use target_lexicon::Architecture;
 use wasmtime_environ::{
@@ -41,13 +42,26 @@ mod alias_region;
 mod bounds_checks;
 mod builder;
 mod compiler;
-mod component_sync_call;
 mod debug;
 mod func_environ;
 mod translate;
 mod trap;
 
 use self::compiler::Compiler;
+
+/// Implementation limit on the number of (non-default) targets in a
+/// `br_table`.
+///
+/// The Wasm spec allows implementation-defined limits, and this
+/// matches the limit that V8 and SpiderMonkey impose (2^16 -
+/// 16).
+///
+/// wasmparser checks implementation limits during validation, but
+/// this is not a spec'd implementation limit, just a de-facto one.
+///
+/// FIXME: we should put this limit in wasmparser (and then remove the
+/// checks at this level).
+pub const MAX_BR_TABLE_TARGETS: u32 = 65520;
 
 const TRAP_INTERNAL_ASSERT: TrapCode = TrapCode::unwrap_user(1);
 pub const TRAP_GC_HEAP_CORRUPT: TrapCode = TrapCode::unwrap_user(2);
@@ -142,6 +156,26 @@ fn unbarriered_load_type_at_offset(
 ) -> ir::Value {
     let ir_ty = value_type(isa, ty);
     pos.ins().load(ir_ty, flags, base, offset)
+}
+
+/// Casts `val`, an `i64` if `is64` and an `i32` otherwise, to `pointer_type`.
+fn cast_to_pointer(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: ir::Type,
+    val: ir::Value,
+    val_is_64: bool,
+) -> ir::Value {
+    debug_assert!(pointer_type == ir::types::I32 || pointer_type == ir::types::I64);
+    let pointer_is_64 = pointer_type == ir::types::I64;
+    if val_is_64 == pointer_is_64 {
+        val
+    } else if !val_is_64 {
+        assert!(pointer_is_64);
+        builder.ins().uextend(pointer_type, val)
+    } else {
+        assert!(!pointer_is_64);
+        builder.ins().ireduce(pointer_type, val)
+    }
 }
 
 /// Returns the corresponding cranelift type for the provided wasm type.

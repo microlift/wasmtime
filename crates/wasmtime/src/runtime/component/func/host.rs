@@ -453,6 +453,13 @@ where
             .run(store.as_context_mut(), params)
             .finish_sync(store.0, entered_host_task)?;
 
+        // If the store was poisoned while the host function ran, e.g. because
+        // it made a nested call back into the guest which failed but then
+        // returned normally, then don't let the guest continue running.
+        if store.0.component_trapped() {
+            bail!(crate::Trap::CannotEnterComponent);
+        }
+
         let mut lower = LowerContext::new(store, options, instance);
         let fty = &lower.types[ty];
         let result_tys = &lower.types[fty.results];
@@ -465,7 +472,7 @@ where
             let ptr = unsafe { rest[0].assume_init_ref() };
             Destination::Memory(validate_inbounds_dynamic(
                 &result_tys.abi,
-                lower.as_slice_mut(),
+                lower.as_slice(),
                 ptr,
             )?)
         };
@@ -476,7 +483,7 @@ where
             .store
             .0
             .host_task_delete(entered_host_task, materialized_host_task)?;
-        Self::lower_raw(&mut lower, ty, ret, dst)
+        Self::lower_result(&mut lower, ty, ret, dst)
     }
 
     /// Implementation of the "async" ABI of the component model.
@@ -508,12 +515,12 @@ where
 
         // Load/validate the return pointer, if present.
         let retptr = if !lift.types[fty.results].types.is_empty() {
-            let mut lower = LowerContext::new(store.as_context_mut(), options, instance);
+            let lower = LowerContext::new(store.as_context_mut(), options, instance);
             // SAFETY: see `load_params` below about how the return pointer
             // should be safe to use.
             let ptr = unsafe { rest[0].assume_init_ref() };
             let result_tys = &lower.types[fty.results];
-            validate_inbounds_dynamic(&result_tys.abi, lower.as_slice_mut(), ptr)?
+            validate_inbounds_dynamic(&result_tys.abi, lower.as_slice(), ptr)?
         } else {
             // If there's no return pointer then `R` should have an
             // empty flat representation. In this situation pretend the return
@@ -546,7 +553,7 @@ where
                 // non-immediate exit which is not correct. There's no real
                 // right answer here, hence the upstream issue.
                 if let Some(result) = ret {
-                    Self::lower_raw(&mut lower, ty, result, Destination::Memory(retptr))?;
+                    Self::lower_result(&mut lower, ty, result, Destination::Memory(retptr))?;
                 }
                 Ok(())
             },
@@ -593,24 +600,6 @@ where
         };
         let params = Self::lift_params(lift, ty, src)?;
         Ok((params, &storage[param_flat_count.unwrap_or(1)..]))
-    }
-
-    fn lower_raw(
-        lower: &mut LowerContext<'_, T>,
-        ty: TypeFuncIndex,
-        ret: R,
-        dst: Destination<'_>,
-    ) -> Result<()> {
-        let caller_instance = lower.options().instance;
-        let mut flags = lower.instance_mut().instance_flags(caller_instance);
-        unsafe {
-            flags.set_may_leave(false);
-        }
-        Self::lower_result(lower, ty, ret, dst)?;
-        unsafe {
-            flags.set_may_leave(true);
-        }
-        Ok(())
     }
 }
 

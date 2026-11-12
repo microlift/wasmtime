@@ -15,13 +15,13 @@ workspace = true
 [dependencies]
 base64 = { workspace = true }
 postcard = { workspace = true }
-directories-next = "2.0"
+directories = "6.0"
 log = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
-zstd = { version = "0.13.0", default-features = false }
+zstd = { version = "0.14.0", default-features = false }
 wasmtime-environ = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]

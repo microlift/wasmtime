@@ -118,7 +118,7 @@ use smallvec::smallvec;
 pub type SmallInstVec<I> = SmallVec<[I; 4]>;
 
 /// A type used by backends to track argument-binding info in the "args"
-/// pseudoinst. The pseudoinst holds a vec of `ArgPair` structs.
+/// pseudoinst. The pseudoinst holds a boxed slice of `ArgPair` structs.
 #[derive(Clone, Debug)]
 pub struct ArgPair {
     /// The vreg that is defined by this args pseudoinst.
@@ -129,7 +129,7 @@ pub struct ArgPair {
 }
 
 /// A type used by backends to track return register binding info in the "ret"
-/// pseudoinst. The pseudoinst holds a vec of `RetPair` structs.
+/// pseudoinst. The pseudoinst holds a boxed slice of `RetPair` structs.
 #[derive(Clone, Debug)]
 pub struct RetPair {
     /// The vreg that is returned by this pseudionst.
@@ -438,11 +438,11 @@ pub trait ABIMachineSpec {
 
     /// Generate an "args" pseudo-instruction to capture input args in
     /// registers.
-    fn gen_args(args: Vec<ArgPair>) -> Self::I;
+    fn gen_args(args: Box<[ArgPair]>) -> Self::I;
 
     /// Generate a "rets" pseudo-instruction that moves vregs to return
     /// registers.
-    fn gen_rets(rets: Vec<RetPair>) -> Self::I;
+    fn gen_rets(rets: Box<[RetPair]>) -> Self::I;
 
     /// Generate an add-with-immediate. Note that even if this uses a scratch
     /// register, it must satisfy two requirements:
@@ -1331,26 +1331,9 @@ impl<M: ABIMachineSpec> Callee<M> {
 
         // The whole frame must fit in `maximum_frame_size` (checked with the
         // final layout in `compute_frame_layout`), so reject oversized stack
-        // slots now. Also check the offsets that `stack_addr` adds to them, so
-        // that every stack slot address computed during lowering is in range.
+        // slots now.
         if stackslots_size > M::maximum_frame_size() {
             return Err(CodegenError::ImplLimitExceeded);
-        }
-        for block in f.layout.blocks() {
-            for inst in f.layout.block_insts(block) {
-                if let ir::InstructionData::StackAddr {
-                    stack_slot, offset, ..
-                } = f.dfg.insts[inst]
-                {
-                    let offset = i64::from(offset);
-                    if offset < 0
-                        || stackslot_area_offset::<M>(sized_stackslots[stack_slot], offset)
-                            .is_none()
-                    {
-                        return Err(CodegenError::ImplLimitExceeded);
-                    }
-                }
-            }
         }
 
         let mut dynamic_type_sizes = HashMap::with_capacity(f.dfg.dynamic_types.len());
@@ -1854,7 +1837,7 @@ impl<M: ABIMachineSpec> Callee<M> {
     }
 
     /// Generate a return instruction.
-    pub fn gen_rets(&self, rets: Vec<RetPair>) -> M::I {
+    pub fn gen_rets(&self, rets: Box<[RetPair]>) -> M::I {
         M::gen_rets(rets)
     }
 
@@ -2254,16 +2237,21 @@ impl<M: ABIMachineSpec> Callee<M> {
     }
 
     /// Produce an instruction that computes a sized stackslot address.
+    ///
+    /// The offset must be small enough to address directly (see
+    /// `sized_stackslot_area_offset`); larger offsets must be added to the
+    /// stackslot's address separately.
     pub fn sized_stackslot_addr(
         &self,
         slot: StackSlot,
-        offset: u32,
+        offset: i32,
         into_reg: Writable<Reg>,
     ) -> M::I {
         // Offset from beginning of stackslot area.
-        let stack_off = self.sized_stackslots[slot] as i64;
-        let sp_off: i64 = stack_off + (offset as i64);
-        M::gen_get_stack_addr(StackAMode::Slot(sp_off), into_reg)
+        let sp_off = self
+            .sized_stackslot_area_offset(slot, i64::from(offset))
+            .expect("stackslot offset too large to address directly");
+        M::gen_get_stack_addr(StackAMode::Slot(i64::from(sp_off)), into_reg)
     }
 
     /// Produce an instruction that computes a dynamic stackslot address.
@@ -2280,7 +2268,9 @@ impl<M: ABIMachineSpec> Callee<M> {
             // establishes live-ranges for in-register arguments and
             // constrains them at the start of the function to the
             // locations defined by the ABI.
-            Some(M::gen_args(core::mem::take(&mut self.reg_args)))
+            Some(M::gen_args(
+                core::mem::take(&mut self.reg_args).into_boxed_slice(),
+            ))
         } else {
             None
         }

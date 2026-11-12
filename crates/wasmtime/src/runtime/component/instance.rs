@@ -9,8 +9,9 @@ use crate::component::{ExportLookup, RuntimeInstance};
 use crate::instance::OwnedImports;
 use crate::linker::DefinitionType;
 use crate::prelude::*;
-use crate::runtime::vm::component::{ComponentInstance, TypedResource, TypedResourceIndex};
-use crate::runtime::vm::{self, VMFuncRef, VMStore};
+use crate::runtime::vm::VMTypedResource;
+use crate::runtime::vm::component::{ComponentInstance, TypedResourceIndex};
+use crate::runtime::vm::{self, UncaughtException, VMFuncRef, VMStore};
 use crate::store::{AsStoreOpaque, Asyncness, StoreOpaque};
 use crate::{AsContext, AsContextMut, Engine, Module, StoreContextMut};
 use alloc::sync::Arc;
@@ -382,7 +383,7 @@ impl Instance {
     ) -> Result<u32> {
         store
             .component_resource_tables(Some(self))?
-            .resource_new(TypedResource::Component { ty, rep })
+            .resource_new(VMTypedResource::component(ty, rep))
     }
 
     /// Implementation of the `resource.rep` intrinsic for `i32`
@@ -419,7 +420,7 @@ impl Instance {
     ) -> Result<u32> {
         let mut tables = store.component_resource_tables(Some(self))?;
         let rep = tables.resource_lift_own(TypedResourceIndex::Component { ty: src, index })?;
-        tables.resource_lower_own(TypedResource::Component { ty: dst, rep })
+        tables.resource_lower_own(VMTypedResource::component(dst, rep))
     }
 
     pub(crate) fn resource_transfer_borrow(
@@ -429,21 +430,28 @@ impl Instance {
         src: TypeResourceTableIndex,
         dst: TypeResourceTableIndex,
     ) -> Result<u32> {
-        let dst_owns_resource = self.id().get(store).resource_owned_by_own_instance(dst);
+        debug_assert!(
+            !self.id().get(store).resource_owned_by_own_instance(dst),
+            "should have used `resource.transfer-borrow-to-owner` instead",
+        );
+        // No lazy-lend path here: the `resource_lower_borrow` below needs a
+        // materialized scope for its `borrow_count`, so the thread has to be
+        // forced anyway.
         let mut tables = store.component_resource_tables(Some(self))?;
         let rep = tables.resource_lift_borrow(TypedResourceIndex::Component { ty: src, index })?;
-        // Implement `lower_borrow`'s special case here where if a borrow's
-        // resource type is owned by `dst` then the destination receives the
-        // representation directly rather than a handle to the representation.
-        //
-        // This can perhaps become a different libcall in the future to avoid
-        // this check at runtime since we know at compile time whether the
-        // destination type owns the resource, but that's left as a future
-        // refactoring if truly necessary.
-        if dst_owns_resource {
-            return Ok(rep);
-        }
-        tables.resource_lower_borrow(TypedResource::Component { ty: dst, rep })
+        tables.resource_lower_borrow(VMTypedResource::component(dst, rep))
+    }
+
+    /// Variant of `resource_transfer_borrow` for when the destination instance
+    /// owns the resource, and so receives the representation directly.
+    pub(crate) fn resource_transfer_borrow_to_owner(
+        self,
+        store: &mut StoreOpaque,
+        index: u32,
+        src: TypeResourceTableIndex,
+    ) -> Result<u32> {
+        store
+            .resource_lift_borrow_maybe_lazy(self, TypedResourceIndex::Component { ty: src, index })
     }
 
     pub(crate) fn lookup_vmdef(&self, store: &mut StoreOpaque, def: &CoreDef) -> vm::Export {
@@ -510,6 +518,18 @@ impl Instance {
             let memory = memory.as_ref();
             core::slice::from_raw_parts_mut(memory.base.as_ptr(), memory.current_length())
         }
+    }
+
+    /// The `len` bytes at `offset` of the options' memory, if in bounds.
+    pub(crate) fn options_memory_range_mut<'a>(
+        &self,
+        store: &'a mut StoreOpaque,
+        options: OptionsIndex,
+        offset: usize,
+        len: usize,
+    ) -> Option<&'a mut [u8]> {
+        let end = offset.checked_add(len)?;
+        self.options_memory_mut(store, options).get_mut(offset..end)
     }
 
     /// Helper function to simultaneously get a borrow to this instance's
@@ -1034,9 +1054,8 @@ impl<'a> Instantiator<'a> {
                 EngineOrModuleTypeIndex::RecGroup(_) => unreachable!(),
             };
             let actual = unsafe { f.vm_func_ref(store).as_ref().type_index };
-            assert_eq!(
-                expected,
-                Some(actual),
+            assert!(
+                expected.is_some_and(|e| store.engine().signatures().is_subtype(actual, e)),
                 "type mismatch for import {imp_module:?} {imp_name:?}!!!\n\n\
                  expected {:#?}\n\n\
                  found {:#?}",
@@ -1089,7 +1108,7 @@ pub(crate) fn start_raw<T>(
     if let Some(callee) = callee {
         store.0.enter_guest_sync_call(false, callee)?;
     }
-    instance.start_raw(store)?;
+    instance.start_raw(store, UncaughtException::Trap)?;
     if callee.is_some() {
         store.0.exit_guest_sync_call()?;
     }

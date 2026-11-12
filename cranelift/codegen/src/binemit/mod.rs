@@ -52,6 +52,12 @@ pub enum Reloc {
     S390xPCRel32Dbl,
     /// s390x PC-relative 4-byte offset to PLT
     S390xPLTRel32Dbl,
+    /// s390x PC-relative 4-byte doubled offset to GOT entry (R_390_GOTENT).
+    ///
+    /// Applied to the 32-bit doubled-offset field of a LARL instruction.
+    /// The linker fills in the PC-relative distance (in doublewords) to the
+    /// GOT entry for the referenced symbol.
+    S390xGOTRel32Dbl,
 
     /// Elf x86_64 32 bit signed PC relative offset to two GOT entries for GD symbol.
     ElfX86_64TlsGd,
@@ -146,6 +152,54 @@ pub enum Reloc {
     PulleyCallIndirectHost,
 }
 
+impl Reloc {
+    /// The number of bytes from the relocation's offset that applying it, or a
+    /// linker relaxing it, may read or write.
+    ///
+    /// This runs to the end of the instruction, or of the whole sequence for
+    /// relocations such as [`Reloc::ElfX86_64TlsGd`] that a linker rewrites
+    /// together. Bytes before the offset are not counted.
+    pub fn patched_len(self) -> u32 {
+        match self {
+            Self::Abs4
+            | Self::X86PCRel4
+            | Self::X86CallPCRel4
+            | Self::X86CallPLTRel4
+            | Self::X86GOTPCRel4
+            | Self::X86SecRel
+            | Self::Arm32Call
+            | Self::Arm64Call
+            | Self::S390xPCRel32Dbl
+            | Self::S390xPLTRel32Dbl
+            | Self::S390xGOTRel32Dbl
+            | Self::MachOX86_64Tlv
+            | Self::MachOAarch64TlsAdrPage21
+            | Self::MachOAarch64TlsAdrPageOff12
+            | Self::Aarch64TlsDescAdrPage21
+            | Self::Aarch64TlsDescLd64Lo12
+            | Self::Aarch64TlsDescAddLo12
+            | Self::Aarch64TlsDescCall
+            | Self::Aarch64AdrGotPage21
+            | Self::Aarch64AdrPrelPgHi21
+            | Self::Aarch64AddAbsLo12Nc
+            | Self::Aarch64Ld64GotLo12Nc
+            | Self::RiscvTlsGdHi20
+            | Self::RiscvPCRelLo12I
+            | Self::RiscvGotHi20
+            | Self::RiscvPCRelHi20
+            | Self::PulleyPcRel
+            | Self::PulleyCallIndirectHost => 4,
+            // The `lea` displacement and the `call` after it. The linker rewrites
+            // the whole general-dynamic sequence when it relaxes it.
+            Self::ElfX86_64TlsGd => 12,
+            // The `brasl` that the marker is attached to.
+            Self::S390xTlsGdCall => 6,
+            // `RiscvCallPlt` patches the `auipc` and `jalr` pair of a call.
+            Self::Abs8 | Self::S390xTlsGd64 | Self::RiscvCallPlt => 8,
+        }
+    }
+}
+
 impl fmt::Display for Reloc {
     /// Display trait implementation drops the arch, since its used in contexts where the arch is
     /// already unambiguous, e.g. clif syntax with isa specified. In other contexts, use Debug.
@@ -155,6 +209,7 @@ impl fmt::Display for Reloc {
             Self::Abs8 => write!(f, "Abs8"),
             Self::S390xPCRel32Dbl => write!(f, "PCRel32Dbl"),
             Self::S390xPLTRel32Dbl => write!(f, "PLTRel32Dbl"),
+            Self::S390xGOTRel32Dbl => write!(f, "GOTRel32Dbl"),
             Self::X86PCRel4 => write!(f, "PCRel4"),
             Self::X86CallPCRel4 => write!(f, "CallPCRel4"),
             Self::X86CallPLTRel4 => write!(f, "CallPLTRel4"),

@@ -15,8 +15,6 @@ macro_rules! foreach_builtin_function {
             passive_elem_segment_base(vmctx: vmctx, elem: u32) -> pointer;
             // Guts of `elem.drop` for passive data segments.
             passive_elem_segment_drop(vmctx: vmctx, elem: u32) -> bool;
-            // Returns a value for wasm's `ref.func` instruction.
-            ref_func(vmctx: vmctx, func: u32) -> pointer;
             // Returns a table entry after lazily initializing it.
             table_get_lazy_init_func_ref(vmctx: vmctx, table: u32, index: u64) -> pointer;
             // Grows `table` by `delta` elements, returning the destination
@@ -199,6 +197,13 @@ macro_rules! foreach_builtin_function {
             );
             #[cfg(feature = "stack-switching")]
             asan_finish_switch_fiber(vmctx: vmctx, fake_stack: pointer, current_csi: pointer);
+
+            // Handles a store of `len` bytes, whose bits are `lo` and `hi`, to
+            // watched bytes of a linear memory, before the store.
+            memory_watch_store(vmctx: vmctx, memory: u32, addr: u64, len: u32, lo: u64, hi: u64) -> bool;
+            // Handles a bulk write (`memory.{fill,copy,init}`) of `len` bytes
+            // to a linear memory, before it, if any of the bytes are watched.
+            memory_watch_range(vmctx: vmctx, memory: u32, addr: u64, len: u64) -> bool;
         }
     };
 }
@@ -413,7 +418,6 @@ impl BuiltinFunctionIndex {
             (@get get_interned_func_ref pointer) => (TrapSentinel::NegativeOne);
 
             // These libcalls can't trap
-            (@get ref_func pointer) => (return None);
             (@get table_get_lazy_init_func_ref pointer) => (return None);
             (@get intern_func_ref_for_gc_heap u64) => (return None);
             (@get intern_contref_for_gc_heap u64) => (return None);

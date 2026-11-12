@@ -22,6 +22,7 @@ pub use self::signals::*;
 
 #[cfg(feature = "gc")]
 use crate::ThrownException;
+#[cfg(has_native_signals)]
 use crate::runtime::module::lookup_code;
 use crate::runtime::store::{ExecutorRef, StoreOpaque};
 use crate::runtime::vm::sys::traphandlers;
@@ -49,9 +50,19 @@ pub use traphandlers::SignalHandler;
 pub(crate) struct TrapRegisters {
     pub pc: usize,
     pub fp: usize,
+    /// The return address of the trapping function, on platforms where it is
+    /// held in a register (rather than on the stack) until the function sets
+    /// up its frame.
+    ///
+    /// This is only consulted for stack-overflow traps, which on such
+    /// platforms (s390x and Pulley) occur before the trapping function has
+    /// set up its frame, while `fp` is still its caller's frame pointer. See
+    /// `set_jit_trap` for how this is used.
+    pub lr: Option<usize>,
 }
 
 /// Return value from `test_if_trap`.
+#[cfg(has_native_signals)]
 pub(crate) enum TrapTest {
     /// Not a wasm trap, need to delegate to whatever process handler is next.
     NotWasm,
@@ -122,8 +133,15 @@ pub(super) unsafe fn raise_preexisting_trap(store: &mut dyn VMStore) {
 /// This function acts as a bridge between the two to appropriately handle
 /// encoding host values to Cranelift-understood ABIs via the `HostResult`
 /// trait.
+///
+/// The `uncaught_exception` parameter controls what happens when `f` throws an
+/// exception (returns a `ThrownException` error). Core wasm host functions
+/// propagate the exception to their wasm caller, but component host functions
+/// and intrinsics are a component boundary which exceptions cannot cross, so
+/// there the exception is instead turned into a trap.
 pub fn catch_unwind_and_record_trap<R>(
     store: &mut dyn VMStore,
+    uncaught_exception: UncaughtException,
     f: impl FnOnce(&mut dyn VMStore) -> R,
 ) -> R::Abi
 where
@@ -134,7 +152,10 @@ where
     // (e.g. `ret` is a "false"-y value) then it's recorded in TLS for the
     // unwind operation that's about to happen from Cranelift-generated code.
     let (ret, unwind) = R::maybe_catch_unwind(store, |store| f(store));
-    if let Some(unwind) = unwind {
+    if let Some(mut unwind) = unwind {
+        if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
+            uncaught_exception.apply(&mut trap.reason);
+        }
         tls::with(|info| info.unwrap().record_unwind(unwind));
     }
     ret
@@ -461,6 +482,21 @@ pub enum UncaughtException {
     /// Convert the escaping exception into a `Trap::UncaughtException`.
     #[cfg(feature = "component-model")]
     Trap,
+}
+
+impl UncaughtException {
+    fn apply(self, reason: &mut TrapReason) {
+        #[cfg(all(feature = "gc", feature = "component-model"))]
+        if self == UncaughtException::Trap
+            && let TrapReason::User(err) = reason
+            && err.is::<ThrownException>()
+        {
+            // FIXME: this throws away the entire `err` and replaces it with a
+            // `Trap`, so any context on `err` is lost.
+            *err = crate::Trap::UncaughtException.into();
+        }
+        let _ = (self, reason);
+    }
 }
 
 /// Catches any wasm traps that happen within the execution of `closure`,
@@ -936,19 +972,7 @@ impl CallThreadState {
 
                 // Handle `UncaughtException` if we've come this far (as caught
                 // exceptions are handled above).
-                //
-                // FIXME: this throws away the entire `err` and replaces it with
-                // a `Trap`, so any context on `err` is lost.
-                #[cfg(all(feature = "gc", feature = "component-model"))]
-                if self.uncaught_exception == UncaughtException::Trap
-                    && matches!(
-                        &trap.reason,
-                        TrapReason::User(err) if err.is::<ThrownException>()
-                    )
-                {
-                    trap.reason = TrapReason::User(crate::Trap::UncaughtException.into());
-                }
-                let _ = &self.uncaught_exception;
+                self.uncaught_exception.apply(&mut trap.reason);
             }
 
             // If this wasn't a wasm-caught exception, then catch the exception
@@ -1030,6 +1054,7 @@ impl CallThreadState {
     ///   this signal, nothing else to do.
     /// * `TrapTest::Trap` - this is a wasm trap an the stack needs to be
     ///   unwound now.
+    #[cfg(has_native_signals)]
     pub(crate) fn test_if_trap(
         &self,
         regs: TrapRegisters,
@@ -1069,9 +1094,40 @@ impl CallThreadState {
 
     pub(crate) fn set_jit_trap(
         &self,
-        TrapRegisters { pc, fp, .. }: TrapRegisters,
+        TrapRegisters { pc, fp, lr }: TrapRegisters,
         faulting_addr: Option<usize>,
         trap: wasmtime_environ::CompiledTrap,
+    ) {
+        // The backtrace starts at the trapping PC and FP, except for stack
+        // overflows that are detected before the trapping function has set up
+        // its frame (indicated by the presence of `lr`). In that case we
+        // attribute the stack overflow to the call site in the caller, as if the
+        // caller were responsible for allocating the callee's frame: we start
+        // the backtrace at the return address in the caller, with the caller's
+        // FP, which is still the current one. The PC recorded in the trap
+        // reason remains the actual trapping PC, so the backtrace's youngest
+        // frame is treated like any other return address and resolves to the
+        // call instruction.
+        let backtrace_pc = match trap {
+            wasmtime_environ::CompiledTrap::Normal(wasmtime_environ::Trap::StackOverflow) => {
+                lr.unwrap_or(pc)
+            }
+            _ => pc,
+        };
+        self.record_jit_trap(pc, faulting_addr, trap, Some((backtrace_pc, fp)));
+    }
+
+    /// Records a trap at `pc`, capturing a backtrace starting from
+    /// `backtrace_pc_and_fp` in the current activation.
+    ///
+    /// If `backtrace_pc_and_fp` is `None` then the current activation has no
+    /// Wasm frames, and only older activations are included in the backtrace.
+    pub(crate) fn record_jit_trap(
+        &self,
+        pc: usize,
+        faulting_addr: Option<usize>,
+        trap: wasmtime_environ::CompiledTrap,
+        backtrace_pc_and_fp: Option<(usize, usize)>,
     ) {
         let mut unwind = UnwindReason::from(TrapReason::Jit {
             pc,
@@ -1080,9 +1136,9 @@ impl CallThreadState {
         });
         if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
             trap.backtrace =
-                self.capture_backtrace(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
+                self.capture_backtrace(self.vm_store_context.get().as_ptr(), backtrace_pc_and_fp);
             trap.coredumpstack =
-                self.capture_coredump(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
+                self.capture_coredump(self.vm_store_context.get().as_ptr(), backtrace_pc_and_fp);
         }
         self.record_unwind(unwind);
     }

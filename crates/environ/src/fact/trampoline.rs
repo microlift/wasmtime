@@ -35,7 +35,9 @@ use crate::{FuncIndex, GlobalIndex, IndexType, NUM_COMPONENT_CONTEXT_SLOTS, Trap
 use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
-use wasm_encoder::{BlockType, Catch, Encode, Instruction, Instruction::*, MemArg, ValType};
+use wasm_encoder::{
+    BlockType, Catch, Encode, Instruction, Instruction::*, MemArg, MemArgTarget, ValType,
+};
 use wasmtime_component_util::{DiscriminantSize, FlagsSize};
 
 use super::DataModel;
@@ -112,6 +114,18 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
             lower_sig,
             lift_sig,
         )
+    }
+
+    // Disallow same-instance adapters. This is, as of the time of this writing,
+    // technically not spec-conformant. This is something we'll want to
+    // reconcile with the upstream specification because without this check the
+    // precise order of lifts/lowers is visible to the guest which is generally
+    // not something that the spec desires.
+    if adapter.lift.instance == adapter.lower.instance {
+        let (mut compiler, _, _) = compiler(module, adapter);
+        compiler.trap(Trap::CannotEnterComponent);
+        compiler.finish();
+        return;
     }
 
     // This closure compiles a function to be exported to the host which host to
@@ -489,13 +503,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
             },
         );
 
-        self.flush_code();
-        self.module.funcs[self.result]
-            .body
-            .push(Body::RefFunc(start));
-        self.module.funcs[self.result]
-            .body
-            .push(Body::RefFunc(return_));
+        self.push_body(Body::RefFunc(start));
+        self.push_body(Body::RefFunc(return_));
         self.instruction(I32Const(
             i32::try_from(adapter.lower.instance.as_u32()).unwrap(),
         ));
@@ -564,9 +573,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .map(|(i, ty)| (i as u32, *ty))
             .collect::<Vec<_>>();
 
-        let saved = self.clear_may_leave(adapter.lift.flags);
+        let saved = self
+            .translate_params_may_call_lift_realloc(adapter)
+            .then(|| self.clear_may_leave(adapter.lift.flags));
         self.translate_params(adapter, &param_locals);
-        self.restore_may_leave(adapter.lift.flags, saved);
+        if let Some(saved) = saved {
+            self.restore_may_leave(adapter.lift.flags, saved);
+        }
 
         self.finish();
     }
@@ -590,7 +603,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .map(|(i, ty)| (i as u32, *ty))
             .collect::<Vec<_>>();
 
-        let saved = self.clear_may_leave(adapter.lower.flags);
+        let saved = self
+            .translate_results_may_call_lower_realloc(adapter)
+            .then(|| self.clear_may_leave(adapter.lower.flags));
         // Note that we pass `param_locals` as _both_ the `param_locals` and
         // `result_locals` parameters to `translate_results`.  That's because
         // the _parameters_ to `task.return` are actually the _results_ that the
@@ -602,7 +617,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // the import is lowered async, in which case `translate_results` will
         // use that pointer to store the results.
         self.translate_results(adapter, &param_locals, &param_locals);
-        self.restore_may_leave(adapter.lower.flags, saved);
+        if let Some(saved) = saved {
+            self.restore_may_leave(adapter.lower.flags, saved);
+        }
 
         self.finish()
     }
@@ -708,7 +725,15 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // more we can reuse locals to make this idempotency obvious, rather
         // than force Cranelift's optimizer to rediscover this information, the
         // better.
-        let saved_lift_may_leave = self.clear_may_leave(adapter.lift.flags);
+        //
+        // If translation can't call the callee's `realloc` then no callee code
+        // runs while the flag is cleared, so the clear-and-restore is skipped
+        // entirely. Cranelift can't always remove it on its own because host
+        // libcalls made during translation (e.g. resource transfers) are
+        // opaque.
+        let saved_lift_may_leave = self
+            .translate_params_may_call_lift_realloc(adapter)
+            .then(|| self.clear_may_leave(adapter.lift.flags));
         let param_locals = lower_sig
             .params
             .iter()
@@ -716,7 +741,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .map(|(i, ty)| (i as u32, *ty))
             .collect::<Vec<_>>();
         self.translate_params(adapter, &param_locals);
-        self.restore_may_leave(adapter.lift.flags, saved_lift_may_leave);
+        if let Some(saved) = saved_lift_may_leave {
+            self.restore_may_leave(adapter.lift.flags, saved);
+        }
 
         // With all the arguments on the stack the actual target function is
         // now invoked. The core wasm results of the function are then placed
@@ -767,23 +794,32 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // left (as we might invoke things like `realloc`). Again the precise
         // order of everything doesn't matter since intermediate states cannot
         // be witnessed, hence the setting of flags here to encapsulate both
-        // liftings and lowerings.
-        self.set_may_leave_false(adapter.lower.flags);
-        self.translate_results(adapter, &param_locals, &result_locals);
-        self.restore_may_leave(adapter.lower.flags, saved_lower_may_leave);
+        // liftings and lowerings. As with parameters, this is skipped if
+        // translation can't call the caller's `realloc`.
+        if self.translate_results_may_call_lower_realloc(adapter) {
+            self.set_may_leave_false(adapter.lower.flags);
+            self.translate_results(adapter, &param_locals, &result_locals);
+            self.restore_may_leave(adapter.lower.flags, saved_lower_may_leave);
+        } else {
+            self.translate_results(adapter, &param_locals, &result_locals);
+            self.free_temp_local(saved_lower_may_leave);
+        }
 
         // And finally post-return state is handled here once all results/etc
         // are all translated.
         //
         // Note that for this call the callee's previous context is shuffled
-        // in-and-then-back-out after the call.
+        // in-and-then-back-out after the call. Additionally the callee cannot
+        // leave its instance during post-return, so `may_leave` is cleared.
         if let Some(func) = adapter.lift.post_return {
             let caller_context = self.save_context();
             self.restore_context(callee_context);
+            let saved_lift_may_leave = self.clear_may_leave(adapter.lift.flags);
             for (result, _) in result_locals.iter() {
                 self.instruction(LocalGet(*result));
             }
             self.instruction(Call(func.as_u32()));
+            self.restore_may_leave(adapter.lift.flags, saved_lift_may_leave);
             self.restore_context(caller_context);
         } else {
             assert!(callee_context.is_empty());
@@ -798,6 +834,39 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.finish()
     }
 
+    /// The maximum number of flat parameters a lifted function receives on the
+    /// stack before they are spilled to memory allocated with its `realloc`.
+    fn max_lift_flat_params(lift_opts: &Options) -> usize {
+        match lift_opts.data_model {
+            DataModel::Gc {} => usize::MAX,
+            DataModel::LinearMemory(_) => MAX_FLAT_PARAMS,
+        }
+    }
+
+    /// Whether `translate_params` might call the callee's `realloc`.
+    fn translate_params_may_call_lift_realloc(&self, adapter: &AdapterData) -> bool {
+        let lift_opts = &adapter.lift.options;
+        let tys = &self.types[self.types[adapter.lift.ty].params].types;
+        tys.iter().any(|ty| self.types.ty_needs_realloc(ty))
+            || self
+                .types
+                .flatten_types(
+                    lift_opts,
+                    Self::max_lift_flat_params(lift_opts),
+                    tys.iter().copied(),
+                )
+                .is_none()
+    }
+
+    /// Whether `translate_results` might call the caller's `realloc`.
+    ///
+    /// Results that don't fit on the stack are written to a caller-provided
+    /// return pointer, so only strings, lists, and maps allocate.
+    fn translate_results_may_call_lower_realloc(&self, adapter: &AdapterData) -> bool {
+        let tys = &self.types[self.types[adapter.lower.ty].results].types;
+        tys.iter().any(|ty| self.types.ty_needs_realloc(ty))
+    }
+
     fn translate_params(&mut self, adapter: &AdapterData, param_locals: &[(u32, ValType)]) {
         let src_tys = self.types[adapter.lower.ty].params;
         let src_tys = self.types[src_tys]
@@ -805,6 +874,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .iter()
             .copied()
             .collect::<Vec<_>>();
+        self.init_hostcall_fuel(&src_tys);
         let dst_tys = self.types[adapter.lift.ty].params;
         let dst_tys = self.types[dst_tys]
             .types
@@ -820,17 +890,21 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // Async lowered functions have a smaller limit on flat parameters, but
         // their destination, a lifted function, does not have a different limit
         // than sync functions.
-        let max_flat_params = if adapter.lower.options.async_ {
-            MAX_FLAT_ASYNC_PARAMS
-        } else {
-            MAX_FLAT_PARAMS
+        let max_flat_params = match lower_opts.data_model {
+            // Under the GC data model the core function type is declared
+            // up-front via the `core-type` canonical option and maps 1:1 to the
+            // component type, so parameters are never spilled to memory.
+            DataModel::Gc {} => usize::MAX,
+            DataModel::LinearMemory(_) if adapter.lower.options.async_ => MAX_FLAT_ASYNC_PARAMS,
+            DataModel::LinearMemory(_) => MAX_FLAT_PARAMS,
         };
         let src_flat =
             self.types
                 .flatten_types(lower_opts, max_flat_params, src_tys.iter().copied());
+        let max_dst_flat_params = Self::max_lift_flat_params(lift_opts);
         let dst_flat =
             self.types
-                .flatten_types(lift_opts, MAX_FLAT_PARAMS, dst_tys.iter().copied());
+                .flatten_types(lift_opts, max_dst_flat_params, dst_tys.iter().copied());
 
         let src = if let Some(flat) = &src_flat {
             Source::Stack(Stack {
@@ -893,6 +967,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .iter()
             .copied()
             .collect::<Vec<_>>();
+        self.init_hostcall_fuel(&src_tys);
         let dst_tys = self.types[adapter.lower.ty].results;
         let dst_tys = self.types[dst_tys]
             .types
@@ -1181,8 +1256,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 });
                 // Emit a `call` instruction which will get "relocated" to a
                 // function index once translation has completely finished.
-                self.flush_code();
-                self.module.funcs[self.result].body.push(Body::Call(helper));
+                self.push_body(Body::Call(helper));
 
                 // If the destination of the translation was on the stack then
                 // the types on the stack need to be optionally converted to
@@ -1681,6 +1755,51 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.free_temp_local(src_str.len);
         self.free_temp_local(dst_str.ptr);
         self.free_temp_local(dst_str.len);
+    }
+
+    /// Resets the hostcall fuel remaining for the strings in `tys` to the
+    /// store's hostcall fuel, if there are any strings.
+    ///
+    /// Strings are the only values the host copies on behalf of an adapter;
+    /// everything else is copied by the adapter's own wasm and charged as
+    /// such.
+    fn init_hostcall_fuel(&mut self, tys: &[InterfaceType]) {
+        if !tys.iter().any(|ty| self.types.ty_contains_string(ty)) {
+            return;
+        }
+        self.module.hostcall_fuel_global = true;
+        let hostcall_fuel = self.module.import_hostcall_fuel();
+        self.instruction(Call(hostcall_fuel.as_u32()));
+        self.push_body(Body::HostcallFuelGlobalSet);
+    }
+
+    /// Charges `src`'s code units at `enc`'s width against the remaining
+    /// hostcall fuel before the host copies it, trapping if there isn't
+    /// enough.
+    fn consume_hostcall_fuel(&mut self, src: &WasmString<'_>, enc: FE) {
+        self.instruction(LocalGet(src.len.idx));
+        if src.len.ty == ValType::I32 {
+            self.instruction(I64ExtendI32U);
+        }
+        if enc.width() > 1 {
+            self.instruction(I64Const(i64::from(enc.width())));
+            self.instruction(I64Mul);
+        }
+        let bytes = self.local_set_new_tmp(ValType::I64);
+
+        self.instruction(LocalGet(bytes.idx));
+        self.push_body(Body::HostcallFuelGlobalGet);
+        self.instruction(I64GtU);
+        self.instruction(If(BlockType::Empty));
+        self.trap(Trap::HostcallFuelExhausted);
+        self.instruction(End);
+
+        self.push_body(Body::HostcallFuelGlobalGet);
+        self.instruction(LocalGet(bytes.idx));
+        self.instruction(I64Sub);
+        self.push_body(Body::HostcallFuelGlobalSet);
+
+        self.free_temp_local(bytes);
     }
 
     // Corresponding function for `store_string_copy` in the spec.
@@ -2310,7 +2429,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
     }
 
     fn validate_string_length(&mut self, src: &WasmString<'_>, dst: FE) {
-        self.validate_string_length_u8(src, dst.width())
+        self.validate_string_length_u8(src, dst.width());
+        self.consume_hostcall_fuel(src, dst);
     }
 
     fn validate_string_length_u8(&mut self, s: &WasmString<'_>, dst: u8) {
@@ -3373,7 +3493,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             _ => panic!("expected a `Future`"),
         };
         let transfer = self.module.import_future_transfer();
-        self.translate_handle(src_ty.as_u32(), src, dst_ty.as_u32(), dst, transfer);
+        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
     }
 
     fn translate_stream(
@@ -3388,7 +3508,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             _ => panic!("expected a `Stream`"),
         };
         let transfer = self.module.import_stream_transfer();
-        self.translate_handle(src_ty.as_u32(), src, dst_ty.as_u32(), dst, transfer);
+        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
     }
 
     fn translate_error_context(
@@ -3403,7 +3523,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             _ => panic!("expected an `ErrorContext`"),
         };
         let transfer = self.module.import_error_context_transfer();
-        self.translate_handle(src_ty.as_u32(), src, dst_ty.as_u32(), dst, transfer);
+        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
     }
 
     fn translate_own(
@@ -3418,7 +3538,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             _ => panic!("expected an `Own`"),
         };
         let transfer = self.module.import_resource_transfer_own();
-        self.translate_handle(src_ty.as_u32(), src, dst_ty.as_u32(), dst, transfer);
+        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
     }
 
     fn translate_borrow(
@@ -3433,8 +3553,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
             _ => panic!("expected an `Borrow`"),
         };
 
-        let transfer = self.module.import_resource_transfer_borrow();
-        self.translate_handle(src_ty.as_u32(), src, dst_ty.as_u32(), dst, transfer);
+        if self.module.resource_owned_by_own_instance(dst_ty) {
+            let transfer = self.module.import_resource_transfer_borrow_to_owner(src_ty);
+            self.translate_handle_types(src, &[], dst, transfer);
+        } else {
+            let transfer = self.module.import_resource_transfer_borrow();
+            self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+        }
     }
 
     /// Translates the index `src`, which resides in the table `src_ty`, into
@@ -3448,7 +3573,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
         &mut self,
         src_ty: u32,
         src: &Source<'_>,
-        dst_ty: u32,
+        dst_ty: Option<u32>,
+        dst: &Destination,
+        transfer: FuncIndex,
+    ) {
+        let types: &[u32] = match dst_ty {
+            Some(dst_ty) => &[src_ty, dst_ty],
+            None => &[src_ty],
+        };
+        self.translate_handle_types(src, types, dst, transfer);
+    }
+
+    /// As [`Self::translate_handle`], except that `types` gives exactly the
+    /// type constants to push after the index.
+    fn translate_handle_types(
+        &mut self,
+        src: &Source<'_>,
+        types: &[u32],
         dst: &Destination,
         transfer: FuncIndex,
     ) {
@@ -3458,8 +3599,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Stack(stack) => self.stack_get(stack, ValType::I32),
             Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
         }
-        self.instruction(I32Const(src_ty as i32));
-        self.instruction(I32Const(dst_ty as i32));
+        for ty in types {
+            self.instruction(I32Const(*ty as i32));
+        }
         self.instruction(Call(transfer.as_u32()));
         match dst {
             Destination::Memory(mem) => self.i32_store(mem),
@@ -3864,7 +4006,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
     /// function is wrapped in a `try_table` whose `catch_all` clause
     /// traps. This catches exceptions thrown not only by the callee
     /// itself but also by any other guest functions the adapter
-    /// invokes (e.g. `realloc`).
+    /// invokes (e.g. `realloc`). Calls to host intrinsics inside the
+    /// barrier are compiled as plain calls, since the host turns any
+    /// exception into a trap rather than unwinding it into the adapter.
     ///
     /// The generated structure, completed by `exit_exception_barrier`,
     /// is:
@@ -3916,6 +4060,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.trap(Trap::UncaughtException);
         // End of the outer block; the body's results flow out.
         self.instruction(End);
+    }
+
+    /// Pushes a `Body` fragment directly to the function being created.
+    fn push_body(&mut self, body: Body) {
+        self.flush_code();
+        self.module.funcs[self.result].body.push(body);
     }
 
     /// Flushes out the current `code` instructions into the destination
@@ -4427,7 +4577,8 @@ impl<'a> Memory<'a> {
         MemArg {
             offset: u64::from(self.offset),
             align,
-            memory_index: self.mem_opts().memory.unwrap().0.as_u32(),
+            target: MemArgTarget::Memory(self.mem_opts().memory.unwrap().0.as_u32()),
+            ordering: None,
         }
     }
 

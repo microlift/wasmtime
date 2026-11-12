@@ -1996,9 +1996,12 @@
 
 ;;;; Rules for `fpromote` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;; Promote a register.
-(rule (lower (fpromote dst_ty x @ (value_type src_ty)))
-      (fpromote_reg dst_ty src_ty x))
+;; Promote a register. There is no `f16` conversion, so `f16` operands are left
+;; unmatched and rejected as unsupported.
+(rule (lower (fpromote $F64 x @ (value_type $F32)))
+      (fpromote_reg $F64 $F32 x))
+(rule (lower (fpromote $F128 x @ (value_type $F64)))
+      (fpromote_reg $F128 $F64 x))
 
 (rule 1 (lower (fpromote $F128 x @ (value_type $F32)))
       (fpromote_reg $F128 $F64 (fpromote_reg $F64 $F32 x)))
@@ -2013,9 +2016,12 @@
 
 ;;;; Rules for `fdemote` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;; Demote a register.
-(rule (lower (fdemote dst_ty x @ (value_type src_ty)))
-      (fdemote_reg dst_ty src_ty (FpuRoundMode.Current) x))
+;; Demote a register. There is no `f16` conversion, so `f16` results are left
+;; unmatched and rejected as unsupported.
+(rule (lower (fdemote $F32 x @ (value_type $F64)))
+      (fdemote_reg $F32 $F64 (FpuRoundMode.Current) x))
+(rule (lower (fdemote $F64 x @ (value_type $F128)))
+      (fdemote_reg $F64 $F128 (FpuRoundMode.Current) x))
 
 (rule 1 (lower (fdemote $F32 x @ (value_type $F128)))
       (fdemote_reg $F32 $F64 (FpuRoundMode.Current)
@@ -2798,19 +2804,53 @@
 (rule (lower (stack_addr ty stack_slot offset))
       (stack_addr_impl ty stack_slot offset))
 
+;; An offset too large to fold into the stack slot's address computation is
+;; added separately.
+(rule 1 (lower (stack_addr ty stack_slot offset))
+      (if-let large_offset (abi_stackslot_large_offset stack_slot offset))
+      (add_reg ty
+               (stack_addr_impl ty stack_slot (i32_to_offset32 0))
+               (imm ty (i64_cast_unsigned large_offset))))
+
 
 ;;;; Rules for `func_addr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; PIC: load the address of a function via the PLT.
+(rule 2 (lower (func_addr _ (func_ref_data _ name _ _)))
+      (if-let true (is_pic))
+      (load_symbol_reloc (SymbolReloc.Got name)))
 
 ;; Load the address of a function, target reachable via PC-relative instruction.
 (rule 1 (lower (func_addr _ (func_ref_data _ name (RelocDistance.Near) _)))
       (load_addr (memarg_symbol name 0 (memflags_trusted))))
 
-;; Load the address of a function, general case.
+;; Load the address of a function, general case (non-PIC).
 (rule (lower (func_addr _ (func_ref_data _ name _ _)))
+      (if-let false (is_pic))
       (load_symbol_reloc (SymbolReloc.Absolute name 0)))
 
 
 ;;;; Rules for `symbol_value` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; PIC: load the address of a symbol through the GOT (zero offset).
+(rule 4 (lower (symbol_value _ (symbol_value_data name _ 0)))
+      (if-let true (is_pic))
+      (load_symbol_reloc (SymbolReloc.Got name)))
+
+;; PIC: load the address of a symbol through the GOT with a signed 16-bit offset.
+(rule 3 (lower (symbol_value _ (symbol_value_data name _ (i16_from_i64 off))))
+      (if-let true (is_pic))
+      (add_simm16 $I64 (load_symbol_reloc (SymbolReloc.Got name)) off))
+
+;; PIC: load the address of a symbol through the GOT with a signed 32-bit offset.
+(rule 2 (lower (symbol_value _ (symbol_value_data name _ (i32_from_i64 off))))
+      (if-let true (is_pic))
+      (add_simm32 $I64 (load_symbol_reloc (SymbolReloc.Got name)) off))
+
+;; PIC: load the address of a symbol through the GOT with a large (>32-bit) offset.
+(rule (lower (symbol_value _ (symbol_value_data name _ off)))
+      (if-let true (is_pic))
+      (add_reg $I64 (load_symbol_reloc (SymbolReloc.Got name)) (imm $I64 (i64_cast_unsigned off))))
 
 ;; Load the address of a symbol, target reachable via PC-relative instruction.
 (rule 1 (lower (symbol_value _ (symbol_value_data name (RelocDistance.Near)
@@ -2818,8 +2858,9 @@
       (if-let offset (memarg_symbol_offset off))
       (load_addr (memarg_symbol name offset (memflags_trusted))))
 
-;; Load the address of a symbol, general case.
+;; Load the address of a symbol (non-PIC).
 (rule (lower (symbol_value _ (symbol_value_data name _ offset)))
+      (if-let false (is_pic))
       (load_symbol_reloc (SymbolReloc.Absolute name offset)))
 
 
@@ -3492,8 +3533,12 @@
 
 ;; Atomic operations that require a compare-and-swap loop.
 
+;; Operations for 128-bit types use a compare-and-swap loop not implementable in ISLE
+(rule -1 (lower (atomic_rmw $I128 (mem_flags_data flags) op addr src))
+      (atomic_rmw_128_loop op src (lower_address flags addr (zero_offset))))
+
 ;; Operations for 32/64-bit types can use a fullword compare-and-swap loop.
-(rule -1 (lower (atomic_rmw (ty_32_or_64 ty) (mem_flags_data flags) op addr src))
+(rule -2 (lower (atomic_rmw (ty_32_or_64 ty) (mem_flags_data flags) op addr src))
       (let ((src_reg Reg (put_in_reg src))
             (addr_reg Reg (put_in_reg addr))
             ;; Create body of compare-and-swap loop.
@@ -3505,7 +3550,7 @@
         (casloop ib ty flags addr_reg val1)))
 
 ;; Operations for 8/16-bit types must operate on the surrounding aligned word.
-(rule -2 (lower (atomic_rmw (ty_8_or_16 ty) (mem_flags_data flags) op addr src))
+(rule -3 (lower (atomic_rmw (ty_8_or_16 ty) (mem_flags_data flags) op addr src))
       (let ((src_reg Reg (put_in_reg src))
             (addr_reg Reg (put_in_reg addr))
             ;; Prepare access to surrounding aligned word.
@@ -3701,6 +3746,29 @@
 
 ;;;; Rules for `atomic_cas` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; Helper to move a 128-bit value from a VR to a RegPair of GPRs
+(decl vr_to_regpair (Reg) RegPair)
+(rule (vr_to_regpair src)
+      (let ((src_hi Reg (vec_extract_lane $I64X2 src 0 (zero_reg)))
+            (src_lo Reg (vec_extract_lane $I64X2 src 1 (zero_reg))))
+       (regpair src_hi src_lo)))
+
+;; Helper to move a 128-bit Value into a RegPair
+(decl i128_to_regpair (Value) RegPair)
+(rule (i128_to_regpair val)
+      (let ((src Reg val))
+        (vr_to_regpair src)))
+
+;; Helper to move a RegPair into a single vector register
+(decl regpair_to_vr (RegPair) Reg)
+(rule (regpair_to_vr pair)
+      (mov_to_vec128 $I64X2 (regpair_hi pair) (regpair_lo pair)))
+
+;; 128-bit big-endian atomic compare-and-swap instruction.
+(rule 3 (lower (atomic_cas $I128 (mem_flags_data flags @ (bigendian)) addr src1 src2))
+      (regpair_to_vr (atomic_cas128 (i128_to_regpair src1) (i128_to_regpair src2)
+                                    (lower_address flags addr (zero_offset)))))
+
 ;; 32/64-bit big-endian atomic compare-and-swap instruction.
 (rule 2 (lower (atomic_cas (ty_32_or_64 ty) (mem_flags_data flags @ (bigendian)) addr src1 src2))
       (atomic_cas_impl ty (put_in_reg src1) (put_in_reg src2)
@@ -3798,6 +3866,10 @@
 (rule (lower (atomic_load $I64 (mem_flags_data flags @ (littleendian)) addr))
       (loadrev64 (lower_address flags addr (zero_offset))))
 
+;; 128-bit big-endian atomic load.
+;; Since we store $I128 in VRs, we can use a vector load which is atomic.
+(rule (lower (atomic_load $I128 (mem_flags_data flags @ (bigendian)) addr))
+      (vec_load $I128 (lower_address flags addr (zero_offset))))
 
 ;;;; Rules for `atomic_store` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -3823,6 +3895,9 @@
 (rule (lower (atomic_store (mem_flags_data flags) val @ (value_type $I64) addr))
       (atomic_store_impl (istore64_impl flags val addr (zero_offset))))
 
+;; 128-bit atomic store.
+(rule (lower (atomic_store (mem_flags_data flags @ (bigendian)) val @ (value_type $I128) addr))
+      (atomic_store_impl (vec_store val (lower_address flags addr (zero_offset)))))
 
 ;;;; Rules for `fence` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -4584,8 +4659,23 @@
             (_ Unit (emit_side_effect (call_impl (writable_link_reg) info))))
         output))
 
-;; Direct call to an out-of-range function (implicitly via pointer).
+
+;; PIC: direct call to an out-of-range function via GOT.
+(rule 2 (lower (call (func_ref_data sig_ref name _ false) args))
+      (if-let true (is_pic))
+      (let ((output ValueRegsVec (gen_call_output sig_ref))
+            (abi Sig (abi_sig sig_ref))
+            (_ Unit (abi_emit_call_adjust_stack abi))
+            (uses CallArgList (gen_call_args abi (abi_prepare_args abi args)))
+            (defs CallRetList (gen_call_rets abi output))
+            (target Reg (load_symbol_reloc (SymbolReloc.Got name)))
+            (info BoxCallInfo (gen_call_info abi target uses defs (try_call_none) false))
+            (_ Unit (emit_side_effect (call_impl (writable_link_reg) info))))
+        output))
+
+;; Direct call to an out-of-range function (implicitly via pointer, non-PIC).
 (rule (lower (call (func_ref_data sig_ref name _ false) args))
+      (if-let false (is_pic))
       (let ((output ValueRegsVec (gen_call_output sig_ref))
             (abi Sig (abi_sig sig_ref))
             (_ Unit (abi_emit_call_adjust_stack abi))
@@ -4618,8 +4708,19 @@
             (info BoxReturnCallInfo (gen_return_call_info abi name uses)))
         (side_effect (return_call_impl info))))
 
-;; Direct tail call to an out-of-range function (implicitly via pointer).
+;; PIC: direct tail call to an out-of-range function via Got.
+(rule 2 (lower (return_call (func_ref_data sig_ref name _ false) args))
+      (if-let true (is_pic))
+      (let ((abi Sig (abi_sig sig_ref))
+            (_ Unit (abi_emit_return_call_adjust_stack abi))
+            (uses CallArgList (gen_return_call_args abi (abi_prepare_args abi args)))
+            (target Reg (load_symbol_reloc (SymbolReloc.Got name)))
+            (info BoxReturnCallInfo (gen_return_call_info abi target uses)))
+        (side_effect (return_call_impl info))))
+
+;; Direct tail call to an out-of-range function (implicitly via pointer, non-PIC).
 (rule (lower (return_call (func_ref_data sig_ref name _ false) args))
+      (if-let false (is_pic))
       (let ((abi Sig (abi_sig sig_ref))
             (_ Unit (abi_emit_return_call_adjust_stack abi))
             (uses CallArgList (gen_return_call_args abi (abi_prepare_args abi args)))
@@ -4649,8 +4750,21 @@
             (info BoxCallInfo (gen_call_info abi name uses defs trycall patchable)))
         (emit_side_effect (call_impl (writable_link_reg) info))))
 
-;; Direct call to an out-of-range function (implicitly via pointer).
+;; PIC: direct try_call to an out-of-range function via Got.
+(rule 2 (lower_branch (try_call (func_ref_data sig_ref name _ false) args et) targets)
+      (if-let true (is_pic))
+      (let ((abi Sig (abi_sig sig_ref))
+            (trycall OptionTryCallInfo (try_call_info et targets))
+            (_ Unit (abi_emit_call_adjust_stack abi))
+            (uses CallArgList (gen_call_args abi (abi_prepare_args abi args)))
+            (defs CallRetList (gen_try_call_rets abi))
+            (target Reg (load_symbol_reloc (SymbolReloc.Got name)))
+            (info BoxCallInfo (gen_call_info abi target uses defs trycall false)))
+        (emit_side_effect (call_impl (writable_link_reg) info))))
+
+;; Direct call to an out-of-range function (implicitly via pointer, non-PIC).
 (rule (lower_branch (try_call (func_ref_data sig_ref name _ false) args et) targets)
+      (if-let false (is_pic))
       (let ((abi Sig (abi_sig sig_ref))
             (trycall OptionTryCallInfo (try_call_info et targets))
             (_ Unit (abi_emit_call_adjust_stack abi))

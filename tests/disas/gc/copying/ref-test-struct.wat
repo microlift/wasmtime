@@ -11,7 +11,7 @@
 ;;     region1 = 160 ""
 ;;     region2 = 196 ""
 ;;     region3 = 206 ""
-;;     region4 = 239 ""
+;;     region4 = 77 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
@@ -25,7 +25,7 @@
 ;;                                 block2:
 ;; @001b                               v7 = iconst.i32 1
 ;; @001b                               v8 = band.i32 v2, v7  ; v7 = 1
-;;                                     v22 = iconst.i32 0
+;; @001b                               v22 = iconst.i32 0
 ;; @001b                               brif v8, block4(v22), block3  ; v22 = 0
 ;;
 ;;                                 block3:

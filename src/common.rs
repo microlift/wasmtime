@@ -2,6 +2,7 @@
 
 use clap::Parser;
 use std::net::TcpListener;
+use std::num::NonZeroUsize;
 use std::{fs::File, path::Path, time::Duration};
 use wasmtime::{
     Engine, Module, Precompiled, Result, Store, StoreLimits, StoreLimitsBuilder, bail,
@@ -101,9 +102,11 @@ pub struct RunCommon {
     /// Attach the built-in gdbstub debugger component, listening on
     /// the given TCP address. Accepts a port number (e.g. `1234`) or
     /// a full `address:port`. A bare port number will bind on
-    /// localhost only (`127.0.0.1`). A debugger (e.g. LLDB) can then
-    /// connect via `process connect --plugin=wasm
-    /// connect://<ADDR>:<PORT>`.
+    /// localhost only (`127.0.0.1`). A port number of `0` indicates
+    /// that any free port should be chosen; the port is printed on startup.
+    ///
+    /// A debugger (e.g. LLDB) can then connect via `process connect
+    /// --plugin=wasm connect://<ADDR>:<PORT>`.
     #[cfg(feature = "gdbstub")]
     #[arg(short = 'g', long = "gdbstub", value_name = "[ADDR:]PORT")]
     pub gdbstub: Option<String>,
@@ -312,16 +315,16 @@ impl RunCommon {
         })
     }
 
-    pub fn configure_wasip2(&self, builder: &mut WasiCtxBuilder) -> Result<()> {
-        // It's ok to block the current thread since we're the only thread in
-        // the program as the CLI. This helps improve the performance of some
-        // blocking operations in WASI, for example, by skipping the
-        // back-and-forth between sync and async.
-        //
-        // However, do not set this if a timeout is configured, as that would
-        // cause the timeout to be ignored if the guest does, for example,
-        // something like `sleep(FOREVER)`.
-        builder.allow_blocking_current_thread(self.common.wasm.timeout.is_none());
+    /// Configures `builder` from this command's WASI options.
+    ///
+    /// `allow_blocking_current_thread` is passed on to
+    /// [`WasiCtxBuilder::allow_blocking_current_thread`].
+    pub fn configure_wasip2(
+        &self,
+        builder: &mut WasiCtxBuilder,
+        allow_blocking_current_thread: bool,
+    ) -> Result<()> {
+        builder.allow_blocking_current_thread(allow_blocking_current_thread);
 
         if self.common.wasi.inherit_env == Some(true) {
             for (k, v) in std::env::vars_os() {
@@ -370,6 +373,16 @@ impl RunCommon {
         if let Some(enable) = self.common.wasi.allow_ip_name_lookup {
             builder.allow_ip_name_lookup(enable);
         }
+        // The default of 64KiB for this value is a bit small for a CLI
+        // embedding which has more leeway with resources and just a single
+        // guest, so raise it by default if no configuration is otherwise
+        // applied.
+        builder.max_io_size(
+            self.common
+                .wasi
+                .max_io_size
+                .unwrap_or(NonZeroUsize::new(2 << 20).unwrap()),
+        );
         if let Some(enable) = self.common.wasi.tcp {
             builder.allow_tcp(enable);
         }
@@ -512,18 +525,10 @@ impl RunCommon {
                 table.set_max_capacity(max);
             }
         }
-        if let Some(fuel) = self.common.wasi.hostcall_fuel {
-            store.set_hostcall_fuel(fuel);
-        }
+        self.common.configure_store(store)?;
 
         *limits(store.data_mut()) = self.store_limits();
         store.limiter(move |t| limits(t));
-
-        // If fuel has been configured, we want to add the configured
-        // fuel amount to this store.
-        if let Some(fuel) = self.common.wasm.fuel {
-            store.set_fuel(fuel)?;
-        }
         Ok(())
     }
 }

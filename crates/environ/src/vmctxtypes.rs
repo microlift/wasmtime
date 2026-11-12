@@ -193,6 +193,12 @@ macro_rules! for_each_vmctx_type {
                     }
 
                     array {
+                        #[readonly]
+                        #[can_move]
+                        shadow_memories[num_shadow_memories; MemoryIndex]: VmPtr<VMMemoryDefinition>
+                    }
+
+                    array {
                         #[aggregate]
                         imported_functions[num_imported_functions; FuncIndex]: VMFunctionImport
                     }
@@ -228,6 +234,8 @@ macro_rules! for_each_vmctx_type {
                         #[aggregate]
                         tags[num_defined_tags; DefinedTagIndex]: VMTagDefinition
                     }
+
+                    align { ptr }
 
                     array {
                         #[aggregate]
@@ -295,6 +303,16 @@ macro_rules! for_each_vmctx_type {
                     }
 
                     align { ptr }
+
+                    // Each instance's `HandleTable::slots`, which a fused
+                    // adapter reads to reach a handle's slot without calling
+                    // into the host.
+                    array {
+                        #[aggregate]
+                        handle_tables
+                            [num_runtime_component_instances; RuntimeComponentInstanceIndex]:
+                                VMHandleTable
+                    }
 
                     array {
                         #[aggregate]
@@ -376,10 +394,18 @@ macro_rules! vmctx_field_size {
     (($p:expr) VmPtr < $g:ident >) => {
         u32::from($p)
     };
+    (($p:expr) VmPtr < VmPtr < $g:ident >>) => {
+        u32::from($p)
+    };
     // `VMLowering` is a pair of pointers, and is not itself defined by
     // `for_each_vm_type!`.
     (($p:expr) VMLowering) => {
         2u32 * u32::from($p)
+    };
+    // `VMGlobalDefinition` is a union of the representations of every type a
+    // global can have, the largest being `v128`.
+    (($p:expr) VMGlobalDefinition) => {
+        16u32
     };
     // Anything else names one of the `VM*` types, and so has an
     // `offsets::VMFoo` generated for it by `for_each_vm_type!`. Deferring to

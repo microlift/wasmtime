@@ -4,6 +4,8 @@ use wasmtime::Result;
 
 mod arrays;
 mod async_functions;
+mod async_table_capacity;
+mod br_table;
 mod call_hook;
 mod cli_tests;
 mod compile_time_builtins;
@@ -40,6 +42,7 @@ mod linker;
 mod memory;
 mod memory_creator;
 mod missing_async;
+mod mmu_interruption;
 mod module;
 mod module_serialize;
 mod name;

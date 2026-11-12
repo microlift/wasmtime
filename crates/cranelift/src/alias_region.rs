@@ -10,7 +10,8 @@
 //!
 //! 1. Fields of the `VM*` types and of the vmctx types get one region per
 //!    field, and an accessor per field is generated from our
-//!    `for_each_vm[ctx]_type!` macros.
+//!    `for_each_vm[ctx]_type!` macros. An `enum` gets only two: one for its
+//!    tag, one shared by all variants' fields, which overlap in memory.
 //!
 //! 2. There are a handful of hand-written methods for memory regions that are
 //!    not part of the vmctx or a `VM*` type at all (linear memories, the GC
@@ -27,8 +28,9 @@ use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher};
 use wasmtime_environ::{
     BuiltinFunctionIndex, DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, GetPtrSize,
-    ModuleInternedTypeIndex, ModuleTypesBuilder, NUM_COMPONENT_CONTEXT_SLOTS, PtrSize as _,
-    RuntimeDataIndex, StaticModuleIndex, VMOffsets, VmctxArrayIndex as _, WasmCompositeInnerType,
+    MemoryIndex, ModuleInternedTypeIndex, ModuleTypesBuilder, NUM_COMPONENT_CONTEXT_SLOTS,
+    PtrSize as _, RuntimeDataIndex, StaticModuleIndex, VMOffsets, VmctxArrayIndex as _,
+    WasmCompositeInnerType,
     component::{
         ComponentBuiltinFunctionIndex, LoweredIndex, ResourceIndex, RuntimeCallbackIndex,
         RuntimeComponentInstanceIndex, RuntimeMemoryIndex, RuntimePostReturnIndex,
@@ -42,13 +44,6 @@ enum VmType {
     VMStoreContext,
     VMMemoryDefinition,
     VMTableDefinition,
-    // NB: these two are currently only referenced by macro-generated
-    // `AliasRegions` helpers that are not all wired up to call sites yet.
-    #[allow(
-        dead_code,
-        reason = "generated uniformly for all VM types via `for_each_vm_type!`"
-    )]
-    VMGlobalDefinition,
     #[allow(
         dead_code,
         reason = "generated uniformly for all VM types via `for_each_vm_type!`"
@@ -90,6 +85,20 @@ enum VmType {
         reason = "generated uniformly for all VM types via `for_each_vm_type!`"
     )]
     VMAsanStackSupport,
+    VMResourceIndex,
+    VMHandleTable,
+    VMHandleTableSlot,
+    VMTypedResource,
+    #[allow(
+        dead_code,
+        reason = "generated uniformly for all VM types via `for_each_vm_type!`"
+    )]
+    VMScope,
+    #[allow(
+        dead_code,
+        reason = "generated uniformly for all VM types via `for_each_vm_type!`"
+    )]
+    VMTransmitLocalState,
 }
 
 /// A key that uniquely identifies an alias region across an entire compilation.
@@ -103,7 +112,8 @@ enum AliasRegionKey {
         /// The type of VM data structure being accessed.
         ty: VmType,
         /// The offset of the accessed field *within* the `ty` structure (or
-        /// the base offset of the array, for array fields).
+        /// the base offset of the array, for array fields, or the payload
+        /// offset, for an enum's variants' fields).
         offset: u32,
     },
 
@@ -194,6 +204,9 @@ enum AliasRegionKey {
 
     /// An access of an exception object's tag-defined word.
     GcExnTagDefined,
+
+    /// An access of the shadow bytes of a linear memory, for watchpoints.
+    ShadowMemory,
 }
 
 impl AliasRegionKey {
@@ -448,11 +461,25 @@ impl<'a, Offsets> Field<'a, Offsets> {
         flags: ir::MemFlagsData,
         ty: ir::Type,
     ) -> Self {
+        Self::new_in_region(regions, vm_type, offset, offset, flags, ty)
+    }
+
+    /// As `new`, but keyed on `region_offset` rather than the field's own
+    /// `offset`, so that fields overlapping in memory (an enum's variants'
+    /// fields) share one region instead of claiming they cannot alias.
+    fn new_in_region(
+        regions: &'a mut AliasRegions<Offsets>,
+        vm_type: VmType,
+        region_offset: u32,
+        offset: u32,
+        flags: ir::MemFlagsData,
+        ty: ir::Type,
+    ) -> Self {
         Field {
             regions,
             key: AliasRegionKey::Vm {
                 ty: vm_type,
-                offset,
+                offset: region_offset,
             },
             offset,
             flags,
@@ -467,7 +494,7 @@ impl<'a, Offsets> Field<'a, Offsets> {
     /// than being a static property of the field; this method allows callers
     /// to mark the load as `readonly` in these cases.
     pub fn readonly(mut self) -> Self {
-        self.flags.set_readonly();
+        self.flags.set_readonly(true);
         self
     }
 
@@ -483,7 +510,7 @@ impl<'a, Offsets> Field<'a, Offsets> {
     ///
     /// See the note on [`Field::readonly`].
     pub fn can_move(mut self) -> Self {
-        self.flags = self.flags.with_can_move();
+        self.flags = self.flags.with_can_move(true);
         self
     }
 
@@ -508,10 +535,8 @@ impl<'a, Offsets> Field<'a, Offsets> {
 
     /// Cast this field to the given type.
     ///
-    /// This can be used, for example, to cast a `Field` that points to a
-    /// `VMGlobalDefinition`'s storage (a `[u8; 16]` represented as
-    /// `ir::types::I8X16`) to the global's actual Wasm type's representation
-    /// (`ir::types::I32` for a Wasm `i32`).
+    /// This can be used, for example, to load a field as a narrower or
+    /// differently-typed value than its declared Cranelift type.
     pub fn cast(mut self, ty: ir::Type) -> Self {
         self.ty = ty;
         self
@@ -588,6 +613,23 @@ impl<'a, Offsets> Field<'a, Offsets> {
             .ins()
             .store(flags, value, ptr, i32::try_from(self.offset).unwrap());
     }
+
+    /// Like [`Self::store`], except removes the `readonly` flag for this region
+    /// if one would otherwise be specified.
+    ///
+    /// This is useful for `#[readonly]` fields that are initialized precisely
+    /// once before use, such as `VMFuncRef` fields.
+    pub fn store_without_readonly(
+        &mut self,
+        cursor: &mut FuncCursor<'_>,
+        ptr: ir::Value,
+        value: ir::Value,
+    ) {
+        let flags = self.flags_with_region(cursor.func).with_readonly(false);
+        cursor
+            .ins()
+            .store(flags, value, ptr, i32::try_from(self.offset).unwrap());
+    }
 }
 
 /// Define, for each `VM*` type, an `AliasRegions` accessor that returns a
@@ -641,6 +683,7 @@ macro_rules! define_vm_type_alias_region_helpers {
     // and is marked `#[aggregate]` in `for_each_vm_type!` so that no accessor is
     // generated for it at all.
     (@field_ty $pt:expr, VmPtr < $g:ty >) => { $pt };
+    (@field_ty $pt:expr, VmPtr < VmPtr < $g:ty >>) => { $pt };
     (@field_ty $pt:expr, Option < VmPtr < $g:ty >>) => { $pt };
     (@field_ty $pt:expr, AtomicUsize) => { $pt };
     (@field_ty $pt:expr, usize) => { $pt };
@@ -648,12 +691,13 @@ macro_rules! define_vm_type_alias_region_helpers {
     (@field_ty $pt:expr, i64) => { ir::types::I64 };
     (@field_ty $pt:expr, u64) => { ir::types::I64 };
     (@field_ty $pt:expr, u32) => { ir::types::I32 };
+    (@field_ty $pt:expr, u16) => { ir::types::I16 };
+    (@field_ty $pt:expr, u8) => { ir::types::I8 };
     (@field_ty $pt:expr, NonZeroU32) => { ir::types::I32 };
     (@field_ty $pt:expr, Option < VMGcRef >) => { ir::types::I32 };
     // `VMLazyThread` is a pointer-sized bitpacked integer; see its definition in
     // `for_each_vm_type!`.
     (@field_ty $pt:expr, VMLazyThread) => { $pt };
-    (@field_ty $pt:expr, [u8; 16]) => { ir::types::I8X16 };
     (@field_ty $pt:expr, VMSharedTypeIndex) => { ir::types::I32 };
     (@field_ty $pt:expr, DefinedTableIndex) => { ir::types::I32 };
     (@field_ty $pt:expr, DefinedMemoryIndex) => { ir::types::I32 };
@@ -672,8 +716,8 @@ macro_rules! define_vm_type_alias_region_helpers {
     // `#[can_move]` markers map to the corresponding `MemFlagsData` builder
     // methods; doc comments have no effect on flags; any other attribute is a
     // compile error.
-    (@apply_attr $flags:expr, [readonly]) => { $flags.with_readonly() };
-    (@apply_attr $flags:expr, [can_move]) => { $flags.with_can_move() };
+    (@apply_attr $flags:expr, [readonly]) => { $flags.with_readonly(true) };
+    (@apply_attr $flags:expr, [can_move]) => { $flags.with_can_move(true) };
     (@apply_attr $flags:expr, [doc = $d:literal]) => { $flags };
 
     // Emit the accessor method for a single ordinary (scalar) field.
@@ -826,19 +870,238 @@ macro_rules! define_vm_type_alias_region_helpers {
         define_vm_type_alias_region_helpers!(@munch_ty $Name $snake { $($groups)* } $fkind $fname [ $($fattr)* ] [ $($fty)* $tok ] $($rest)*);
     };
 
-    // Top-level entry: the list of `VM*` type definitions.
+    // Emit the accessor `struct` and per-field methods for one enum variant,
+    // so that `alias_regions.vm_foo().variant_a().field()` mirrors the
+    // generated offset accessors.
+    (@emit_variant $Name:ident $snake:ident $VariantAccess:ident $vsnake:ident {
+        $( { $fkind:ident $fname:ident [ $($fattr:tt)* ] [ $($fty:tt)* ] } )*
+    }) => {
+        #[doc = concat!(
+            "An [`AliasRegions`] accessor for the fields of the `",
+            stringify!($Name), "::", stringify!($VariantAccess), "` variant."
+        )]
+        #[allow(
+            dead_code,
+            reason = "generated uniformly for all VM types; not all accessors are used yet"
+        )]
+        pub struct $VariantAccess<'a, Offsets> {
+            regions: &'a mut AliasRegions<Offsets>,
+        }
+
+        #[allow(
+            dead_code,
+            reason = "generated uniformly for all VM types; not all accessors are used yet"
+        )]
+        impl<'a, Offsets> $Name<'a, Offsets> {
+            #[doc = concat!(
+                "Get an accessor for the fields of the `", stringify!($Name),
+                "::", stringify!($VariantAccess), "` variant."
+            )]
+            pub fn $vsnake(self) -> $VariantAccess<'a, Offsets> {
+                $VariantAccess { regions: self.regions }
+            }
+        }
+
+        #[allow(
+            dead_code,
+            reason = "generated uniformly for all VM types; not all accessors are used yet"
+        )]
+        impl<'a, Offsets> $VariantAccess<'a, Offsets>
+        where
+            Offsets: GetPtrSize,
+        {
+            $(
+                define_vm_type_alias_region_helpers!(
+                    @variant_method $Name $snake $vsnake $fkind $fname
+                    [ $($fattr)* ] [ $($fty)* ]
+                );
+            )*
+        }
+    };
+
+    // As `@method` above, but the offset comes from the variant's own offsets
+    // and the region is the enum's shared payload one.
+    (@variant_method $Name:ident $snake:ident $vsnake:ident plain $fname:ident
+        [ $($fattr:tt)* ] [ $($fty:tt)* ]
+    ) => {
+        #[doc = concat!(
+            "Get the [`Field`] for the `", stringify!($fname),
+            "` field of this variant of `", stringify!($Name), "`.\n\n\
+             All variants' fields share one alias region."
+        )]
+        pub fn $fname(self) -> Field<'a, Offsets> {
+            let ptr_size = self.regions.offsets.get_ptr_size();
+            let payload = u32::from(ptr_size.$snake().payload());
+            let offset = u32::from(ptr_size.$snake().$vsnake().$fname());
+            let flags = ir::MemFlagsData::trusted();
+            $(
+                let flags = define_vm_type_alias_region_helpers!(
+                    @apply_attr flags, $fattr
+                );
+            )*
+            let ty = define_vm_type_alias_region_helpers!(
+                @field_ty self.regions.pointer_type, $($fty)*
+            );
+            Field::new_in_region(self.regions, VmType::$Name, payload, offset, flags, ty)
+        }
+    };
+
+    // Emit the accessor `struct` for a `#[repr(C, u32)]` enum: its `u32` tag,
+    // plus one nested accessor type per variant.
+    //
+    // An enum gets two regions, not one per field: variants' fields occupy the
+    // same payload bytes, so they can alias both across and within a variant.
+    (@emit_enum $Name:ident $snake:ident $tag:ident {
+        $( { $VariantAccess:ident $vsnake:ident { $($vgroups:tt)* } } )*
+    }) => {
+        #[doc = concat!(
+            "An [`AliasRegions`] accessor for the tag and variants of the `",
+            stringify!($Name), "` enum."
+        )]
+        #[allow(
+            dead_code,
+            reason = "generated uniformly for all VM types; not all accessors are used yet"
+        )]
+        pub struct $Name<'a, Offsets> {
+            regions: &'a mut AliasRegions<Offsets>,
+        }
+
+        #[allow(
+            dead_code,
+            reason = "generated uniformly for all VM types; not all accessors are used yet"
+        )]
+        impl<Offsets> AliasRegions<Offsets> {
+            #[doc = concat!(
+                "Get an accessor for the tag and variants of a `",
+                stringify!($Name), "`."
+            )]
+            pub fn $snake(&mut self) -> $Name<'_, Offsets> {
+                $Name { regions: self }
+            }
+        }
+
+        #[allow(
+            dead_code,
+            reason = "generated uniformly for all VM types; not all accessors are used yet"
+        )]
+        impl<'a, Offsets> $Name<'a, Offsets>
+        where
+            Offsets: GetPtrSize,
+        {
+            #[doc = concat!(
+                "Get the [`Field`] for the `", stringify!($tag), "` tag of `",
+                stringify!($Name), "`.\n\n\
+                 The tag has its own alias region, distinct from the variants'."
+            )]
+            pub fn tag(self) -> Field<'a, Offsets> {
+                let offset = u32::from(
+                    self.regions.offsets.get_ptr_size().$snake().tag()
+                );
+                let flags = ir::MemFlagsData::trusted();
+                let ty = define_vm_type_alias_region_helpers!(
+                    @field_ty self.regions.pointer_type, $tag
+                );
+                Field::new(self.regions, VmType::$Name, offset, flags, ty)
+            }
+        }
+
+        $(
+            define_vm_type_alias_region_helpers!(
+                @emit_variant $Name $snake $VariantAccess $vsnake { $($vgroups)* }
+            );
+        )*
+    };
+
+    // Peel variants off an enum's body one at a time; `@munch_variant` handles
+    // each variant's own body and hands the remainder back.
+    (@munch_enum $Name:ident $snake:ident $tag:ident { $($vs:tt)* }) => {
+        define_vm_type_alias_region_helpers!(@emit_enum $Name $snake $tag { $($vs)* });
+    };
+    (@munch_enum $Name:ident $snake:ident $tag:ident { $($vs:tt)* }
+        $(#[doc = $vdoc:literal])*
+        #[snake_name = $vsnake:ident]
+        $(#[$vattr:meta])*
+        $Variant:ident { $($vbody:tt)* } = $disc:literal ,
+        $($rest:tt)*
+    ) => {
+        define_vm_type_alias_region_helpers!(
+            @munch_variant $Name $snake $tag { $($vs)* } $Variant $vsnake {}
+            [ $($vbody)* ] [ $($rest)* ]
+        );
+    };
+
+    // As `@munch` for a struct body, resuming `@munch_enum` on the remainder.
+    (@munch_variant $Name:ident $snake:ident $tag:ident { $($vs:tt)* }
+        $Variant:ident $vsnake:ident { $($g:tt)* } [] [ $($rest:tt)* ]
+    ) => {
+        define_vm_type_alias_region_helpers!(
+            @munch_enum $Name $snake $tag
+            { $($vs)* { $Variant $vsnake { $($g)* } } }
+            $($rest)*
+        );
+    };
+    // As in `@munch`, an `#[aggregate]` field gets no accessor.
+    (@munch_variant $Name:ident $snake:ident $tag:ident { $($vs:tt)* }
+        $Variant:ident $vsnake:ident { $($g:tt)* }
+        [ $(#[doc = $fdoc:literal])* #[aggregate] $fname:ident : $fty:ty , $($vrest:tt)* ] $rest:tt
+    ) => {
+        define_vm_type_alias_region_helpers!(
+            @munch_variant $Name $snake $tag { $($vs)* } $Variant $vsnake { $($g)* }
+            [ $($vrest)* ] $rest
+        );
+    };
+    (@munch_variant $Name:ident $snake:ident $tag:ident { $($vs:tt)* }
+        $Variant:ident $vsnake:ident { $($g:tt)* }
+        [ $(# $fattr:tt)* $fname:ident : $($vrest:tt)* ] $rest:tt
+    ) => {
+        define_vm_type_alias_region_helpers!(
+            @munch_variant_ty $Name $snake $tag { $($vs)* } $Variant $vsnake { $($g)* }
+            $fname [ $($fattr)* ] [] [ $($vrest)* ] $rest
+        );
+    };
+    (@munch_variant_ty $Name:ident $snake:ident $tag:ident { $($vs:tt)* }
+        $Variant:ident $vsnake:ident { $($g:tt)* }
+        $fname:ident [ $($fattr:tt)* ] [ $($fty:tt)* ] [ , $($vrest:tt)* ] $rest:tt
+    ) => {
+        define_vm_type_alias_region_helpers!(
+            @munch_variant $Name $snake $tag { $($vs)* } $Variant $vsnake
+            { $($g)* { plain $fname [ $($fattr)* ] [ $($fty)* ] } }
+            [ $($vrest)* ] $rest
+        );
+    };
+    (@munch_variant_ty $Name:ident $snake:ident $tag:ident { $($vs:tt)* }
+        $Variant:ident $vsnake:ident { $($g:tt)* }
+        $fname:ident [ $($fattr:tt)* ] [ $($fty:tt)* ] [ $tok:tt $($vrest:tt)* ] $rest:tt
+    ) => {
+        define_vm_type_alias_region_helpers!(
+            @munch_variant_ty $Name $snake $tag { $($vs)* } $Variant $vsnake { $($g)* }
+            $fname [ $($fattr)* ] [ $($fty)* $tok ] [ $($vrest)* ] $rest
+        );
+    };
+
+    // Dispatch on `struct` vs `enum`.
+    (@def struct $Name:ident $snake:ident $repr:tt { $($body:tt)* }) => {
+        define_vm_type_alias_region_helpers!(@munch $Name $snake {} $($body)*);
+    };
+    // See the matching arm in `define_vm_type_offsets!`.
+    (@def enum $Name:ident $snake:ident [ C, $tag:ident ] { $($body:tt)* }) => {
+        define_vm_type_alias_region_helpers!(@munch_enum $Name $snake $tag {} $($body)*);
+    };
+
+    // Top-level entry: the list of `VM*` type definitions. Each is either a
+    // `struct` or a `#[repr(C, u32)]` `enum`; `@def` dispatches on which.
     ( $(
         $(#[doc = $sdoc:literal])*
         $(#[cfg($($scfg:tt)*)])?
         $(#[derive($($d:ident),*)])?
         #[repr($($repr:tt)*)]
         #[snake_name = $snake:ident]
-        $svis:vis struct $Name:ident {
+        $svis:vis $kind:ident $Name:ident {
             $($body:tt)*
         }
     )* ) => {
         $(
-            define_vm_type_alias_region_helpers!(@munch $Name $snake {} $($body)*);
+            define_vm_type_alias_region_helpers!(@def $kind $Name $snake [$($repr)*] { $($body)* });
         )*
     };
 }
@@ -884,6 +1147,7 @@ macro_rules! define_vmctx_alias_region_helpers {
     // pointer type as an `ir::Type`).
     (@field_ty $pt:expr, u32) => { ir::types::I32 };
     (@field_ty $pt:expr, VmPtr < $g:ident >) => { $pt };
+    (@field_ty $pt:expr, VmPtr < VmPtr < $g:ident >>) => { $pt };
     (@field_ty $pt:expr, VMSharedTypeIndex) => { ir::types::I32 };
     (@field_ty $pt:expr, AtomicU64) => { ir::types::I64 };
     (@field_ty $pt:expr, unsafe extern "C" fn) => { $pt };
@@ -902,8 +1166,8 @@ macro_rules! define_vmctx_alias_region_helpers {
     };
 
     // Apply a field attribute to its access flags.
-    (@apply_attr $flags:expr, [readonly]) => { $flags.with_readonly() };
-    (@apply_attr $flags:expr, [can_move]) => { $flags.with_can_move() };
+    (@apply_attr $flags:expr, [readonly]) => { $flags.with_readonly(true) };
+    (@apply_attr $flags:expr, [can_move]) => { $flags.with_can_move(true) };
     (@apply_attr $flags:expr, [access_as = $($t:tt)*]) => { $flags };
     (@apply_attr $flags:expr, [ptr_size_offset]) => { $flags };
     (@apply_attr $flags:expr, [pointee( $($t:tt)* )]) => { $flags };
@@ -1465,6 +1729,12 @@ where
     /// `memory.init` and `array.{new,init}_data`).
     pub fn data_segment_region(&mut self, func: &mut ir::Function) -> ir::AliasRegion {
         self.region(func, AliasRegionKey::DataSegment)
+    }
+
+    /// Get the alias region for the shadow bytes of linear memories, which
+    /// watchpoint checks read before stores.
+    pub fn shadow_memory_region(&mut self, func: &mut ir::Function) -> ir::AliasRegion {
+        self.region(func, AliasRegionKey::ShadowMemory)
     }
 }
 

@@ -18,6 +18,7 @@ use gdbstub::{
         MultiThreadStopReason,
         state_machine::{GdbStubStateMachine, GdbStubStateMachineInner, state::Running},
     },
+    target::ext::breakpoints::WatchKind,
 };
 use gdbstub_arch::wasm::addr::WasmAddr;
 use log::trace;
@@ -31,6 +32,9 @@ use wstd::{
 #[derive(Parser)]
 struct Options {
     /// The TCP address to listen on, in `<addr>:<port>` format.
+    ///
+    /// Port 0 instructs the stub server to choose any free port (which
+    /// will be printed to stderr at startup).
     tcp_address: String,
     /// Verbose logging.
     #[clap(short = 'v')]
@@ -58,6 +62,8 @@ impl api::exports::bytecodealliance::wasmtime::debugger::Guest for Component {
             single_stepping: false,
             frame_cache: vec![],
             addr_space: AddrSpace::new(),
+            watchpoints: vec![],
+            pending_watch: None,
         };
         wstd::runtime::block_on(async {
             if let Err(e) = debugger.run().await {
@@ -77,6 +83,32 @@ struct Debugger<'a> {
     single_stepping: bool,
     current_pc: WasmAddr,
     frame_cache: Vec<api::Frame>,
+    /// Active write watchpoints, as requested by the client, without
+    /// duplicates. They may overlap; see `target.rs` for how these are
+    /// kept in sync with the debuggee's per-byte watches.
+    watchpoints: Vec<Watchpoint>,
+    /// A watchpoint was hit and we are stepping over the write before
+    /// reporting it, holding the address to report.
+    pending_watch: Option<WasmAddr>,
+}
+
+/// One write watchpoint requested by the client.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Watchpoint {
+    /// Start of the watched range; always a memory address.
+    addr: WasmAddr,
+    /// Length of the watched range, in bytes.
+    len: u32,
+}
+
+impl Watchpoint {
+    /// Whether this watchpoint covers any byte in `[start, end)` of
+    /// the memory with the given address-space index.
+    fn overlaps(&self, memory_index: u32, start: u64, end: u64) -> bool {
+        let w_start = u64::from(self.addr.offset());
+        let w_end = w_start + u64::from(self.len);
+        self.addr.module_index() == memory_index && w_start < end && start < w_end
+    }
 }
 
 impl<'a> Debugger<'a> {
@@ -90,14 +122,15 @@ impl<'a> Debugger<'a> {
         let listener = TcpListener::bind(&self.options.tcp_address)
             .await
             .expect("Could not bind to TCP port");
+        // Print the actually-bound address rather than the requested
+        // one, so that binding to port 0 reports the chosen port.
+        let local_addr = listener
+            .local_addr()
+            .expect("Could not get bound TCP address");
 
+        api::print_debugger_info(&format!("Debugger listening on {local_addr}"));
         api::print_debugger_info(&format!(
-            "Debugger listening on {}",
-            self.options.tcp_address,
-        ));
-        api::print_debugger_info(&format!(
-            "In LLDB, attach with: process connect --plugin wasm connect://{}",
-            self.options.tcp_address,
+            "In LLDB, attach with: process connect --plugin wasm connect://{local_addr}",
         ));
 
         // Only accept one connection for the run; once the debugger
@@ -164,6 +197,11 @@ impl<'a> Debugger<'a> {
                         // Connection error: break.
                         break 'mainloop;
                     }
+                    // Ask the debuggee to stop; its `interrupted` event is
+                    // then reported as the stop (see `handle_event`).
+                    trace!("Ctrl-C: interrupting debuggee");
+                    self.debuggee.interrupt();
+                    self.interrupt = true;
                     stub = inner.interrupt_handled(self, None::<MultiThreadStopReason<u64>>)?;
                 }
                 GdbStubStateMachine::Disconnected(mut inner) => {
@@ -193,6 +231,8 @@ impl<'a> Debugger<'a> {
     }
 
     fn update_on_stop(&mut self) {
+        // Any stop satisfies a pending interrupt request.
+        self.interrupt = false;
         self.addr_space.update(self.debuggee).unwrap();
 
         // Cache all frame handles for the duration of this stop.
@@ -212,14 +252,76 @@ impl<'a> Debugger<'a> {
         }
     }
 
+    /// The address to report to the client for a watchpoint hit: the
+    /// first byte of the write that a client watchpoint covers, so
+    /// that the client can match it to one of its watchpoints even if
+    /// the write starts below the watched range.
+    fn watch_hit_addr(&mut self, hit: &api::WatchpointHit) -> WasmAddr {
+        let start = hit.address;
+        let end = hit.address.saturating_add(hit.len);
+        let base = self.addr_space.memory_addr(&hit.memory, 0);
+        let memory_index = base.module_index();
+        let first_watched = self
+            .watchpoints
+            .iter()
+            .filter(|w| w.overlaps(memory_index, start, end))
+            .map(|w| start.max(u64::from(w.addr.offset())))
+            .min()
+            .unwrap_or(start);
+        let offset = u32::try_from(first_watched).unwrap_or(u32::MAX);
+        self.addr_space.memory_addr(&hit.memory, offset)
+    }
+
     async fn handle_event<'b>(
         &mut self,
         event: api::Event,
         inner: GdbStubStateMachineInner<'b, Running, Self, Conn>,
     ) -> Result<GdbStubStateMachine<'b, Self, Conn>> {
         match event {
+            api::Event::Watchpoint(hit) => {
+                // The debuggee pauses *before* the write, but gdb and
+                // LLDB expect watchpoints on this target to trigger
+                // after the write (they then compare the old and new
+                // values). So first single-step over the write, then
+                // report the watchpoint when that step completes.
+                let addr = self.watch_hit_addr(&hit);
+                trace!(
+                    "Event::Watchpoint: address {:#x} len {} -> reporting {:#x}",
+                    hit.address,
+                    hit.len,
+                    addr.as_raw()
+                );
+                let single_stepping = self.single_stepping;
+                self.pending_watch = Some(addr);
+                self.start_single_step(api::ResumptionValue::Normal);
+                // Keep the client's resume mode so that any event
+                // other than the step's completion is handled as it
+                // would have been.
+                self.single_stepping = single_stepping;
+                Ok(GdbStubStateMachine::Running(inner))
+            }
+            api::Event::Breakpoint if self.pending_watch.is_some() => {
+                let addr = self.pending_watch.take().unwrap();
+                trace!("stepped over watched write; reporting watchpoint");
+                self.update_on_stop();
+                let pc_bytes = self.current_pc.as_raw().to_le_bytes();
+                let mut regs = core::iter::once((
+                    gdbstub_arch::wasm::reg::id::WasmRegId::Pc,
+                    pc_bytes.as_slice(),
+                ));
+                Ok(inner.report_stop_with_regs(
+                    self,
+                    MultiThreadStopReason::Watch {
+                        tid: self.tid,
+                        kind: WatchKind::Write,
+                        addr: addr.as_raw(),
+                    },
+                    &mut regs,
+                )?)
+            }
             api::Event::Complete => {
                 trace!("Event::Complete");
+                self.pending_watch = None;
                 let pc_bytes = self.current_pc.as_raw().to_le_bytes();
                 let mut regs = core::iter::once((
                     gdbstub_arch::wasm::reg::id::WasmRegId::Pc,
@@ -254,6 +356,7 @@ impl<'a> Debugger<'a> {
             }
             api::Event::Trap => {
                 trace!("Event::Trap");
+                self.pending_watch = None;
                 self.update_on_stop();
                 let pc_bytes = self.current_pc.as_raw().to_le_bytes();
                 let mut regs = core::iter::once((
@@ -274,6 +377,7 @@ impl<'a> Debugger<'a> {
                 trace!("other event: {event:?}");
                 if self.interrupt {
                     self.interrupt = false;
+                    self.pending_watch = None;
                     self.update_on_stop();
                     let pc_bytes = self.current_pc.as_raw().to_le_bytes();
                     let mut regs = core::iter::once((
@@ -286,7 +390,12 @@ impl<'a> Debugger<'a> {
                         &mut regs,
                     )?)
                 } else {
-                    if self.single_stepping {
+                    if self.pending_watch.is_some() {
+                        // Still stepping over a watched write.
+                        let single_stepping = self.single_stepping;
+                        self.start_single_step(api::ResumptionValue::Normal);
+                        self.single_stepping = single_stepping;
+                    } else if self.single_stepping {
                         self.start_single_step(api::ResumptionValue::Normal);
                     } else {
                         self.start_continue(api::ResumptionValue::Normal);

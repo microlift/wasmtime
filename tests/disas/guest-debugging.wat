@@ -26,9 +26,9 @@
 ;;     sig0 = (i64 vmctx, i8) tail
 ;;     sig1 = (i64 vmctx) tail
 ;;     sig2 = (i64) preserve_all
-;;     fn0 = colocated u805306368:40 sig0
-;;     fn1 = colocated u805306368:41 sig1
-;;     fn2 = colocated patchable u1073741824:46 sig2
+;;     fn0 = colocated u805306368:39 sig0
+;;     fn1 = colocated u805306368:40 sig1
+;;     fn2 = colocated patchable u1073741824:45 sig2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32):
 ;; @0018                               v3 = stack_addr.i64 ss0+8
@@ -46,7 +46,7 @@
 ;;
 ;;                                 block2 cold:
 ;; @0019                               v11 = iconst.i8 0
-;; @0019                               call fn0(v0, v11)  ; v11 = 0
+;; <ss0, 25, 4294967295> @0019         call fn0(v0, v11)  ; v11 = 0
 ;; <ss0, 25, 4294967295> @0019         call fn1(v0)
 ;; @0019                               trap user1
 ;;

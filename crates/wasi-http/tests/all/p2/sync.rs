@@ -61,6 +61,12 @@ fn p2_http_outbound_request_large_post() -> Result<()> {
 }
 
 #[test_log::test]
+fn p2_http_outbound_request_long_path() -> Result<()> {
+    let server = Server::http1(1)?;
+    run(P2_HTTP_OUTBOUND_REQUEST_LONG_PATH_COMPONENT, &server)
+}
+
+#[test_log::test]
 fn p2_http_outbound_request_put() -> Result<()> {
     let server = Server::http1(1)?;
     run(P2_HTTP_OUTBOUND_REQUEST_PUT_COMPONENT, &server)
@@ -115,6 +121,20 @@ fn p2_http_outbound_request_response_build() -> Result<()> {
 fn p2_http_outbound_request_content_length() -> Result<()> {
     let server = Server::http1(1)?;
     run(P2_HTTP_OUTBOUND_REQUEST_CONTENT_LENGTH_COMPONENT, &server)
+}
+
+#[test_log::test]
+fn p2_http_outbound_request_forward_duplicate_content_length() -> Result<()> {
+    // `run` blocks on its own runtime so this can't be driven by another one,
+    // but nothing here awaits anything, so a single poll completes it.
+    crate::shared::forward_duplicate_content_length(async |server| {
+        run(
+            P2_HTTP_OUTBOUND_REQUEST_FORWARD_DUPLICATE_CONTENT_LENGTH_COMPONENT,
+            server,
+        )
+    })
+    .now_or_never()
+    .expect("future completes without awaiting")
 }
 
 #[test_log::test]

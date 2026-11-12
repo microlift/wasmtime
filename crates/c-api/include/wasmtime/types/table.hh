@@ -6,6 +6,8 @@
 #define WASMTIME_TYPES_TABLE_HH
 
 #include <optional>
+#include <wasmtime/error.hh>
+#include <wasmtime/table.h>
 #include <wasmtime/types/val.hh>
 
 namespace wasmtime {
@@ -37,16 +39,19 @@ public:
     Ref(const TableType &ty) : Ref(ty.ptr.get()) {}
 
     /// Returns the minimum size of this table type, in elements.
-    uint32_t min() const { return wasm_tabletype_limits(ptr)->min; }
+    uint64_t min() const { return wasmtime_tabletype_minimum(ptr); }
 
     /// Returns the maximum size of this table type, in elements, if present.
-    std::optional<uint32_t> max() const {
-      const auto *limits = wasm_tabletype_limits(ptr);
-      if (limits->max == wasm_limits_max_default) {
-        return std::nullopt;
+    std::optional<uint64_t> max() const {
+      uint64_t max = 0;
+      if (wasmtime_tabletype_maximum(ptr, &max)) {
+        return max;
       }
-      return limits->max;
+      return std::nullopt;
     }
+
+    /// Returns whether or not this is a 64-bit table type.
+    bool is_64() const { return wasmtime_tabletype_is64(ptr); }
 
     /// Returns the type of value that is stored in this table.
     ValType::Ref element() const { return wasm_tabletype_element(ptr); }
@@ -57,24 +62,21 @@ private:
   TableType(wasm_tabletype_t *ptr) : ptr(ptr), ref(ptr) {}
 
 public:
-  /// Creates a new table type from the specified value type and minimum size.
-  /// The returned table will have no maximum size.
-  TableType(ValType ty, uint32_t min) : ptr(nullptr), ref(nullptr) {
+  /// Creates a new table type from the specified element type, minimum size,
+  /// and optional maximum size.
+  ///
+  /// Returns an error if `ty` isn't a reference type or if `min` is greater
+  /// than `max`.
+  static Result<TableType> create(ValType ty, uint32_t min,
+                                  std::optional<uint32_t> max = std::nullopt) {
     wasm_limits_t limits;
     limits.min = min;
-    limits.max = wasm_limits_max_default;
-    ptr.reset(wasm_tabletype_new(ty.ptr.release(), &limits));
-    ref = ptr.get();
-  }
-  /// Creates a new table type from the specified value type, minimum size, and
-  /// maximum size.
-  TableType(ValType ty, uint32_t min, uint32_t max) // NOLINT
-      : ptr(nullptr), ref(nullptr) {
-    wasm_limits_t limits;
-    limits.min = min;
-    limits.max = max;
-    ptr.reset(wasm_tabletype_new(ty.ptr.release(), &limits));
-    ref = ptr.get();
+    limits.max = max.value_or(wasm_limits_max_default);
+    wasm_tabletype_t *ptr = wasm_tabletype_new(ty.ptr.release(), &limits);
+    if (ptr == nullptr) {
+      return Error("invalid table type");
+    }
+    return TableType(ptr);
   }
   /// Clones the given reference into a new table type.
   TableType(Ref other) : TableType(wasm_tabletype_copy(other.ptr)) {}
@@ -84,6 +86,7 @@ public:
   /// Copies another table type into this one.
   TableType &operator=(const TableType &other) {
     ptr.reset(wasm_tabletype_copy(other.ptr.get()));
+    ref = ptr.get();
     return *this;
   }
   ~TableType() = default;

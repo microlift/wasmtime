@@ -22,7 +22,8 @@
 
 use crate::prelude::*;
 use crate::runtime::component::RuntimeInstance;
-use crate::runtime::vm::component::{ResourceTables, TypedResource, TypedResourceIndex};
+use crate::runtime::vm::VMTypedResource;
+use crate::runtime::vm::component::{ResourceTables, TypedResourceIndex};
 use crate::runtime::vm::{SendSyncPtr, VMFuncRef};
 use crate::store::StoreOpaque;
 use core::ptr::NonNull;
@@ -151,16 +152,16 @@ impl<'a> HostResourceTables<'a> {
         dtor: Option<NonNull<VMFuncRef>>,
         instance: Option<RuntimeInstance>,
     ) -> Result<HostResourceIndex> {
-        let idx = self.tables.resource_lower_own(TypedResource::Host(rep))?;
-        Ok(self.new_host_index(idx, dtor, instance)?)
+        let idx = self.tables.resource_lower_own(VMTypedResource::host(rep))?;
+        self.new_host_index(idx, dtor, instance)
     }
 
     /// See [`HostResourceTables::host_resource_lower_own`].
     pub fn host_resource_lower_borrow(&mut self, rep: u32) -> Result<HostResourceIndex> {
         let idx = self
             .tables
-            .resource_lower_borrow(TypedResource::Host(rep))?;
-        Ok(self.new_host_index(idx, None, None)?)
+            .resource_lower_borrow(VMTypedResource::host(rep))?;
+        self.new_host_index(idx, None, None)
     }
 
     /// Validates that `idx` is still valid for the host tables, notably
@@ -202,38 +203,45 @@ impl<'a> HostResourceTables<'a> {
     /// slot provided by `idx`.
     ///
     /// This will register metadata necessary to track the current generation
-    /// in the returned `HostResourceIndex` as well.
+    /// in the returned `HostResourceIndex` as well. If that fails then the
+    /// handle at `idx`, which was just inserted, is removed again.
     fn new_host_index(
         &mut self,
         idx: u32,
         dtor: Option<NonNull<VMFuncRef>>,
         instance: Option<RuntimeInstance>,
     ) -> Result<HostResourceIndex> {
-        let list = &mut self.host_resource_data.table_slot_metadata;
-        let info = TableSlot {
-            generation: self.host_resource_data.cur_generation,
-            instance,
-            dtor: dtor.map(SendSyncPtr::new),
-        };
-        match list.get_mut(idx as usize) {
-            Some(slot) => *slot = info,
-            None => {
-                // Resource handles start at 1, not zero, so push two elements
-                // for the first resource handle.
-                if list.is_empty() {
-                    assert_eq!(idx, 1);
-                    list.push(TableSlot {
-                        generation: 0,
-                        instance: None,
-                        dtor: None,
-                    })?;
+        let result = (|| {
+            let list = &mut self.host_resource_data.table_slot_metadata;
+            let info = TableSlot {
+                generation: self.host_resource_data.cur_generation,
+                instance,
+                dtor: dtor.map(SendSyncPtr::new),
+            };
+            match list.get_mut(idx as usize) {
+                Some(slot) => *slot = info,
+                None => {
+                    // Resource handles start at 1, not zero, so push two elements
+                    // for the first resource handle.
+                    if list.is_empty() {
+                        assert_eq!(idx, 1);
+                        list.push(TableSlot {
+                            generation: 0,
+                            instance: None,
+                            dtor: None,
+                        })?;
+                    }
+                    assert_eq!(idx as usize, list.len());
+                    list.push(info)?;
                 }
-                assert_eq!(idx as usize, list.len());
-                list.push(info)?;
             }
-        }
 
-        Ok(HostResourceIndex::new(idx, info.generation))
+            Ok(HostResourceIndex::new(idx, info.generation))
+        })();
+        if result.is_err() {
+            self.tables.resource_drop(TypedResourceIndex::Host(idx))?;
+        }
+        result
     }
 
     /// Drops a host-owned resource from host tables.
@@ -269,7 +277,7 @@ impl<'a> HostResourceTables<'a> {
         ty: TypeResourceTableIndex,
     ) -> Result<u32> {
         self.tables
-            .resource_lower_own(TypedResource::Component { ty, rep })
+            .resource_lower_own(VMTypedResource::component(ty, rep))
     }
 
     /// Lowers a `borrow` resource into the guest, converting the `rep`
@@ -287,7 +295,7 @@ impl<'a> HostResourceTables<'a> {
         ty: TypeResourceTableIndex,
     ) -> Result<u32> {
         self.tables
-            .resource_lower_borrow(TypedResource::Component { ty, rep })
+            .resource_lower_borrow(VMTypedResource::component(ty, rep))
     }
 
     /// Lifts an `own` resource from the `idx` specified from the table `ty`.

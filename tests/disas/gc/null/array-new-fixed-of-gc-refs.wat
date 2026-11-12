@@ -16,13 +16,13 @@
 ;;     region0 = 123 ""
 ;;     region1 = 160 ""
 ;;     region2 = 65 ""
-;;     region3 = 237 ""
+;;     region3 = 177 ""
 ;;     region4 = 206 ""
 ;;     region5 = 196 ""
 ;;     region6 = 130 ""
-;;     region7 = 6 ""
-;;     region8 = 239 ""
-;;     region9 = 134 ""
+;;     region7 = 134 ""
+;;     region8 = 77 ""
+;;     region9 = 87 ""
 ;;     region10 = 108 ""
 ;;     region11 = 5 ""
 ;;     region12 = 135 ""
@@ -32,7 +32,7 @@
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
 ;;     sig0 = (i64 vmctx, i64) -> i8 tail
-;;     fn0 = colocated u805306368:23 sig0
+;;     fn0 = colocated u805306368:22 sig0
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32, v3: i32, v4: i32):
@@ -59,8 +59,8 @@
 ;;                                 block2:
 ;;                                     v158 = iconst.i32 -1476394984
 ;; @0025                               v32 = load.i64 notrap aligned readonly can_move region5 v26+32
-;;                                     v253 = band.i32 v21, v157  ; v157 = -8
-;;                                     v254 = uextend.i64 v253
+;; @0025                               v253 = band.i32 v21, v157  ; v157 = -8
+;; @0025                               v254 = uextend.i64 v253
 ;; @0025                               v34 = iadd v32, v254
 ;; @0025                               store user2 region8 v158, v34  ; v158 = -1476394984
 ;; @0025                               v37 = load.i64 notrap aligned readonly can_move region6 v0+40
@@ -95,6 +95,6 @@
 ;; @0025                               jump block2
 ;;
 ;;                                 block1:
-;;                                     v256 = band.i32 v21, v157  ; v157 = -8
+;; @0025                               v256 = band.i32 v21, v157  ; v157 = -8
 ;; @0029                               return v256
 ;; }

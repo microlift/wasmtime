@@ -443,6 +443,11 @@ optimizations.
 | notrap   | Memory is assumed to be [accessible]. |
 | aligned  | Trapping allowed for misaligned accesses. |
 | readonly | The data at the specified address will not modified between when this function is called and exited. |
+| volatile | The access must happen exactly as written: it is never removed or merged with another access. |
+
+Unlike the other flags, `volatile` restricts optimizations rather than enabling
+them. It is meant for accesses with side effects, such as memory-mapped I/O,
+and cannot be combined with `readonly` or `can_move`.
 
 When the `accessible` flag is set, the behavior is undefined if the memory
 is not [accessible].
@@ -643,7 +648,7 @@ slot on the stack for its entire live range. Since the live range of an SSA
 value can be quite large, it is sometimes beneficial to split the live range
 into smaller parts.
 
-A live range is split by creating new SSA values that are copies or the
+A live range is split by creating new SSA values that are copies of the
 original value or each other. The copies are created by inserting `copy`,
 `spill`, or `fill` instructions, depending on whether the values
 are assigned to registers or stack slots.

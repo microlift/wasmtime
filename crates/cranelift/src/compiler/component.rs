@@ -57,6 +57,9 @@ impl From<GetLibcallFn> for HostCallee {
 
 /// How to interpret the results of a host function.
 enum HostResult {
+    /// Normal result, can't trap, just returned to wasm.
+    Normal,
+
     /// The host function returns the sentinel specified which is interpreted
     /// and translated to the real return value.
     Sentinel(TrapSentinel),
@@ -342,6 +345,7 @@ impl<'a> TrampolineCompiler<'a> {
                                 me.index_value(*instance),
                                 me.index_value(*ty),
                                 me.index_value(*options),
+                                // FIXME(#4311): needs memory64 handling
                                 me.builder
                                     .ins()
                                     .iconst(ir::types::I32, i64::from(info.size32)),
@@ -379,6 +383,7 @@ impl<'a> TrampolineCompiler<'a> {
                                 me.index_value(*instance),
                                 me.index_value(*ty),
                                 me.index_value(*options),
+                                // FIXME(#4311): needs memory64 handling
                                 me.builder
                                     .ins()
                                     .iconst(ir::types::I32, i64::from(info.size32)),
@@ -611,6 +616,16 @@ impl<'a> TrampolineCompiler<'a> {
                     |_, _| {},
                 );
             }
+            Trampoline::ResourceTransferBorrowToOwner { ty } => {
+                self.translate_libcall(
+                    host::resource_transfer_borrow_to_owner,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |me, params| {
+                        params.push(me.index_value(*ty));
+                    },
+                );
+            }
             Trampoline::PrepareCall { memory } => {
                 self.translate_libcall(
                     host::prepare_call,
@@ -679,6 +694,14 @@ impl<'a> TrampolineCompiler<'a> {
                 let (mut traps, builder) = self.traps();
                 traps.trap(builder, code);
             }
+            Trampoline::HostcallFuel => {
+                self.translate_libcall(
+                    host::hostcall_fuel,
+                    HostResult::Normal,
+                    WasmArgs::InRegisters,
+                    |_, _| {},
+                );
+            }
             Trampoline::EnterSyncCall => {
                 self.translate_libcall(
                     host::enter_sync_call,
@@ -708,6 +731,8 @@ impl<'a> TrampolineCompiler<'a> {
                 start_func_table_idx,
                 start_func_ty_idx,
             } => {
+                // FIXME(#4311): the wasm arguments are `i64` for a 64-bit
+                // table or an `i64` closure, but the libcall takes `u32`s
                 self.translate_libcall(
                     host::thread_new_indirect,
                     TrapSentinel::NegativeOne,
@@ -960,6 +985,10 @@ impl<'a> TrampolineCompiler<'a> {
         let result_ty = result.map(|v| self.builder.func.dfg.value_type(v));
         let expected = self.signature.results();
         match host_result.into() {
+            HostResult::Normal => {
+                assert_eq!(expected.len(), 1);
+                self.abi_store_results(&[result.unwrap()]);
+            }
             HostResult::Sentinel(TrapSentinel::NegativeOne) => {
                 assert_eq!(expected.len(), 1);
                 let (result, result_ty) = (result.unwrap(), result_ty.unwrap());
@@ -1233,11 +1262,11 @@ impl<'a> TrampolineCompiler<'a> {
             .builder
             .ins()
             .iconst(ir::types::I32, i64::from(callee_instance.as_u32()));
-        crate::component_sync_call::enter(
+        crate::func_environ::component_sync_call::enter(
             &mut self.builder,
             &mut self.alias_regions,
             vmctx,
-            crate::component_sync_call::EnterArgs {
+            crate::func_environ::component_sync_call::EnterArgs {
                 callee_async,
                 callee_instance,
             },
@@ -1249,7 +1278,7 @@ impl<'a> TrampolineCompiler<'a> {
         // Note that the helper here wants a core wasm vmctx, not a component
         // one like `vmctx` is in this function.
         let caller_vmctx = self.caller_vmctx();
-        let slow = crate::component_sync_call::exit(
+        let slow = crate::func_environ::component_sync_call::exit(
             &mut self.builder,
             &mut self.alias_regions,
             caller_vmctx,
@@ -1409,12 +1438,14 @@ impl<'a> TrampolineCompiler<'a> {
             // directly from guest wasm, so no check is needed.
             Trampoline::ResourceTransferOwn
             | Trampoline::ResourceTransferBorrow
+            | Trampoline::ResourceTransferBorrowToOwner { .. }
             | Trampoline::PrepareCall { .. }
             | Trampoline::StartCall { .. }
             | Trampoline::FutureTransfer
             | Trampoline::StreamTransfer
             | Trampoline::ErrorContextTransfer
             | Trampoline::Trap(_)
+            | Trampoline::HostcallFuel
             | Trampoline::EnterSyncCall
             | Trampoline::ExitSyncCall
             | Trampoline::Transcoder { .. } => return,
@@ -1942,17 +1973,7 @@ impl TrampolineCompiler<'_> {
     // Helper function to cast a core wasm input to a host pointer type
     // which will go into the host libcall.
     fn cast_to_pointer(&mut self, val: ir::Value, is64: bool) -> ir::Value {
-        let pointer_type = self.isa.pointer_type();
-        let host64 = pointer_type == ir::types::I64;
-        if is64 == host64 {
-            val
-        } else if !is64 {
-            assert!(host64);
-            self.builder.ins().uextend(pointer_type, val)
-        } else {
-            assert!(!host64);
-            self.builder.ins().ireduce(pointer_type, val)
-        }
+        crate::cast_to_pointer(&mut self.builder, self.isa.pointer_type(), val, is64)
     }
 
     // Helper to cast a host pointer integer type to the destination type.
