@@ -948,7 +948,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         let mut regs: Vec<Writable<RealReg>> = match call_conv {
             // The `winch` and `tail_preserve_none` calling conventions don't
             // have any callee-save registers.
-            CallConv::Winch | CallConv::TailPreserveNone => vec![],
+            CallConv::Winch | CallConv::TailPreserveNone | CallConv::TailLinked => vec![],
             CallConv::Fast | CallConv::SystemV | CallConv::Tail => regs
                 .iter()
                 .cloned()
@@ -1090,7 +1090,7 @@ fn get_intreg_for_retval(
     is_last: bool,
 ) -> Option<Reg> {
     match call_conv {
-        CallConv::Tail | CallConv::TailPreserveNone => match intreg_idx {
+        CallConv::Tail | CallConv::TailPreserveNone | CallConv::TailLinked => match intreg_idx {
             0 => Some(regs::rax()),
             1 => Some(regs::rcx()),
             2 => Some(regs::rdx()),
@@ -1124,7 +1124,7 @@ fn get_intreg_for_retval(
 
 fn get_fltreg_for_retval(call_conv: CallConv, fltreg_idx: usize, is_last: bool) -> Option<Reg> {
     match call_conv {
-        CallConv::Tail | CallConv::TailPreserveNone => match fltreg_idx {
+        CallConv::Tail | CallConv::TailPreserveNone | CallConv::TailLinked => match fltreg_idx {
             0 => Some(regs::xmm0()),
             1 => Some(regs::xmm1()),
             2 => Some(regs::xmm2()),

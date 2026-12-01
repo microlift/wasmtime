@@ -980,7 +980,18 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                 collector.reg_fixed_use(vreg, *preg);
             }
         }
-        Inst::ReturnCallInd { info } => {
+        Inst::ReturnCallLink {
+            info, slot, tag, ..
+        } => {
+            // `tail_linked` has no return area, so nothing is in `x0` or `x8`.
+            collector.reg_fixed_use(slot, xreg(0));
+            collector.reg_fixed_use(tag, xreg(8));
+            collector.reg_fixed_use(&mut info.dest, xreg(1));
+            for CallArgPair { vreg, preg } in &mut info.uses {
+                collector.reg_fixed_use(vreg, *preg);
+            }
+        }
+        Inst::ReturnCallInd { info } | Inst::ReturnTo { info } => {
             // TODO(https://github.com/bytecodealliance/regalloc2/issues/145):
             // This shouldn't be a fixed register constraint, but it's not clear how to pick a
             // register that won't be clobbered by the callee-save restore code emitted with a
@@ -1176,7 +1187,10 @@ impl MachInst for Inst {
             | Inst::ElfTlsGetAddr { .. }
             | Inst::MachOTlsGetAddr { .. } => CallType::Regular,
 
-            Inst::ReturnCall { .. } | Inst::ReturnCallInd { .. } => CallType::TailCall,
+            Inst::ReturnCall { .. }
+            | Inst::ReturnCallInd { .. }
+            | Inst::ReturnTo { .. }
+            | Inst::ReturnCallLink { .. } => CallType::TailCall,
 
             _ => CallType::None,
         }
@@ -1185,7 +1199,10 @@ impl MachInst for Inst {
     fn is_term(&self) -> MachTerminator {
         match self {
             &Inst::Rets { .. } => MachTerminator::Ret,
-            &Inst::ReturnCall { .. } | &Inst::ReturnCallInd { .. } => MachTerminator::RetCall,
+            &Inst::ReturnCall { .. }
+            | &Inst::ReturnCallInd { .. }
+            | &Inst::ReturnTo { .. }
+            | &Inst::ReturnCallLink { .. } => MachTerminator::RetCall,
             &Inst::Jump { .. } => MachTerminator::Branch,
             &Inst::CondBr { .. } => MachTerminator::Branch,
             &Inst::TestBitAndBranch { .. } => MachTerminator::Branch,
@@ -2893,6 +2910,33 @@ impl Inst {
                     "return_call {:?} new_stack_arg_size:{}",
                     info.dest, info.new_stack_arg_size
                 );
+                for ret in &info.uses {
+                    let preg = pretty_print_reg(ret.preg);
+                    let vreg = pretty_print_reg(ret.vreg);
+                    write!(&mut s, " {vreg}={preg}").unwrap();
+                }
+                s
+            }
+            &Inst::ReturnTo { ref info } => {
+                let dest = pretty_print_reg(info.dest);
+                let mut s = format!("return_to {dest}");
+                for ret in &info.uses {
+                    let preg = pretty_print_reg(ret.preg);
+                    let vreg = pretty_print_reg(ret.vreg);
+                    write!(&mut s, " {vreg}={preg}").unwrap();
+                }
+                s
+            }
+            &Inst::ReturnCallLink {
+                ref info,
+                slot,
+                tag,
+                ref pad,
+            } => {
+                let callee = pretty_print_reg(info.dest);
+                let slot = pretty_print_reg(slot);
+                let tag = pretty_print_reg(tag);
+                let mut s = format!("return_call_link {callee} slot:{slot} tag:{tag} pad:{pad:?}");
                 for ret in &info.uses {
                     let preg = pretty_print_reg(ret.preg);
                     let vreg = pretty_print_reg(ret.vreg);

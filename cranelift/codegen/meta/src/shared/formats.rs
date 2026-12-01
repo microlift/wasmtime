@@ -11,6 +11,7 @@ pub(crate) struct Formats {
     pub(crate) brif: Rc<InstructionFormat>,
     pub(crate) call: Rc<InstructionFormat>,
     pub(crate) call_indirect: Rc<InstructionFormat>,
+    pub(crate) call_link: Rc<InstructionFormat>,
     pub(crate) try_call: Rc<InstructionFormat>,
     pub(crate) try_call_indirect: Rc<InstructionFormat>,
     pub(crate) cond_trap: Rc<InstructionFormat>,
@@ -122,6 +123,14 @@ impl Formats {
 
             call_indirect: Builder::new("CallIndirect")
                 .imm(&entities.sig_ref)
+                .value()
+                .varargs()
+                .build(),
+
+            call_link: Builder::new("CallLink")
+                .imm(&entities.func_ref)
+                .value()
+                .value()
                 .value()
                 .varargs()
                 .build(),

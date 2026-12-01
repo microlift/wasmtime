@@ -72,6 +72,15 @@ pub enum CallConv {
     /// every link in the chain saving it again. Supported on x86-64 and aarch64;
     /// elsewhere it is `tail`. No exceptions.
     TailPreserveNone,
+    /// `tail_preserve_none` whose return address is on the stack, not in the
+    /// link register.
+    ///
+    /// Calling one pushes the return address and returning pops it, which leaves
+    /// the link register free for `return_call_link` anywhere along a chain of
+    /// tail calls. Arguments and results must all fit in registers. Nothing
+    /// describes this to an unwinder, so its frames cannot be unwound. Only
+    /// supported on aarch64.
+    TailLinked,
 }
 
 impl CallConv {
@@ -107,7 +116,10 @@ impl CallConv {
 
     /// Is this `tail` or a variant of it, sharing its argument and stack rules?
     pub fn is_tail(&self) -> bool {
-        matches!(self, CallConv::Tail | CallConv::TailPreserveNone)
+        matches!(
+            self,
+            CallConv::Tail | CallConv::TailPreserveNone | CallConv::TailLinked
+        )
     }
 
     /// Does this calling convention support exceptions?
@@ -159,6 +171,7 @@ impl fmt::Display for CallConv {
             Self::Winch => "winch",
             Self::PreserveAll => "preserve_all",
             Self::TailPreserveNone => "tail_preserve_none",
+            Self::TailLinked => "tail_linked",
         })
     }
 }
@@ -176,6 +189,7 @@ impl str::FromStr for CallConv {
             "winch" => Ok(Self::Winch),
             "preserve_all" => Ok(Self::PreserveAll),
             "tail_preserve_none" => Ok(Self::TailPreserveNone),
+            "tail_linked" => Ok(Self::TailLinked),
             _ => Err(()),
         }
     }

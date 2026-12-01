@@ -398,6 +398,7 @@ mod tests {
             CallConv::PreserveAll,
             CallConv::Tail,
             CallConv::TailPreserveNone,
+            CallConv::TailLinked,
             CallConv::SystemV,
             CallConv::WindowsFastcall,
         ] {

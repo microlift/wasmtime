@@ -121,6 +121,9 @@ fn add_macho_compact_unwind_paired_regs(regs: &mut Vec<Writable<RealReg>>) {
     }
 }
 
+/// What a `tail_linked` call pushes: the return address, keeping `sp` aligned.
+pub(crate) const TAIL_LINKED_RETURN_SIZE: i64 = 16;
+
 /// AArch64-specific ABI behavior. This struct just serves as an implementation
 /// point for the trait; it is never actually instantiated.
 pub struct AArch64MachineDeps;
@@ -202,7 +205,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
 
         // `tail` passes integers in more than AAPCS64's eight, up to `x15`.
         let (max_xreg_vals, max_vreg_vals): (u8, u8) = match call_conv {
-            isa::CallConv::Tail | isa::CallConv::TailPreserveNone => (16, max_per_class_reg_vals),
+            _ if call_conv.is_tail() => (16, max_per_class_reg_vals),
             _ => (max_per_class_reg_vals, max_per_class_reg_vals),
         };
         if call_conv.is_tail() {
@@ -414,6 +417,12 @@ impl ABIMachineSpec for AArch64MachineDeps {
             }
 
             // Spill to the stack
+
+            if call_conv == isa::CallConv::TailLinked {
+                return Err(crate::CodegenError::Unsupported(
+                    "`tail_linked` arguments and results must fit in registers".to_owned(),
+                ));
+            }
 
             if args_or_rets == ArgsOrRets::Rets && !flags.enable_multi_ret_implicit_sret() {
                 return Err(crate::CodegenError::Unsupported(
@@ -765,7 +774,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
         }
 
         let callee_pop_size = match call_conv {
-            isa::CallConv::Tail | isa::CallConv::TailPreserveNone => frame_layout.tail_args_size,
+            _ if call_conv.is_tail() => frame_layout.tail_args_size,
             isa::CallConv::Winch => frame_layout.incoming_args_size,
             _ => 0,
         };
@@ -781,6 +790,20 @@ impl ABIMachineSpec for AArch64MachineDeps {
         isa_flags: &aarch64_settings::Flags,
         frame_layout: &FrameLayout,
     ) -> SmallInstVec<Inst> {
+        if call_conv == isa::CallConv::TailLinked {
+            // The address the call pushed, which was never signed.
+            return smallvec![
+                Inst::ULoad64 {
+                    rd: writable_link_reg(),
+                    mem: AMode::SPPostIndexed {
+                        simm9: SImm9::maybe_from_i64(TAIL_LINKED_RETURN_SIZE).unwrap(),
+                    },
+                    flags: MemFlagsData::trusted(),
+                },
+                Inst::Ret {},
+            ];
+        }
+
         let setup_frame = frame_layout.setup_area_size > 0;
 
         match Self::select_api_key(isa_flags, call_conv, setup_frame) {
@@ -1250,7 +1273,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
     fn get_regs_clobbered_by_call(call_conv: isa::CallConv, is_exception: bool) -> PRegSet {
         match (call_conv, is_exception) {
             (isa::CallConv::Tail, true) => ALL_CLOBBERS,
-            (isa::CallConv::TailPreserveNone, _) => ALL_CLOBBERS,
+            (isa::CallConv::TailPreserveNone | isa::CallConv::TailLinked, _) => ALL_CLOBBERS,
             (isa::CallConv::Winch, true) => ALL_CLOBBERS,
             (isa::CallConv::Winch, false) => WINCH_CLOBBERS,
             // Note that "PreserveAll" actually preserves nothing at
@@ -1360,7 +1383,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
         // retval. `tail` passes values in `x9` but reserves `x8`
         // (see `compute_arg_locs`), so use that one there.
         match call_conv_of_callee {
-            isa::CallConv::Tail | isa::CallConv::TailPreserveNone => regs::writable_xreg(8),
+            _ if call_conv_of_callee.is_tail() => regs::writable_xreg(8),
             _ => regs::writable_xreg(9),
         }
     }
@@ -1435,12 +1458,12 @@ impl AArch64MachineDeps {
             // the return address is decrypted.
             Some(if isa_flags.sign_return_address_with_bkey() {
                 match call_conv {
-                    isa::CallConv::Tail | isa::CallConv::TailPreserveNone => APIKey::BZ,
+                    _ if call_conv.is_tail() => APIKey::BZ,
                     _ => APIKey::BSP,
                 }
             } else {
                 match call_conv {
-                    isa::CallConv::Tail | isa::CallConv::TailPreserveNone => APIKey::AZ,
+                    _ if call_conv.is_tail() => APIKey::AZ,
                     _ => APIKey::ASP,
                 }
             })
@@ -1460,7 +1483,7 @@ fn is_reg_saved_in_prologue(
 ) -> bool {
     match call_conv {
         isa::CallConv::PreserveAll => return true,
-        isa::CallConv::TailPreserveNone => return false,
+        isa::CallConv::TailPreserveNone | isa::CallConv::TailLinked => return false,
         _ => {}
     }
 

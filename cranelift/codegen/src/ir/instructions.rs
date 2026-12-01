@@ -623,6 +623,9 @@ impl InstructionData {
             Self::CallIndirect {
                 sig_ref, ref args, ..
             } => CallInfo::Indirect(sig_ref, &args.as_slice(pool)[1..]),
+            Self::CallLink {
+                func_ref, ref args, ..
+            } => CallInfo::Direct(func_ref, &args.as_slice(pool)[3..]),
             Self::TryCall {
                 func_ref,
                 ref args,

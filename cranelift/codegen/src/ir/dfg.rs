@@ -1118,7 +1118,10 @@ impl DataFlowGraph {
     fn non_tail_call_or_try_call_signature(&self, inst: Inst) -> Option<SigRef> {
         let sig = self.call_signature(inst)?;
         match self.insts[inst].opcode() {
-            ir::Opcode::ReturnCall | ir::Opcode::ReturnCallIndirect => None,
+            ir::Opcode::ReturnCall
+            | ir::Opcode::ReturnCallIndirect
+            | ir::Opcode::ReturnCallLink
+            | ir::Opcode::ReturnTo => None,
             ir::Opcode::TryCall | ir::Opcode::TryCallIndirect => None,
             _ => Some(sig),
         }

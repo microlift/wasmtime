@@ -477,6 +477,20 @@ pub fn write_operands(w: &mut dyn Write, dfg: &DataFlowGraph, inst: Inst) -> fmt
                 DisplayValues(&args[1..])
             )
         }
+        CallLink {
+            func_ref, ref args, ..
+        } => {
+            let args = args.as_slice(pool);
+            write!(
+                w,
+                " {}, {}, {}, {}({})",
+                func_ref,
+                args[0],
+                args[1],
+                args[2],
+                DisplayValues(&args[3..])
+            )
+        }
         TryCall {
             func_ref,
             ref args,

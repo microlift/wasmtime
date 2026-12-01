@@ -581,7 +581,8 @@ where
             | isa::CallConv::AppleAarch64
             | isa::CallConv::Probestack
             | isa::CallConv::Winch
-            | isa::CallConv::TailPreserveNone => &[],
+            | isa::CallConv::TailPreserveNone
+            | isa::CallConv::TailLinked => &[],
         }
     }
 }

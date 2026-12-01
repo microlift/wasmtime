@@ -365,6 +365,14 @@ pub(crate) fn enc_br(rn: Reg) -> u32 {
     0b1101011_0000_11111_000000_00000_00000 | (machreg_to_gpr(rn) << 5)
 }
 
+fn enc_blr(rn: Reg) -> u32 {
+    0b1101011_0001_11111_000000_00000_00000 | (machreg_to_gpr(rn) << 5)
+}
+
+fn enc_ret(rn: Reg) -> u32 {
+    0b1101011_0010_11111_000000_00000_00000 | (machreg_to_gpr(rn) << 5)
+}
+
 pub(crate) fn enc_adr_inst(opcode: u32, off: i32, rd: Writable<Reg>) -> u32 {
     let off = u32::try_from(off).unwrap();
     let immlo = off & 3;
@@ -3416,6 +3424,7 @@ impl MachInstEmit for Inst {
             }
             &Inst::Call { ref info } => {
                 let start = sink.cur_offset();
+                push_linked_return_address(sink, emit_info, state, info.callee_conv);
                 let user_stack_map = state.take_stack_map();
                 sink.add_reloc(Reloc::Arm64Call, &info.dest, 0);
                 sink.put4(enc_jump26(0b100101, 0));
@@ -3466,10 +3475,9 @@ impl MachInstEmit for Inst {
                 start_off = sink.cur_offset();
             }
             &Inst::CallInd { ref info } => {
+                push_linked_return_address(sink, emit_info, state, info.callee_conv);
                 let user_stack_map = state.take_stack_map();
-                sink.put4(
-                    0b1101011_0001_11111_000000_00000_00000 | (machreg_to_gpr(info.dest) << 5),
-                );
+                sink.put4(enc_blr(info.dest));
                 if let Some(s) = user_stack_map {
                     let offset = sink.cur_offset();
                     sink.push_user_stack_map(state, offset, s);
@@ -3563,6 +3571,39 @@ impl MachInstEmit for Inst {
                 // `emit_return_call_common_sequence` emits an island if
                 // necessary, so we can safely disable the worst-case-size check
                 // in this case.
+                start_off = sink.cur_offset();
+            }
+            &Inst::ReturnTo { ref info } => {
+                emit_return_call_common_sequence(sink, emit_info, state, info);
+                sink.put4(enc_ret(info.dest));
+                sink.add_call_site();
+                start_off = sink.cur_offset();
+            }
+            &Inst::ReturnCallLink {
+                ref info,
+                slot,
+                tag,
+                ref pad,
+            } => {
+                emit_return_call_common_sequence(sink, emit_info, state, info);
+
+                // From here until `pad` is fixed-size; an island would move the pad.
+                sink.put4(enc_adr(LINK_TO_PAD, writable_spilltmp_reg()));
+                Inst::StoreP64 {
+                    rt: tag,
+                    rt2: spilltmp_reg(),
+                    mem: PairAMode::SignedOffset {
+                        reg: slot,
+                        simm7: SImm7Scaled::maybe_from_i64(0, I64).unwrap(),
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+                sink.put4(enc_blr(info.dest));
+                sink.add_call_site();
+                sink.add_reloc(Reloc::Arm64Call, &**pad, 0);
+                sink.put4(enc_jump26(0b000101, 0));
+                sink.add_call_site();
                 start_off = sink.cur_offset();
             }
             &Inst::CondBr {
@@ -4174,6 +4215,31 @@ impl MachInstEmit for Inst {
     fn pretty_print_inst(&self, state: &mut Self::State) -> String {
         self.print_with_state(state)
     }
+}
+
+/// From an `adr` to the instruction after the call two instructions later.
+const LINK_TO_PAD: i32 = 12;
+
+/// Push the return address of the call emitted next, if `callee_conv` takes it on the
+/// stack. The call must be one instruction.
+fn push_linked_return_address(
+    sink: &mut MachBuffer<Inst>,
+    emit_info: &EmitInfo,
+    state: &mut EmitState,
+    callee_conv: CallConv,
+) {
+    if callee_conv != CallConv::TailLinked {
+        return;
+    }
+    sink.put4(enc_adr(LINK_TO_PAD, writable_spilltmp_reg()));
+    Inst::Store64 {
+        rd: spilltmp_reg(),
+        mem: AMode::SPPreIndexed {
+            simm9: SImm9::maybe_from_i64(-aarch64::abi::TAIL_LINKED_RETURN_SIZE).unwrap(),
+        },
+        flags: MemFlagsData::trusted(),
+    }
+    .emit(sink, emit_info, state);
 }
 
 fn emit_return_call_common_sequence<T>(

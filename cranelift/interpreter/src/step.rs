@@ -1332,6 +1332,8 @@ where
         Opcode::GetExceptionHandlerAddress => unimplemented!("GetExceptionHandlerAddress"),
 
         Opcode::SequencePoint => unimplemented!("SequencePoint"),
+        Opcode::ReturnCallLink => unimplemented!("ReturnCallLink"),
+        Opcode::ReturnTo => unimplemented!("ReturnTo"),
     })
 }
 

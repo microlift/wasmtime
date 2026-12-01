@@ -285,6 +285,65 @@ fn define_control_flow(
 
     ig.push(
         Inst::new(
+            "return_call_link",
+            r#"
+        Indirect tail call that leaves a return address behind.
+
+        Like `return_call_indirect`, but the branch to `callee` is a
+        branch-and-link, so that the processor predicts a return to the
+        instruction after it, the *pad*, which tail-calls `FN`. First, `tag` and
+        the address of the pad are stored to the sixteen bytes at `slot`, by one
+        instruction, so nothing else on this thread can see one without the other.
+
+        The caller's frame is gone before the branch, so the pad may be entered
+        any number of times, including never, and even after this function's
+        caller has been returned to. Whoever enters it, normally with `return_to`,
+        must do so with the stack pointer this function was entered with and
+        with `FN`'s arguments in place.
+
+        `callee` has the same signature as `FN`, which must use the
+        `tail_linked` calling convention, as must the caller.
+
+        This instruction is a block terminator. Only supported on aarch64.
+        "#,
+            &formats.call_link,
+        )
+        .operands_in(&[
+            Operand::new("FN", &entities.func_ref)
+                .with_doc("function the pad calls, declared by `function`"),
+            Operand::new("callee", iAddr).with_doc("address of function to call"),
+            Operand::new("slot", iAddr).with_doc("where to store the tag and the pad"),
+            Operand::new("tag", iAddr).with_doc("what to store beside the pad's address"),
+            Operand::new("args", &entities.varargs).with_doc("call arguments"),
+        ])
+        .returns()
+        .call(),
+    );
+
+    ig.push(
+        Inst::new(
+            "return_to",
+            r#"
+        Indirect tail call that the processor predicts as a return.
+
+        Exactly `return_call_indirect`, except for which predictor the branch
+        uses. Meant for an address that `return_call_link` stored.
+
+        This instruction is a block terminator. Only supported on aarch64.
+        "#,
+            &formats.call_indirect,
+        )
+        .operands_in(&[
+            Operand::new("SIG", &entities.sig_ref).with_doc("function signature"),
+            Operand::new("callee", iAddr).with_doc("address to continue at"),
+            Operand::new("args", &entities.varargs).with_doc("call arguments"),
+        ])
+        .returns()
+        .call(),
+    );
+
+    ig.push(
+        Inst::new(
             "func_addr",
             r#"
         Get the address of a function.

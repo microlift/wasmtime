@@ -596,6 +596,15 @@ impl<'a> Verifier<'a> {
                 self.verify_sig_ref(inst, sig_ref, errors)?;
                 self.verify_value_list(inst, args, errors)?;
             }
+            CallLink {
+                opcode,
+                func_ref,
+                ref args,
+            } => {
+                self.verify_func_ref(inst, func_ref, errors)?;
+                self.verify_value_list(inst, args, errors)?;
+                self.verify_callee_patchability(inst, func_ref, opcode, errors)?;
+            }
             TryCall {
                 func_ref,
                 ref args,
@@ -971,7 +980,7 @@ impl<'a> Verifier<'a> {
             name: _,
         } = self.func.dfg.ext_funcs[func_ref];
         let signature = &self.func.dfg.signatures[signature];
-        if patchable && (opcode == Opcode::ReturnCall || opcode == Opcode::ReturnCallIndirect) {
+        if patchable && opcode.is_return() {
             errors.fatal((
                 inst,
                 self.context(inst),
@@ -1711,11 +1720,22 @@ impl<'a> Verifier<'a> {
                 self.typecheck_tail_call(inst, sig_ref, errors)?;
             }
             ir::InstructionData::CallIndirect {
-                opcode: Opcode::ReturnCallIndirect,
+                opcode: Opcode::ReturnCallIndirect | Opcode::ReturnTo,
                 sig_ref,
                 ..
             } => {
                 self.typecheck_tail_call(inst, sig_ref, errors)?;
+            }
+            ir::InstructionData::CallLink { func_ref, .. } => {
+                let sig_ref = self.func.dfg.ext_funcs[func_ref].signature;
+                self.typecheck_tail_call(inst, sig_ref, errors)?;
+                if self.func.signature.call_conv != CallConv::TailLinked {
+                    errors.report((
+                        inst,
+                        self.context(inst),
+                        "`return_call_link` requires the `tail_linked` calling convention",
+                    ));
+                }
             }
             inst => debug_assert!(!inst.opcode().is_return()),
         }
@@ -2110,7 +2130,7 @@ impl<'a> Verifier<'a> {
                     ))?;
                 }
             }
-            CallConv::Tail | CallConv::TailPreserveNone => {
+            CallConv::Tail | CallConv::TailPreserveNone | CallConv::TailLinked => {
                 if sig
                     .params
                     .iter()

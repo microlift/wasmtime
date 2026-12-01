@@ -2887,6 +2887,25 @@ impl<'a> Parser<'a> {
                     args: args.into_value_list(&[callee], &mut ctx.function.dfg.value_lists),
                 }
             }
+            InstructionFormat::CallLink => {
+                let func_ref = self.match_fn("expected function reference")?;
+                ctx.check_fn(func_ref, self.loc)?;
+                self.match_token(Token::Comma, "expected ',' between operands")?;
+                let callee = self.match_value("expected SSA value callee operand")?;
+                self.match_token(Token::Comma, "expected ',' between operands")?;
+                let slot = self.match_value("expected SSA value slot operand")?;
+                self.match_token(Token::Comma, "expected ',' between operands")?;
+                let tag = self.match_value("expected SSA value tag operand")?;
+                self.match_token(Token::LPar, "expected '(' before arguments")?;
+                let args = self.parse_value_list()?;
+                self.match_token(Token::RPar, "expected ')' after arguments")?;
+                InstructionData::CallLink {
+                    opcode,
+                    func_ref,
+                    args: args
+                        .into_value_list(&[callee, slot, tag], &mut ctx.function.dfg.value_lists),
+                }
+            }
             InstructionFormat::TryCall => {
                 let func_ref = self.match_fn("expected function reference")?;
                 ctx.check_fn(func_ref, self.loc)?;

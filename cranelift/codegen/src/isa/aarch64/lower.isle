@@ -2792,6 +2792,24 @@
             (info BoxReturnCallIndInfo (gen_return_call_ind_info abi target uses)))
         (side_effect (return_call_ind_impl info))))
 
+;; Indirect call, predicted as a return.
+(rule (lower (return_to sig_ref ptr args))
+      (let ((abi Sig (abi_sig sig_ref))
+            (target Reg (put_in_reg ptr))
+            (uses CallArgList (gen_return_call_args abi args))
+            (info BoxReturnCallIndInfo (gen_return_call_ind_info abi target uses)))
+        (side_effect (return_to_impl info))))
+
+;; Indirect call with a pad. The pad branches directly, so its function must be near.
+(rule (lower (return_call_link (func_ref_data sig_ref pad (RelocDistance.Near) false) ptr slot tag args))
+      (let ((abi Sig (abi_sig sig_ref))
+            (target Reg (put_in_reg ptr))
+            (slot Reg (put_in_reg slot))
+            (tag Reg (put_in_reg tag))
+            (uses CallArgList (gen_return_call_args abi args))
+            (info BoxReturnCallIndInfo (gen_return_call_ind_info abi target uses)))
+        (side_effect (return_call_link_impl info slot tag (box_external_name pad)))))
+
 ;;;; Rules for loads ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule load_i8_aarch64_uload8 (lower

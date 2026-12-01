@@ -913,6 +913,16 @@
        ;; An indirect return-call macro instruction.
        (ReturnCallInd (info BoxReturnCallIndInfo))
 
+       ;; As `ReturnCallInd`, but the branch is a `ret`.
+       (ReturnTo (info BoxReturnCallIndInfo))
+
+       ;; As `ReturnCallInd`, but the branch is a `blr`, after `tag` and its
+       ;; return address are stored to `slot`. A branch to `pad` follows it.
+       (ReturnCallLink (info BoxReturnCallIndInfo)
+                       (slot Reg)
+                       (tag Reg)
+                       (pad BoxExternalName))
+
        ;; A pseudo-instruction that captures register arguments in vregs.
        (Args
         (args BoxedSliceArgPair))
@@ -4993,6 +5003,16 @@
 (decl return_call_ind_impl (BoxReturnCallIndInfo) SideEffectNoResult)
 (rule (return_call_ind_impl info)
       (SideEffectNoResult.Inst (MInst.ReturnCallInd info)))
+
+;; Helper for creating `MInst.ReturnTo` instructions.
+(decl return_to_impl (BoxReturnCallIndInfo) SideEffectNoResult)
+(rule (return_to_impl info)
+      (SideEffectNoResult.Inst (MInst.ReturnTo info)))
+
+;; Helper for creating `MInst.ReturnCallLink` instructions.
+(decl return_call_link_impl (BoxReturnCallIndInfo Reg Reg BoxExternalName) SideEffectNoResult)
+(rule (return_call_link_impl info slot tag pad)
+      (SideEffectNoResult.Inst (MInst.ReturnCallLink info slot tag pad)))
 
 ;; Helpers for pinned register manipulation.
 

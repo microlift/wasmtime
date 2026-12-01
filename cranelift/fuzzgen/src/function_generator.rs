@@ -753,6 +753,8 @@ static OPCODE_SIGNATURES: LazyLock<Vec<OpcodeSignature>> = LazyLock::new(|| {
                 | Opcode::Return
                 | Opcode::ReturnCall
                 | Opcode::ReturnCallIndirect
+                | Opcode::ReturnCallLink
+                | Opcode::ReturnTo
                 | Opcode::TryCall
                 | Opcode::TryCallIndirect => false,
 
@@ -993,6 +995,7 @@ fn inserter_for_format(fmt: InstructionFormat) -> OpcodeInserter {
         InstructionFormat::BinaryImm8 => insert_ins_ext_lane,
         InstructionFormat::Call => insert_call,
         InstructionFormat::CallIndirect => insert_call,
+        InstructionFormat::CallLink => todo!(),
         InstructionFormat::CondTrap => todo!(),
         InstructionFormat::DynamicStackAddr => todo!(),
         InstructionFormat::FloatCompare => insert_cmp,

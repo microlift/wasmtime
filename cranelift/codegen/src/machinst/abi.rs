@@ -1261,6 +1261,16 @@ impl<M: ABIMachineSpec> Callee<M> {
                 || call_conv == isa::CallConv::PreserveAll,
             "Unsupported calling convention: {call_conv:?}"
         );
+        if call_conv == isa::CallConv::TailLinked
+            && !matches!(
+                isa.triple().architecture,
+                target_lexicon::Architecture::Aarch64(_)
+            )
+        {
+            return Err(CodegenError::Unsupported(
+                "`tail_linked` is only supported on aarch64".into(),
+            ));
+        }
 
         // Compute sized stackslot locations and total stackslot size.
         let mut end_offset: u32 = 0;
