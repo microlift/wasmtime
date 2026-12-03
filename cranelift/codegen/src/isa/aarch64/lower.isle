@@ -1384,8 +1384,13 @@
 
 ;; A narrowing extension into `$I32` is `sxtb`/`sxth`/`uxtb`/`uxth` in W form,
 ;; so it clears bits 63:32 along with everything above the source width.
-(rule (zeroes_upper32 (sextend $I32 _)) (unit))
+;; A sign-extending load is the exception: `aarch64_sload8`/`aarch64_sload16`
+;; always write the X register, so the sign reaches bits 63:32.
+(rule (zeroes_upper32 (sextend $I32 x)) (if-let _ (not_load x)) (unit))
 (rule (zeroes_upper32 (uextend $I32 _)) (unit))
+
+(decl pure partial not_load (Value) Unit)
+(extern constructor not_load not_load)
 
 ;; Conversion to 128-bit needs a zero-extension of the lower bits and the upper
 ;; bits are all zero.

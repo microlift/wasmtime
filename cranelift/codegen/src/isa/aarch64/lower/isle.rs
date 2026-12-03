@@ -492,6 +492,13 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         Some(ExtendedValue { val, extend })
     }
 
+    fn not_load(&mut self, val: Value) -> Option<()> {
+        let loads = self
+            .def_inst(val)
+            .is_some_and(|inst| self.lower_ctx.data(inst).opcode().can_load());
+        (!loads).then_some(())
+    }
+
     fn put_extended_in_reg(&mut self, reg: &ExtendedValue) -> Reg {
         self.put_in_reg(reg.val)
     }
