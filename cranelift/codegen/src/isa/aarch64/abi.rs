@@ -204,15 +204,36 @@ impl ABIMachineSpec for AArch64MachineDeps {
         let mut remaining_reg_vals = 16;
 
         // `tail` passes integers in more than AAPCS64's eight, up to `x15`.
+        // Conventions that save nothing also pass in the callee-saved `x19`-`x28`
+        // and `v8`-`v15`, so a pinned register file fits without stack slots.
+        let preserves_none = matches!(
+            call_conv,
+            isa::CallConv::TailPreserveNone | isa::CallConv::TailLinked
+        );
         let (max_xreg_vals, max_vreg_vals): (u8, u8) = match call_conv {
+            _ if preserves_none => (29, 16),
             _ if call_conv.is_tail() => (16, max_per_class_reg_vals),
             _ => (max_per_class_reg_vals, max_per_class_reg_vals),
         };
-        if call_conv.is_tail() {
+        if preserves_none {
+            remaining_reg_vals = 38;
+        } else if call_conv.is_tail() {
             remaining_reg_vals = 24;
         }
-        // The next integer register to hand out, skipping the reserved `x8`.
-        let skip_reserved = |n: u8| if call_conv.is_tail() && n == 8 { 9 } else { n };
+        // `x8` is a scratch register for `tail` calls, `x16`/`x17` are spill
+        // temporaries, `x18` belongs to the platform, and `x21` is the pinned
+        // register; it is skipped whether or not that is enabled, so the
+        // assignment does not depend on a setting.
+        let is_reserved = |n: u8| {
+            call_conv.is_tail() && (n == 8 || (preserves_none && matches!(n, 16..=18 | 21)))
+        };
+        // The next integer register to hand out, skipping reserved ones.
+        let skip_reserved = |mut n: u8| {
+            while is_reserved(n) {
+                n += 1;
+            }
+            n
+        };
 
         let ret_area_ptr = if add_ret_area_ptr {
             debug_assert_eq!(args_or_rets, ArgsOrRets::Args);
@@ -317,21 +338,30 @@ impl ABIMachineSpec for AArch64MachineDeps {
 
                 next_xreg = skip_reserved(next_xreg);
                 // A split argument needs two consecutive registers, so a pair
-                // that would border the reserved `x8` starts after it instead.
-                if call_conv.is_tail() && next_xreg == 7 {
-                    next_xreg = 9;
+                // that would border a reserved register starts after it instead.
+                if call_conv.is_tail() && is_reserved(next_xreg + 1) {
+                    next_xreg = skip_reserved(next_xreg + 1);
                 }
-                let reg_class_space = max_xreg_vals - next_xreg;
+                let reg_class_space = max_xreg_vals.saturating_sub(next_xreg);
                 let reg_space = remaining_reg_vals;
 
-                if reg_space >= 2 && reg_class_space >= 2 {
-                    // The aarch64 ABI does not allow us to start a split argument
-                    // at an odd numbered register. So we need to skip one register
-                    //
-                    // TODO: The Fast ABI should probably not skip the register
-                    if !is_apple_cc && next_xreg % 2 != 0 {
-                        next_xreg += 1;
+                // The aarch64 ABI does not allow us to start a split argument
+                // at an odd numbered register. So we need to skip one register
+                //
+                // TODO: The Fast ABI should probably not skip the register
+                let mut pair_start = next_xreg;
+                loop {
+                    if !is_apple_cc && pair_start % 2 != 0 {
+                        pair_start += 1;
+                    } else if is_reserved(pair_start) || is_reserved(pair_start + 1) {
+                        pair_start = skip_reserved(pair_start + 1);
+                    } else {
+                        break;
                     }
+                }
+
+                if reg_space >= 2 && reg_class_space >= 2 && pair_start + 2 <= max_xreg_vals {
+                    next_xreg = pair_start;
 
                     let lower_reg = xreg(next_xreg);
                     let upper_reg = xreg(next_xreg + 1);

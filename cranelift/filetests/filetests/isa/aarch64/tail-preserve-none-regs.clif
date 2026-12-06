@@ -1,0 +1,296 @@
+test compile precise-output
+set unwind_info=false
+target aarch64
+
+;; A register file of 22 integers and 16 vectors stays in registers: x2-x7, x9-x15, x19, x20 and
+;; x22-x28 (x8, x16-x18 and x21 are reserved), then v0-v15.
+function %identity(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2 tail_preserve_none {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v21: i64, v22: i64x2, v23: i64x2, v24: i64x2, v25: i64x2, v26: i64x2, v27: i64x2, v28: i64x2, v29: i64x2, v30: i64x2, v31: i64x2, v32: i64x2, v33: i64x2, v34: i64x2, v35: i64x2, v36: i64x2, v37: i64x2):
+    return v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37
+}
+
+; VCode:
+; block0:
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   ret
+
+;; Arguments and results share registers, so a rotation is only moves.
+function %rotate(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2 tail_preserve_none {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v21: i64, v22: i64x2, v23: i64x2, v24: i64x2, v25: i64x2, v26: i64x2, v27: i64x2, v28: i64x2, v29: i64x2, v30: i64x2, v31: i64x2, v32: i64x2, v33: i64x2, v34: i64x2, v35: i64x2, v36: i64x2, v37: i64x2):
+    return v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v0, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v22
+}
+
+; VCode:
+; block0:
+;   mov x0, x2
+;   mov x2, x3
+;   mov x3, x4
+;   mov x4, x5
+;   mov x5, x6
+;   mov x6, x7
+;   mov x7, x9
+;   mov x9, x10
+;   mov x10, x11
+;   mov x11, x12
+;   mov x12, x13
+;   mov x13, x14
+;   mov x14, x15
+;   mov x15, x19
+;   mov x19, x20
+;   mov x20, x22
+;   mov x22, x23
+;   mov x23, x24
+;   mov x24, x25
+;   mov x25, x26
+;   mov x26, x27
+;   mov x27, x28
+;   mov x28, x0
+;   mov v16.16b, v0.16b
+;   mov v0.16b, v1.16b
+;   mov v1.16b, v2.16b
+;   mov v2.16b, v3.16b
+;   mov v3.16b, v4.16b
+;   mov v4.16b, v5.16b
+;   mov v5.16b, v6.16b
+;   mov v6.16b, v7.16b
+;   mov v7.16b, v8.16b
+;   mov v8.16b, v9.16b
+;   mov v9.16b, v10.16b
+;   mov v10.16b, v11.16b
+;   mov v11.16b, v12.16b
+;   mov v12.16b, v13.16b
+;   mov v13.16b, v14.16b
+;   mov v14.16b, v15.16b
+;   mov v15.16b, v16.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x0, x2
+;   mov x2, x3
+;   mov x3, x4
+;   mov x4, x5
+;   mov x5, x6
+;   mov x6, x7
+;   mov x7, x9
+;   mov x9, x10
+;   mov x10, x11
+;   mov x11, x12
+;   mov x12, x13
+;   mov x13, x14
+;   mov x14, x15
+;   mov x15, x19
+;   mov x19, x20
+;   mov x20, x22
+;   mov x22, x23
+;   mov x23, x24
+;   mov x24, x25
+;   mov x25, x26
+;   mov x26, x27
+;   mov x27, x28
+;   mov x28, x0
+;   mov v16.16b, v0.16b
+;   mov v0.16b, v1.16b
+;   mov v1.16b, v2.16b
+;   mov v2.16b, v3.16b
+;   mov v3.16b, v4.16b
+;   mov v4.16b, v5.16b
+;   mov v5.16b, v6.16b
+;   mov v6.16b, v7.16b
+;   mov v7.16b, v8.16b
+;   mov v8.16b, v9.16b
+;   mov v9.16b, v10.16b
+;   mov v10.16b, v11.16b
+;   mov v11.16b, v12.16b
+;   mov v12.16b, v13.16b
+;   mov v13.16b, v14.16b
+;   mov v14.16b, v15.16b
+;   mov v15.16b, v16.16b
+;   ret
+
+;; One integer past the budget spills to the stack.
+function %overflow(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 tail_preserve_none {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v21: i64, v22: i64):
+    return v22
+}
+
+; VCode:
+;   stp fp, lr, [sp, #-16]!
+;   mov fp, sp
+; block0:
+;   ldr x2, [sp, #16]
+;   ldp fp, lr, [sp], #16
+;   add sp, sp, #16
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   stp x29, x30, [sp, #-0x10]!
+;   mov x29, sp
+; block1: ; offset 0x8
+;   ldur x2, [sp, #0x10]
+;   ldp x29, x30, [sp], #0x10
+;   add sp, sp, #0x10
+;   ret
+
+
+;; A link with a full register file: the callee pointer takes the last integer register.
+function %link(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2 tail_preserve_none {
+    sig0 = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2 tail_preserve_none
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v100: i64, v22: i64x2, v23: i64x2, v24: i64x2, v25: i64x2, v26: i64x2, v27: i64x2, v28: i64x2, v29: i64x2, v30: i64x2, v31: i64x2, v32: i64x2, v33: i64x2, v34: i64x2, v35: i64x2, v36: i64x2, v37: i64x2):
+    return_call_indirect sig0, v100(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v0, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37)
+}
+
+; VCode:
+; block0:
+;   mov x1, x28
+;   mov x28, x2
+;   return_call_ind x1 new_stack_arg_size:0 x2=x2 x3=x3 x4=x4 x5=x5 x6=x6 x7=x7 x9=x9 x10=x10 x11=x11 x12=x12 x13=x13 x14=x14 x15=x15 x19=x19 x20=x20 x22=x22 x23=x23 x24=x24 x25=x25 x26=x26 x27=x27 x28=x28 v0=v0 v1=v1 v2=v2 v3=v3 v4=v4 v5=v5 v6=v6 v7=v7 v8=v8 v9=v9 v10=v10 v11=v11 v12=v12 v13=v13 v14=v14 v15=v15
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x1, x28
+;   mov x28, x2
+;   br x1
+
+;; A host caller saves the callee-saved registers the convention passes values in.
+function %thunk(i64, i64) apple_aarch64 {
+    sig0 = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2 tail_preserve_none
+block0(v100: i64, v101: i64):
+    v102 = splat.i64x2 v101
+    v200, v201, v202, v203, v204, v205, v206, v207, v208, v209, v210, v211, v212, v213, v214, v215, v216, v217, v218, v219, v220, v221, v222, v223, v224, v225, v226, v227, v228, v229, v230, v231, v232, v233, v234, v235, v236, v237 = call_indirect sig0, v100(v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v101, v102, v102, v102, v102, v102, v102, v102, v102, v102, v102, v102, v102, v102, v102, v102, v102)
+    return
+}
+
+; VCode:
+;   stp fp, lr, [sp, #-16]!
+;   mov fp, sp
+;   stp x27, x28, [sp, #-16]!
+;   stp x25, x26, [sp, #-16]!
+;   stp x23, x24, [sp, #-16]!
+;   stp x21, x22, [sp, #-16]!
+;   stp x19, x20, [sp, #-16]!
+;   stp d14, d15, [sp, #-16]!
+;   stp d12, d13, [sp, #-16]!
+;   stp d10, d11, [sp, #-16]!
+;   stp d8, d9, [sp, #-16]!
+; block0:
+;   dup v15.2d, x1
+;   mov x28, x1
+;   mov x2, x28
+;   mov x3, x28
+;   mov x4, x28
+;   mov x5, x28
+;   mov x6, x28
+;   mov x7, x28
+;   mov x9, x28
+;   mov x10, x28
+;   mov x11, x28
+;   mov x12, x28
+;   mov x13, x28
+;   mov x14, x28
+;   mov x15, x28
+;   mov x19, x28
+;   mov x20, x28
+;   mov x22, x28
+;   mov x23, x28
+;   mov x24, x28
+;   mov x25, x28
+;   mov x26, x28
+;   mov x27, x28
+;   mov v0.16b, v15.16b
+;   mov v1.16b, v15.16b
+;   mov v2.16b, v15.16b
+;   mov v3.16b, v15.16b
+;   mov v4.16b, v15.16b
+;   mov v5.16b, v15.16b
+;   mov v6.16b, v15.16b
+;   mov v7.16b, v15.16b
+;   mov v8.16b, v15.16b
+;   mov v9.16b, v15.16b
+;   mov v10.16b, v15.16b
+;   mov v11.16b, v15.16b
+;   mov v12.16b, v15.16b
+;   mov v13.16b, v15.16b
+;   mov v14.16b, v15.16b
+;   blr x0
+;   ldp d8, d9, [sp], #16
+;   ldp d10, d11, [sp], #16
+;   ldp d12, d13, [sp], #16
+;   ldp d14, d15, [sp], #16
+;   ldp x19, x20, [sp], #16
+;   ldp x21, x22, [sp], #16
+;   ldp x23, x24, [sp], #16
+;   ldp x25, x26, [sp], #16
+;   ldp x27, x28, [sp], #16
+;   ldp fp, lr, [sp], #16
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   stp x29, x30, [sp, #-0x10]!
+;   mov x29, sp
+;   stp x27, x28, [sp, #-0x10]!
+;   stp x25, x26, [sp, #-0x10]!
+;   stp x23, x24, [sp, #-0x10]!
+;   stp x21, x22, [sp, #-0x10]!
+;   stp x19, x20, [sp, #-0x10]!
+;   stp d14, d15, [sp, #-0x10]!
+;   stp d12, d13, [sp, #-0x10]!
+;   stp d10, d11, [sp, #-0x10]!
+;   stp d8, d9, [sp, #-0x10]!
+; block1: ; offset 0x2c
+;   dup v15.2d, x1
+;   mov x28, x1
+;   mov x2, x28
+;   mov x3, x28
+;   mov x4, x28
+;   mov x5, x28
+;   mov x6, x28
+;   mov x7, x28
+;   mov x9, x28
+;   mov x10, x28
+;   mov x11, x28
+;   mov x12, x28
+;   mov x13, x28
+;   mov x14, x28
+;   mov x15, x28
+;   mov x19, x28
+;   mov x20, x28
+;   mov x22, x28
+;   mov x23, x28
+;   mov x24, x28
+;   mov x25, x28
+;   mov x26, x28
+;   mov x27, x28
+;   mov v0.16b, v15.16b
+;   mov v1.16b, v15.16b
+;   mov v2.16b, v15.16b
+;   mov v3.16b, v15.16b
+;   mov v4.16b, v15.16b
+;   mov v5.16b, v15.16b
+;   mov v6.16b, v15.16b
+;   mov v7.16b, v15.16b
+;   mov v8.16b, v15.16b
+;   mov v9.16b, v15.16b
+;   mov v10.16b, v15.16b
+;   mov v11.16b, v15.16b
+;   mov v12.16b, v15.16b
+;   mov v13.16b, v15.16b
+;   mov v14.16b, v15.16b
+;   blr x0
+;   ldp d8, d9, [sp], #0x10
+;   ldp d10, d11, [sp], #0x10
+;   ldp d12, d13, [sp], #0x10
+;   ldp d14, d15, [sp], #0x10
+;   ldp x19, x20, [sp], #0x10
+;   ldp x21, x22, [sp], #0x10
+;   ldp x23, x24, [sp], #0x10
+;   ldp x25, x26, [sp], #0x10
+;   ldp x27, x28, [sp], #0x10
+;   ldp x29, x30, [sp], #0x10
+;   ret
+
