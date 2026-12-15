@@ -1,0 +1,27 @@
+test compile
+set regalloc_algorithm=single_pass
+set regalloc_checker=true
+target aarch64
+
+function %forward(i64, i64x2, i64x2) -> i64x2, i64x2 tail_preserve_none {
+block0(v0: i64, v1: i64x2, v2: i64x2):
+    brif v0, block1, block2
+block1:
+    return v1, v2
+block2:
+    return v1, v2
+}
+
+; check-not: [sp
+; check: ret
+; check-not: [sp
+; check: ret
+
+function %swap(i64x2, i64x2, i64x2) -> i64x2, i64x2, i64x2 tail_preserve_none {
+block0(v0: i64x2, v1: i64x2, v2: i64x2):
+    return v1, v0, v2
+}
+
+; check-not: v2.16b
+; check: mov
+; check: ret

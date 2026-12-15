@@ -32,7 +32,7 @@ pub fn compile<B: LowerBackend + TargetIsa>(
         crate::machinst::Lower::new(f, abi, emit_info, block_order, sigs, b.flags().clone())?;
 
     // Lower the IR.
-    let vcode = {
+    let mut vcode = {
         log::debug!(
             "Number of CLIF instructions to lower: {}",
             f.dfg.num_insts()
@@ -50,6 +50,14 @@ pub fn compile<B: LowerBackend + TargetIsa>(
     log::debug!("Number of lowered vcode blocks: {}", vcode.num_blocks());
     trace!("vcode from lowering: \n{:?}", vcode);
 
+    let filtered = match (b.flags().regalloc_algorithm(), b.triple().architecture) {
+        (RegallocAlgorithm::SinglePass, target_lexicon::Architecture::Aarch64(_)) => {
+            vcode.reserve_forwarded_vectors()
+        }
+        _ => None,
+    };
+    let env = filtered.as_ref().unwrap_or_else(|| vcode.abi.machine_env());
+
     // Perform register allocation.
     {
         let _tt = timing::regalloc();
@@ -65,7 +73,7 @@ pub fn compile<B: LowerBackend + TargetIsa>(
             RegallocAlgorithm::SinglePass => Algorithm::Fastalloc,
         };
 
-        regalloc2::run_with_ctx(&vcode, vcode.abi.machine_env(), &options, regalloc_ctx)
+        regalloc2::run_with_ctx(&vcode, env, &options, regalloc_ctx)
             .map_err(|err| {
                 log::error!(
                     "Register allocation error for vcode\n\
@@ -82,7 +90,7 @@ pub fn compile<B: LowerBackend + TargetIsa>(
     // Run the regalloc checker, if requested.
     if b.flags().regalloc_checker() {
         let _tt = timing::regalloc_checker();
-        let mut checker = regalloc2::checker::Checker::new(&vcode, &vcode.abi.machine_env());
+        let mut checker = regalloc2::checker::Checker::new(&vcode, env);
         checker.prepare(&regalloc_ctx.output);
         checker
             .run()

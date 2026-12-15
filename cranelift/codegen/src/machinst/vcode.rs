@@ -665,6 +665,82 @@ impl<I: VCodeInst> VCode<I> {
         self.insts.len()
     }
 
+    // A register forwarded unchanged across blocks needs no spill slot, even in fastalloc.
+    pub(super) fn reserve_forwarded_vectors(&mut self) -> Option<regalloc2::MachineEnv> {
+        use crate::isa::CallConv;
+        if !matches!(
+            self.abi.call_conv(),
+            CallConv::TailPreserveNone | CallConv::TailLinked
+        ) || !self.clobbers.is_empty()
+            || !self.debug_value_labels.is_empty()
+            || !self.insts.first()?.is_args()
+        {
+            return None;
+        }
+
+        let args = &self.operands[self.operand_ranges.get(0)];
+        let mut candidates = PRegSet::empty();
+        let mut homes = Vec::new();
+        for &arg in args {
+            if let OperandConstraint::FixedReg(reg) = arg.constraint()
+                && reg.class() == RegClass::Float
+            {
+                candidates.add(reg);
+                let index = arg.vreg().vreg();
+                if index >= homes.len() {
+                    homes.resize(index + 1, None);
+                }
+                homes[index] = Some(reg);
+            }
+        }
+        if homes.is_empty() {
+            return None;
+        }
+        let home = |v: VReg| homes.get(v.vreg()).copied().flatten();
+        for &arg in &self.branch_block_args {
+            if let Some(reg) = home(arg) {
+                candidates.remove(reg);
+            }
+        }
+        // Exclude both ends of a shuffle, and any non-fixed use.
+        let mut forwarded = PRegSet::empty();
+        for &op in &self.operands[args.len()..] {
+            if op.class() != RegClass::Float {
+                continue;
+            }
+            let src = home(op.vreg());
+            if let OperandConstraint::FixedReg(reg) = op.constraint() {
+                if src == Some(reg) && op.kind() == OperandKind::Use {
+                    forwarded.add(reg);
+                    continue;
+                }
+                candidates.remove(reg);
+            }
+            if let Some(reg) = src {
+                candidates.remove(reg);
+            }
+        }
+        candidates.intersect_from(forwarded);
+        if candidates.is_empty(RegClass::Float) {
+            return None;
+        }
+        // fixed_nonallocatable omits the live range. Keep its register out of
+        // both allocation pools for the entire function, including scratch moves.
+        let mut env = self.abi.machine_env().clone();
+        for reg in candidates {
+            env.preferred_regs_by_class[reg.class() as usize].remove(reg);
+            env.non_preferred_regs_by_class[reg.class() as usize].remove(reg);
+        }
+        for op in &mut self.operands {
+            if let OperandConstraint::FixedReg(reg) = op.constraint()
+                && candidates.contains(reg)
+            {
+                *op = Operand::fixed_nonallocatable(reg);
+            }
+        }
+        Some(env)
+    }
+
     fn compute_clobbers_and_function_calls(
         &self,
         regalloc: &regalloc2::Output,
