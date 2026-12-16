@@ -2659,6 +2659,87 @@
 (rule (lower (spin_hint))
       (side_effect (aarch64_yield)))
 
+;;;; Rules for the x86 AES, carry-less multiply and CRC32 instructions ;;;;;;;
+
+;; x86 adds the round key after a round and `aese`/`aesd` before it, so the x86
+;; key is added last. The key `aese`/`aesd` add comes from how the state was
+;; made, see `aes_keyless_round`.
+(rule (lower (and (use_aes) (x86_aesenc $I8X16 state key)))
+      (eor_vec (vec_aes_mix (VecAesMixOp.Aesmc)
+                            (aes_keyless_round (VecAesRoundOp.Aese) state 16))
+               key
+               (VectorSize.Size8x16)))
+(rule (lower (and (use_aes) (x86_aesenclast $I8X16 state key)))
+      (eor_vec (aes_keyless_round (VecAesRoundOp.Aese) state 16) key (VectorSize.Size8x16)))
+(rule (lower (and (use_aes) (x86_aesdec $I8X16 state key)))
+      (eor_vec (vec_aes_mix (VecAesMixOp.Aesimc)
+                            (aes_keyless_round (VecAesRoundOp.Aesd) state 16))
+               key
+               (VectorSize.Size8x16)))
+(rule (lower (and (use_aes) (x86_aesdeclast $I8X16 state key)))
+      (eor_vec (aes_keyless_round (VecAesRoundOp.Aesd) state 16) key (VectorSize.Size8x16)))
+(rule (lower (and (use_aes) (x86_aesimc $I8X16 x)))
+      (vec_aes_mix (VecAesMixOp.Aesimc) x))
+
+;; `aese`/`aesd` of `state` without an x86 key. When `state` is an XOR, the
+;; instruction does it; when it is an earlier x86 round used only here, that
+;; round's key moves into this instruction.
+;; `budget` bounds the recursion over long chains, which costs one `eor` per cut.
+(decl rec aes_keyless_round (VecAesRoundOp Value u8) Reg)
+(rule 0 (aes_keyless_round op state _)
+      (vec_aes_round op state (constant_f128 0)))
+(rule 1 (aes_keyless_round op (bxor _ a b) _)
+      (vec_aes_round op a b))
+(rule 1 (aes_keyless_round op (bitcast _ (little_or_native_endian _) (bxor (ty_vec128 _) a b)) _)
+      (vec_aes_round op a b))
+(rule 2 (aes_keyless_round op state @ (x86_aesenc _ inner key) budget)
+      (if-let _ (is_sinkable_inst state))
+      (if-let rest (u8_checked_sub budget 1))
+      (vec_aes_round op
+                     (vec_aes_mix (VecAesMixOp.Aesmc)
+                                  (aes_keyless_round (VecAesRoundOp.Aese) inner rest))
+                     key))
+(rule 2 (aes_keyless_round op state @ (x86_aesenclast _ inner key) budget)
+      (if-let _ (is_sinkable_inst state))
+      (if-let rest (u8_checked_sub budget 1))
+      (vec_aes_round op (aes_keyless_round (VecAesRoundOp.Aese) inner rest) key))
+(rule 2 (aes_keyless_round op state @ (x86_aesdec _ inner key) budget)
+      (if-let _ (is_sinkable_inst state))
+      (if-let rest (u8_checked_sub budget 1))
+      (vec_aes_round op
+                     (vec_aes_mix (VecAesMixOp.Aesimc)
+                                  (aes_keyless_round (VecAesRoundOp.Aesd) inner rest))
+                     key))
+(rule 2 (aes_keyless_round op state @ (x86_aesdeclast _ inner key) budget)
+      (if-let _ (is_sinkable_inst state))
+      (if-let rest (u8_checked_sub budget 1))
+      (vec_aes_round op (aes_keyless_round (VecAesRoundOp.Aesd) inner rest) key))
+
+;; `pmull` multiplies the low lanes and `pmull2` the high ones; a mixed pair
+;; duplicates the low lane it needs into the high one.
+(rule (lower (and (use_aes) (x86_pclmulqdq $I64X2 x y (u8_from_uimm8 imm))))
+      (pclmul_lanes x y (u8_and imm 0x11)))
+
+(decl pclmul_lanes (Reg Reg u8) Reg)
+(rule (pclmul_lanes x y 0x00)
+      (vec_rrr_long (VecRRRLongOp.Pmull64) x y false))
+(rule (pclmul_lanes x y 0x11)
+      (vec_rrr_long (VecRRRLongOp.Pmull64) x y true))
+(rule (pclmul_lanes x y 0x01)
+      (vec_rrr_long (VecRRRLongOp.Pmull64) x (vec_dup_from_fpu y (VectorSize.Size64x2) 0) true))
+(rule (pclmul_lanes x y 0x10)
+      (vec_rrr_long (VecRRRLongOp.Pmull64) (vec_dup_from_fpu x (VectorSize.Size64x2) 0) y true))
+
+;; Each form reads only the low bits of `data` it consumes.
+(rule (lower (and (use_crc32) (x86_crc32 $I32 crc data @ (value_type $I8))))
+      (alu_rrr (ALUOp.Crc32cb) $I32 crc data))
+(rule (lower (and (use_crc32) (x86_crc32 $I32 crc data @ (value_type $I16))))
+      (alu_rrr (ALUOp.Crc32ch) $I32 crc data))
+(rule (lower (and (use_crc32) (x86_crc32 $I32 crc data @ (value_type $I32))))
+      (alu_rrr (ALUOp.Crc32cw) $I32 crc data))
+(rule (lower (and (use_crc32) (x86_crc32 $I32 crc data @ (value_type $I64))))
+      (alu_rrr (ALUOp.Crc32cx) $I64 crc data))
+
 ;;;; Rules for `Debugtrap` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (debugtrap))

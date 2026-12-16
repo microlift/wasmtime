@@ -1,0 +1,328 @@
+test compile precise-output
+set unwind_info=false
+target aarch64 has_aes has_crc32
+
+function %aesenc(i8x16, i8x16) -> i8x16 {
+block0(v0: i8x16, v1: i8x16):
+    v2 = x86_aesenc v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   movi v3.16b, #0
+;   aese v0.16b, v0.16b, v3.16b
+;   aesmc v0.16b, v0.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   movi v3.16b, #0
+;   aese v0.16b, v3.16b
+;   aesmc v0.16b, v0.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+
+function %aesenclast(i8x16, i8x16) -> i8x16 {
+block0(v0: i8x16, v1: i8x16):
+    v2 = x86_aesenclast v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   movi v3.16b, #0
+;   aese v0.16b, v0.16b, v3.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   movi v3.16b, #0
+;   aese v0.16b, v3.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+
+function %aesdec(i8x16, i8x16) -> i8x16 {
+block0(v0: i8x16, v1: i8x16):
+    v2 = x86_aesdec v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   movi v3.16b, #0
+;   aesd v0.16b, v0.16b, v3.16b
+;   aesimc v0.16b, v0.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   movi v3.16b, #0
+;   aesd v0.16b, v3.16b
+;   aesimc v0.16b, v0.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+
+function %aesdeclast(i8x16, i8x16) -> i8x16 {
+block0(v0: i8x16, v1: i8x16):
+    v2 = x86_aesdeclast v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   movi v3.16b, #0
+;   aesd v0.16b, v0.16b, v3.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   movi v3.16b, #0
+;   aesd v0.16b, v3.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+
+function %aesimc(i8x16) -> i8x16 {
+block0(v0: i8x16):
+    v1 = x86_aesimc v0
+    return v1
+}
+
+; VCode:
+; block0:
+;   aesimc v0.16b, v0.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   aesimc v0.16b, v0.16b
+;   ret
+
+function %pclmulqdq_00(i64x2, i64x2) -> i64x2 {
+block0(v0: i64x2, v1: i64x2):
+    v2 = x86_pclmulqdq v0, v1, 0x00
+    return v2
+}
+
+; VCode:
+; block0:
+;   pmull v0.1q, v0.1d, v1.1d
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pmull v0.1q, v0.1d, v1.1d
+;   ret
+
+function %pclmulqdq_01(i64x2, i64x2) -> i64x2 {
+block0(v0: i64x2, v1: i64x2):
+    v2 = x86_pclmulqdq v0, v1, 0x01
+    return v2
+}
+
+; VCode:
+; block0:
+;   dup v3.2d, v1.d[0]
+;   pmull2 v0.1q, v0.2d, v3.2d
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   dup v3.2d, v1.d[0]
+;   pmull2 v0.1q, v0.2d, v3.2d
+;   ret
+
+function %pclmulqdq_10(i64x2, i64x2) -> i64x2 {
+block0(v0: i64x2, v1: i64x2):
+    v2 = x86_pclmulqdq v0, v1, 0x10
+    return v2
+}
+
+; VCode:
+; block0:
+;   dup v3.2d, v0.d[0]
+;   pmull2 v0.1q, v3.2d, v1.2d
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   dup v3.2d, v0.d[0]
+;   pmull2 v0.1q, v3.2d, v1.2d
+;   ret
+
+function %pclmulqdq_11(i64x2, i64x2) -> i64x2 {
+block0(v0: i64x2, v1: i64x2):
+    v2 = x86_pclmulqdq v0, v1, 0x11
+    return v2
+}
+
+; VCode:
+; block0:
+;   pmull2 v0.1q, v0.2d, v1.2d
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pmull2 v0.1q, v0.2d, v1.2d
+;   ret
+
+function %crc32_i8(i32, i8) -> i32 {
+block0(v0: i32, v1: i8):
+    v2 = x86_crc32 v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   crc32cb w0, w0, w1
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   crc32cb w0, w0, w1
+;   ret
+
+function %crc32_i16(i32, i16) -> i32 {
+block0(v0: i32, v1: i16):
+    v2 = x86_crc32 v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   crc32ch w0, w0, w1
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   crc32ch w0, w0, w1
+;   ret
+
+function %crc32_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = x86_crc32 v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   crc32cw w0, w0, w1
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   crc32cw w0, w0, w1
+;   ret
+
+function %crc32_i64(i32, i64) -> i32 {
+block0(v0: i32, v1: i64):
+    v2 = x86_crc32 v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   crc32cx w0, w0, x1
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   crc32cx w0, w0, x1
+;   ret
+
+function %aesenc_chain(i64x2, i8x16, i8x16, i8x16) -> i8x16 {
+block0(v0: i64x2, v1: i8x16, v2: i8x16, v3: i8x16):
+    v4 = bitcast.i64x2 little v1
+    v5 = bxor v0, v4
+    v6 = bitcast.i8x16 little v5
+    v7 = x86_aesenc v6, v2
+    v8 = x86_aesenc v7, v3
+    v9 = x86_aesenclast v8, v1
+    return v9
+}
+
+; VCode:
+; block0:
+;   aese v0.16b, v0.16b, v1.16b
+;   aesmc v0.16b, v0.16b
+;   aese v0.16b, v0.16b, v2.16b
+;   aesmc v0.16b, v0.16b
+;   aese v0.16b, v0.16b, v3.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   aese v0.16b, v1.16b
+;   aesmc v0.16b, v0.16b
+;   aese v0.16b, v2.16b
+;   aesmc v0.16b, v0.16b
+;   aese v0.16b, v3.16b
+;   eor v0.16b, v0.16b, v1.16b
+;   ret
+
+function %aesenc_shared(i8x16, i8x16, i8x16) -> i8x16 {
+block0(v0: i8x16, v1: i8x16, v2: i8x16):
+    v3 = x86_aesenc v0, v1
+    v4 = x86_aesenc v3, v2
+    v5 = bxor v3, v4
+    return v5
+}
+
+; VCode:
+; block0:
+;   movi v16.16b, #0
+;   aese v0.16b, v0.16b, v16.16b
+;   aesmc v0.16b, v0.16b
+;   eor v16.16b, v0.16b, v1.16b
+;   movi v18.16b, #0
+;   mov v17.16b, v16.16b
+;   aese v17.16b, v17.16b, v18.16b
+;   aesmc v17.16b, v17.16b
+;   eor v17.16b, v17.16b, v2.16b
+;   eor v0.16b, v16.16b, v17.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   movi v16.16b, #0
+;   aese v0.16b, v16.16b
+;   aesmc v0.16b, v0.16b
+;   eor v16.16b, v0.16b, v1.16b
+;   movi v18.16b, #0
+;   mov v17.16b, v16.16b
+;   aese v17.16b, v18.16b
+;   aesmc v17.16b, v17.16b
+;   eor v17.16b, v17.16b, v2.16b
+;   eor v0.16b, v16.16b, v17.16b
+;   ret
+
+function %aesdec_chain(i8x16, i8x16, i8x16) -> i8x16 {
+block0(v0: i8x16, v1: i8x16, v2: i8x16):
+    v3 = x86_aesdec v0, v1
+    v4 = x86_aesdeclast v3, v2
+    return v4
+}
+
+; VCode:
+; block0:
+;   movi v4.16b, #0
+;   aesd v0.16b, v0.16b, v4.16b
+;   aesimc v0.16b, v0.16b
+;   aesd v0.16b, v0.16b, v1.16b
+;   eor v0.16b, v0.16b, v2.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   movi v4.16b, #0
+;   aesd v0.16b, v4.16b
+;   aesimc v0.16b, v0.16b
+;   aesd v0.16b, v1.16b
+;   eor v0.16b, v0.16b, v2.16b
+;   ret
+

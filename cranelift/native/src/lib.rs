@@ -109,6 +109,12 @@ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'st
         if std::is_x86_feature_detected!("lzcnt") {
             isa_builder.enable("has_lzcnt").unwrap();
         }
+        if std::is_x86_feature_detected!("aes") {
+            isa_builder.enable("has_aes").unwrap();
+        }
+        if std::is_x86_feature_detected!("pclmulqdq") {
+            isa_builder.enable("has_pclmulqdq").unwrap();
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -131,6 +137,15 @@ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'st
 
         if std::arch::is_aarch64_feature_detected!("i8mm") {
             isa_builder.enable("has_i8mm").unwrap();
+        }
+
+        // Rust's "aes" covers both FEAT_AES and FEAT_PMULL.
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            isa_builder.enable("has_aes").unwrap();
+        }
+
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            isa_builder.enable("has_crc32").unwrap();
         }
 
         #[cfg(target_os = "macos")]

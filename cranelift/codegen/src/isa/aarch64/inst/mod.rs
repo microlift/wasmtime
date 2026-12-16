@@ -36,8 +36,9 @@ mod emit_tests;
 pub use crate::isa::aarch64::lower::isle::generated_code::{
     ALUOp, ALUOp3, AMode, APIKey, AtomicRMWLoopOp, AtomicRMWOp, BfmOp, BitOp, BranchTargetType,
     FPUOp1, FPUOp2, FPUOp3, FpuRoundMode, FpuToIntOp, IntToFpuOp, MInst as Inst, MoveWideOp,
-    VecALUModOp, VecALUOp, VecExtendOp, VecLanesOp, VecMisc2, VecPairOp, VecRRLongOp,
-    VecRRNarrowOp, VecRRPairLongOp, VecRRRLongModOp, VecRRRLongOp, VecShiftImmModOp, VecShiftImmOp,
+    VecALUModOp, VecALUOp, VecAesMixOp, VecAesRoundOp, VecExtendOp, VecLanesOp, VecMisc2,
+    VecPairOp, VecRRLongOp, VecRRNarrowOp, VecRRPairLongOp, VecRRRLongModOp, VecRRRLongOp,
+    VecShiftImmModOp, VecShiftImmOp,
 };
 
 /// A floating-point unit (FPU) operation with two args, a register and an immediate.
@@ -687,6 +688,16 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         }
         Inst::VecMisc { rd, rn, .. } => {
             collector.reg_def(rd);
+            collector.reg_use(rn);
+        }
+        Inst::VecAesMix { rd, rn, .. } => {
+            // In place, as `aese vX; aesmc vX, vX` is the pair cores fuse.
+            collector.reg_reuse_def(rd, 1); // `rd` == `rn`.
+            collector.reg_use(rn);
+        }
+        Inst::VecAesRound { rd, ri, rn, .. } => {
+            collector.reg_reuse_def(rd, 1); // `rd` == `ri`.
+            collector.reg_use(ri);
             collector.reg_use(rn);
         }
 
@@ -1433,6 +1444,10 @@ impl Inst {
                 ALUOp::AdcS => "adcs",
                 ALUOp::Sbc => "sbc",
                 ALUOp::SbcS => "sbcs",
+                ALUOp::Crc32cb => "crc32cb",
+                ALUOp::Crc32ch => "crc32ch",
+                ALUOp::Crc32cw => "crc32cw",
+                ALUOp::Crc32cx => "crc32cx",
             }
         }
 
@@ -1447,8 +1462,13 @@ impl Inst {
                 rm,
             } => {
                 let op = op_name(alu_op);
-                let rd = pretty_print_ireg(rd.to_reg(), size);
-                let rn = pretty_print_ireg(rn, size);
+                // The doubleword CRC32 forms take a 64-bit `rm` alone.
+                let rd_size = match alu_op {
+                    ALUOp::Crc32cx => OperandSize::Size32,
+                    _ => size,
+                };
+                let rd = pretty_print_ireg(rd.to_reg(), rd_size);
+                let rn = pretty_print_ireg(rn, rd_size);
                 let rm = pretty_print_ireg(rm, size);
                 format!("{op} {rd}, {rn}, {rm}")
             }
@@ -2603,6 +2623,43 @@ impl Inst {
                 let rm = pretty_print_vreg_element(rm, idx.into(), size.lane_size());
                 format!("{op} {rd}, {ri}, {rn}, {rm}")
             }
+            &Inst::VecAesRound { op, rd, ri, rn } => {
+                let op = match op {
+                    VecAesRoundOp::Aese => "aese",
+                    VecAesRoundOp::Aesd => "aesd",
+                };
+                let rd = pretty_print_vreg_vector(rd.to_reg(), VectorSize::Size8x16);
+                let ri = pretty_print_vreg_vector(ri, VectorSize::Size8x16);
+                let rn = pretty_print_vreg_vector(rn, VectorSize::Size8x16);
+                format!("{op} {rd}, {ri}, {rn}")
+            }
+            &Inst::VecAesMix { op, rd, rn } => {
+                let op = match op {
+                    VecAesMixOp::Aesmc => "aesmc",
+                    VecAesMixOp::Aesimc => "aesimc",
+                };
+                let rd = pretty_print_vreg_vector(rd.to_reg(), VectorSize::Size8x16);
+                let rn = pretty_print_vreg_vector(rn, VectorSize::Size8x16);
+                format!("{op} {rd}, {rn}")
+            }
+            &Inst::VecRRRLong {
+                rd,
+                rn,
+                rm,
+                alu_op: VecRRRLongOp::Pmull64,
+                high_half,
+            } => {
+                // `VectorSize` has no `.1q` or `.1d` arrangement.
+                let (op, src) = if high_half {
+                    ("pmull2", ".2d")
+                } else {
+                    ("pmull", ".1d")
+                };
+                let rd = show_reg(rd.to_reg());
+                let rn = show_reg(rn);
+                let rm = show_reg(rm);
+                format!("{op} {rd}.1q, {rn}{src}, {rm}{src}")
+            }
             &Inst::VecRRRLong {
                 rd,
                 rn,
@@ -2647,6 +2704,7 @@ impl Inst {
                     (VecRRRLongOp::Umull32, true) => {
                         ("umull2", VectorSize::Size64x2, VectorSize::Size32x4)
                     }
+                    (VecRRRLongOp::Pmull64, _) => unreachable!("matched by the arm above"),
                 };
                 let rd = pretty_print_vreg_vector(rd.to_reg(), dest_size);
                 let rn = pretty_print_vreg_vector(rn, src_size);

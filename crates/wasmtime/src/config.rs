@@ -4996,6 +4996,8 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
             "fp16" => Some(std::arch::is_aarch64_feature_detected!("fp16")),
             "dotprod" => Some(std::arch::is_aarch64_feature_detected!("dotprod")),
             "i8mm" => Some(std::arch::is_aarch64_feature_detected!("i8mm")),
+            "aes" => Some(std::arch::is_aarch64_feature_detected!("aes")),
+            "crc" => Some(std::arch::is_aarch64_feature_detected!("crc")),
 
             _ => None,
         };
@@ -5061,6 +5063,8 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
             "avx512vbmi" => Some(std::is_x86_feature_detected!("avx512vbmi")),
             "avx512vnni" => Some(std::is_x86_feature_detected!("avx512vnni")),
             "lzcnt" => Some(std::is_x86_feature_detected!("lzcnt")),
+            "aes" => Some(std::is_x86_feature_detected!("aes")),
+            "pclmulqdq" => Some(std::is_x86_feature_detected!("pclmulqdq")),
 
             _ => None,
         };

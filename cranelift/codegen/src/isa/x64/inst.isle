@@ -1332,6 +1332,12 @@
 (decl pure use_avx512vnni () bool)
 (extern constructor use_avx512vnni use_avx512vnni)
 
+(decl pure use_aes () bool)
+(extern constructor use_aes use_aes)
+
+(decl pure use_pclmulqdq () bool)
+(extern constructor use_pclmulqdq use_pclmulqdq)
+
 (decl pure has_sse3 () bool)
 (extern constructor has_sse3 has_sse3)
 

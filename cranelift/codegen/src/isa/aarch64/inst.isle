@@ -782,6 +782,20 @@
         (size VectorSize)
         (idx u8))
 
+       ;; AES round without a key schedule step, `aese`/`aesd`:
+       ;; `rd = (Inv)SubBytes((Inv)ShiftRows(ri ^ rn))`. FEAT_AES.
+       (VecAesRound
+        (op VecAesRoundOp)
+        (rd WritableReg)
+        (ri Reg)
+        (rn Reg))
+
+       ;; AES `aesmc`/`aesimc`, in place. FEAT_AES.
+       (VecAesMix
+        (op VecAesMixOp)
+        (rd WritableReg)
+        (rn Reg))
+
        ;; Vector two register miscellaneous instruction.
        (VecMisc
         (op VecMisc2)
@@ -1350,6 +1364,12 @@
     (Sbc)
     ;; Subtract with carry, settings flags
     (SbcS)
+    ;; CRC-32C of a byte, halfword, word or doubleword (FEAT_CRC32); the
+    ;; doubleword form is the only 64-bit one.
+    (Crc32cb)
+    (Crc32ch)
+    (Crc32cw)
+    (Crc32cx)
 ))
 
 ;; An ALU operation with three arguments.
@@ -2070,6 +2090,18 @@
     (Fcvtn)
 ))
 
+(type VecAesRoundOp
+  (enum
+    (Aese)
+    (Aesd)
+))
+
+(type VecAesMixOp
+  (enum
+    (Aesmc)
+    (Aesimc)
+))
+
 (type VecRRRLongOp
   (enum
     ;; Signed multiply long.
@@ -2080,6 +2112,9 @@
     (Umull8)
     (Umull16)
     (Umull32)
+    ;; Polynomial multiply long of 64-bit lanes, giving a 128-bit product
+    ;; (FEAT_PMULL).
+    (Pmull64)
 ))
 
 (type VecRRRLongModOp
@@ -2203,6 +2238,15 @@
 ;; Matches any instruction when the `has_i8mm` (FEAT_I8MM) setting is on.
 (decl use_i8mm () Inst)
 (extern extractor use_i8mm use_i8mm)
+
+;; Matches any instruction when the `has_aes` (FEAT_AES and FEAT_PMULL)
+;; setting is on.
+(decl use_aes () Inst)
+(extern extractor use_aes use_aes)
+
+;; Matches any instruction when the `has_crc32` (FEAT_CRC32) setting is on.
+(decl use_crc32 () Inst)
+(extern extractor use_crc32 use_crc32)
 
 (spec (use_fp16) (provide (not result)))
 (decl pure use_fp16 () bool)
@@ -2934,6 +2978,20 @@
             (dst WritableReg (temp_writable_reg $I8X16))
             (_ Unit (emit (MInst.VecTbl2Ext dst ri rn rn2 rm)))
         )
+        dst))
+
+;; Helper for emitting `MInst.VecAesRound` instructions.
+(decl vec_aes_round (VecAesRoundOp Reg Reg) Reg)
+(rule (vec_aes_round op state key)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecAesRound op dst state key))))
+        dst))
+
+;; Helper for emitting `MInst.VecAesMix` instructions.
+(decl vec_aes_mix (VecAesMixOp Reg) Reg)
+(rule (vec_aes_mix op src)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecAesMix op dst src))))
         dst))
 
 ;; Helper for emitting `MInst.VecRRRLong` instructions.

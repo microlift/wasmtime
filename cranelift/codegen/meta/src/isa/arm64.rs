@@ -41,6 +41,21 @@ pub(crate) fn define() -> TargetIsa {
         false,
     );
     settings.add_bool(
+        "has_aes",
+        "Has AES (FEAT_AES) and 64-bit polynomial multiply (FEAT_PMULL) \
+         support; enables lowering the x86 AES round and carry-less multiply \
+         instructions to AESE/AESD/AESMC/AESIMC and PMULL.",
+        "",
+        false,
+    );
+    settings.add_bool(
+        "has_crc32",
+        "Has CRC32 (FEAT_CRC32) support; enables lowering `x86_crc32` to \
+         CRC32C.",
+        "",
+        false,
+    );
+    settings.add_bool(
         "sign_return_address_all",
         "If function return address signing is enabled, then apply it to all \
         functions; does not have an effect on code generation by itself.",

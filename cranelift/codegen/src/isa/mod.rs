@@ -417,6 +417,19 @@ pub trait TargetIsa: fmt::Display + Send + Sync {
     /// this ISA.
     fn has_x86_pmaddubsw_lowering(&self) -> bool;
 
+    /// Returns whether the CLIF `x86_aesenc`, `x86_aesenclast`, `x86_aesdec`,
+    /// `x86_aesdeclast` and `x86_aesimc` instructions are implemented for
+    /// this ISA.
+    fn has_x86_aes_lowering(&self) -> bool;
+
+    /// Returns whether the CLIF `x86_pclmulqdq` instruction is implemented
+    /// for this ISA.
+    fn has_x86_pclmulqdq_lowering(&self) -> bool;
+
+    /// Returns whether the CLIF `x86_crc32` instruction is implemented for
+    /// this ISA.
+    fn has_x86_crc32_lowering(&self) -> bool;
+
     /// Returns the mode of extension used for integer arguments smaller than
     /// the pointer width in function signatures.
     ///

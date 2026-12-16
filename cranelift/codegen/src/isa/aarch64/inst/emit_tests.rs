@@ -1109,6 +1109,50 @@ fn test_aarch64_binemit() {
     ));
     insns.push((
         Inst::AluRRR {
+            alu_op: ALUOp::Crc32cb,
+            size: OperandSize::Size32,
+            rd: writable_xreg(1),
+            rn: xreg(2),
+            rm: xreg(3),
+        },
+        "4150C31A",
+        "crc32cb w1, w2, w3",
+    ));
+    insns.push((
+        Inst::AluRRR {
+            alu_op: ALUOp::Crc32ch,
+            size: OperandSize::Size32,
+            rd: writable_xreg(1),
+            rn: xreg(2),
+            rm: xreg(3),
+        },
+        "4154C31A",
+        "crc32ch w1, w2, w3",
+    ));
+    insns.push((
+        Inst::AluRRR {
+            alu_op: ALUOp::Crc32cw,
+            size: OperandSize::Size32,
+            rd: writable_xreg(1),
+            rn: xreg(2),
+            rm: xreg(3),
+        },
+        "4158C31A",
+        "crc32cw w1, w2, w3",
+    ));
+    insns.push((
+        Inst::AluRRR {
+            alu_op: ALUOp::Crc32cx,
+            size: OperandSize::Size64,
+            rd: writable_xreg(1),
+            rn: xreg(2),
+            rm: xreg(3),
+        },
+        "415CC39A",
+        "crc32cx w1, w2, x3",
+    ));
+    insns.push((
+        Inst::AluRRR {
             alu_op: ALUOp::SMulH,
             size: OperandSize::Size64,
             rd: writable_xreg(1),
@@ -4503,6 +4547,72 @@ fn test_aarch64_binemit() {
         },
         "90C1210E",
         "smull v16.8h, v12.8b, v1.8b",
+    ));
+
+    insns.push((
+        Inst::VecRRRLong {
+            alu_op: VecRRRLongOp::Pmull64,
+            rd: writable_vreg(16),
+            rn: vreg(12),
+            rm: vreg(1),
+            high_half: false,
+        },
+        "90E1E10E",
+        "pmull v16.1q, v12.1d, v1.1d",
+    ));
+
+    insns.push((
+        Inst::VecRRRLong {
+            alu_op: VecRRRLongOp::Pmull64,
+            rd: writable_vreg(16),
+            rn: vreg(12),
+            rm: vreg(1),
+            high_half: true,
+        },
+        "90E1E14E",
+        "pmull2 v16.1q, v12.2d, v1.2d",
+    ));
+
+    insns.push((
+        Inst::VecAesRound {
+            op: VecAesRoundOp::Aese,
+            rd: writable_vreg(0),
+            ri: vreg(0),
+            rn: vreg(1),
+        },
+        "2048284E",
+        "aese v0.16b, v0.16b, v1.16b",
+    ));
+
+    insns.push((
+        Inst::VecAesRound {
+            op: VecAesRoundOp::Aesd,
+            rd: writable_vreg(2),
+            ri: vreg(2),
+            rn: vreg(3),
+        },
+        "6258284E",
+        "aesd v2.16b, v2.16b, v3.16b",
+    ));
+
+    insns.push((
+        Inst::VecAesMix {
+            op: VecAesMixOp::Aesmc,
+            rd: writable_vreg(4),
+            rn: vreg(4),
+        },
+        "8468284E",
+        "aesmc v4.16b, v4.16b",
+    ));
+
+    insns.push((
+        Inst::VecAesMix {
+            op: VecAesMixOp::Aesimc,
+            rd: writable_vreg(6),
+            rn: vreg(6),
+        },
+        "C678284E",
+        "aesimc v6.16b, v6.16b",
     ));
 
     insns.push((

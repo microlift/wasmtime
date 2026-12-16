@@ -522,6 +522,14 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         self.backend.x64_flags.has_avx() && self.backend.x64_flags.has_fma()
     }
 
+    fn use_aes(&mut self) -> bool {
+        self.backend.x64_flags.has_aes()
+    }
+
+    fn use_pclmulqdq(&mut self) -> bool {
+        self.backend.x64_flags.has_pclmulqdq()
+    }
+
     fn use_avx_vnni(&mut self) -> bool {
         self.backend.x64_flags.has_avx() && self.backend.x64_flags.has_avx_vnni()
     }

@@ -9,6 +9,7 @@ mod avg;
 mod bitmanip;
 mod cmov;
 mod cmp;
+mod crypto;
 mod cvt;
 mod div;
 mod fma;
@@ -49,6 +50,7 @@ pub fn list() -> Vec<Inst> {
     all.extend(bitmanip::list());
     all.extend(cmov::list());
     all.extend(cmp::list());
+    all.extend(crypto::list());
     all.extend(cvt::list());
     all.extend(div::list());
     all.extend(fma::list());

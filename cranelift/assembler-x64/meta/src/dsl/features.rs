@@ -98,6 +98,8 @@ pub enum Feature {
     fma,
     avx_vnni,
     avx512vnni,
+    aes,
+    pclmulqdq,
     apx,
 }
 
@@ -132,6 +134,8 @@ pub const ALL_FEATURES: &[Feature] = &[
     Feature::fma,
     Feature::avx_vnni,
     Feature::avx512vnni,
+    Feature::aes,
+    Feature::pclmulqdq,
     Feature::apx,
 ];
 

@@ -3084,6 +3084,107 @@ pub(crate) fn define(
         .operands_out(&[Operand::new("a", I16x8)]),
     );
 
+    let aes_rounds = [
+        (
+            "x86_aesenc",
+            "`aesenc`: `ShiftRows`, `SubBytes` and `MixColumns`, then `key` is XORed in.",
+        ),
+        (
+            "x86_aesenclast",
+            "`aesenclast`: `ShiftRows` and `SubBytes`, then `key` is XORed in.",
+        ),
+        (
+            "x86_aesdec",
+            "`aesdec`: `InvShiftRows`, `InvSubBytes` and `InvMixColumns`, then `key` is XORed in.",
+        ),
+        (
+            "x86_aesdeclast",
+            "`aesdeclast`: `InvShiftRows` and `InvSubBytes`, then `key` is XORed in.",
+        ),
+    ];
+    for (name, doc) in aes_rounds {
+        ig.push(
+            Inst::new(
+                name.to_string(),
+                format!(
+                    r#"
+        One AES round with the semantics of {doc}
+
+        Unlike Arm's `aese`/`aesd`, the round key is added after the round.
+        Bytes are numbered as on x86: byte `4c + r` of `state` is row `r` of
+        column `c`.
+            "#
+                ),
+                &formats.binary,
+            )
+            .operands_in(&[
+                Operand::new("state", I8x16),
+                Operand::new("key", I8x16).with_doc("Round key"),
+            ])
+            .operands_out(&[Operand::new("a", I8x16)]),
+        );
+    }
+
+    ig.push(
+        Inst::new(
+            "x86_aesimc",
+            r#"
+        AES `InvMixColumns` with the semantics of `aesimc` on x86.
+            "#,
+            &formats.unary,
+        )
+        .operands_in(&[Operand::new("x", I8x16)])
+        .operands_out(&[Operand::new("a", I8x16)]),
+    );
+
+    ig.push(
+        Inst::new(
+            "x86_pclmulqdq",
+            r#"
+        A carry-less 64x64 -> 128 multiply with the semantics of `pclmulqdq`
+        on x86.
+
+        Bit 0 of `imm` selects the lane of `x` and bit 4 the lane of `y`; the
+        other bits are ignored. The 128-bit product is returned with its low
+        half in lane 0.
+            "#,
+            &formats.ternary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I64x2),
+            Operand::new("y", I64x2),
+            Operand::new("imm", &imm.uimm8).with_doc("Lane selector"),
+        ])
+        .operands_out(&[Operand::new("a", I64x2)]),
+    );
+
+    let i32_: &TypeVar = &ValueType::from(LaneType::from(types::Int::I32)).into();
+    let iCrc = &TypeVar::new(
+        "iCrc",
+        "A scalar integer type of 8 to 64 bits",
+        TypeSetBuilder::new().ints(8..64).build(),
+    );
+
+    ig.push(
+        Inst::new(
+            "x86_crc32",
+            r#"
+        Fold `data` into the CRC-32C remainder `crc` with the semantics of the
+        SSE4.2 `crc32` instruction.
+
+        The polynomial is the Castagnoli one, `0x1EDC6F41`, in bit-reflected
+        form; `crc` is neither inverted on entry nor on exit. All bits of
+        `data` are consumed, least significant byte first.
+            "#,
+            &formats.binary,
+        )
+        .operands_in(&[
+            Operand::new("crc", i32_).with_doc("Running remainder"),
+            Operand::new("data", iCrc),
+        ])
+        .operands_out(&[Operand::new("a", i32_)]),
+    );
+
     ig.push(
         Inst::new(
             "uextend",

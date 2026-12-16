@@ -216,6 +216,18 @@ impl TargetIsa for S390xBackend {
         false
     }
 
+    fn has_x86_aes_lowering(&self) -> bool {
+        false
+    }
+
+    fn has_x86_pclmulqdq_lowering(&self) -> bool {
+        false
+    }
+
+    fn has_x86_crc32_lowering(&self) -> bool {
+        false
+    }
+
     fn default_argument_extension(&self) -> ir::ArgumentExtension {
         // This is copied/carried over from a historical piece of code in
         // Wasmtime:

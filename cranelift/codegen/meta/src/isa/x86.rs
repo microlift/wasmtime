@@ -111,6 +111,20 @@ pub(crate) fn define() -> TargetIsa {
         false,
     );
 
+    // Not in any preset yet: only frontends that detect them ask for these.
+    settings.add_bool(
+        "has_aes",
+        "Has support for AES-NI.",
+        "AES: CPUID.01H:ECX.AESNI[bit 25]",
+        false,
+    );
+    settings.add_bool(
+        "has_pclmulqdq",
+        "Has support for PCLMULQDQ.",
+        "PCLMULQDQ: CPUID.01H:ECX.PCLMULQDQ[bit 1]",
+        false,
+    );
+
     // CPUID.(EAX=07H, ECX=0H):EBX
     let has_bmi1 = settings.add_bool(
         "has_bmi1",

@@ -210,6 +210,14 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         }
     }
 
+    fn use_aes(&mut self, _: Inst) -> Option<()> {
+        self.backend.isa_flags.has_aes().then_some(())
+    }
+
+    fn use_crc32(&mut self, _: Inst) -> Option<()> {
+        self.backend.isa_flags.has_crc32().then_some(())
+    }
+
     fn use_i8mm(&mut self, _: Inst) -> Option<()> {
         if self.backend.isa_flags.has_i8mm() {
             Some(())

@@ -2812,6 +2812,42 @@
       (if-let true (has_ssse3))
       (x64_pmaddubsw y x))
 
+;; Rules for the x86 AES, carry-less multiply and CRC32 instructions ;;;;;;;;;
+
+(rule (lower (x86_aesenc $I8X16 state key))
+      (if-let true (use_aes))
+      (x64_aesenc_a state key))
+(rule (lower (x86_aesenclast $I8X16 state key))
+      (if-let true (use_aes))
+      (x64_aesenclast_a state key))
+(rule (lower (x86_aesdec $I8X16 state key))
+      (if-let true (use_aes))
+      (x64_aesdec_a state key))
+(rule (lower (x86_aesdeclast $I8X16 state key))
+      (if-let true (use_aes))
+      (x64_aesdeclast_a state key))
+(rule (lower (x86_aesimc $I8X16 x))
+      (if-let true (use_aes))
+      (x64_aesimc_a x))
+
+(rule (lower (x86_pclmulqdq $I64X2 x y (u8_from_uimm8 imm)))
+      (if-let true (use_pclmulqdq))
+      (x64_pclmulqdq_a x y imm))
+
+(rule (lower (x86_crc32 $I32 crc data @ (value_type $I8)))
+      (if-let true (use_sse42))
+      (x64_crc32b_rm crc data))
+(rule (lower (x86_crc32 $I32 crc data @ (value_type $I16)))
+      (if-let true (use_sse42))
+      (x64_crc32w_rm crc data))
+(rule (lower (x86_crc32 $I32 crc data @ (value_type $I32)))
+      (if-let true (use_sse42))
+      (x64_crc32l_rm crc data))
+;; The 64-bit form writes a zero-extended 32-bit remainder.
+(rule (lower (x86_crc32 $I32 crc data @ (value_type $I64)))
+      (if-let true (use_sse42))
+      (x64_crc32q_rm crc data))
+
 ;; Rules for `fadd` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (fadd $F32 x y))

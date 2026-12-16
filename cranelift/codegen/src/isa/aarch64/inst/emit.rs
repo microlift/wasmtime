@@ -332,7 +332,7 @@ fn enc_vec_rrr_long(
     q: u32,
     u: u32,
     size: u32,
-    bit14: u32,
+    opcode: u32,
     rm: Reg,
     rn: Reg,
     rd: Writable<Reg>,
@@ -340,14 +340,23 @@ fn enc_vec_rrr_long(
     debug_assert_eq!(q & 0b1, q);
     debug_assert_eq!(u & 0b1, u);
     debug_assert_eq!(size & 0b11, size);
-    debug_assert_eq!(bit14 & 0b1, bit14);
+    debug_assert_eq!(opcode & 0b1111, opcode);
 
-    0b0_0_0_01110_00_1_00000_100000_00000_00000
+    0b0_0_0_01110_00_1_00000_000000_00000_00000
         | q << 30
         | u << 29
         | size << 22
-        | bit14 << 14
+        | opcode << 12
         | (machreg_to_vec(rm) << 16)
+        | (machreg_to_vec(rn) << 5)
+        | machreg_to_vec(rd.to_reg())
+}
+
+/// Cryptographic AES: `AESE`, `AESD`, `AESMC` and `AESIMC`.
+fn enc_aes(opcode: u32, rd: Writable<Reg>, rn: Reg) -> u32 {
+    debug_assert_eq!(opcode & 0b11111, opcode);
+    0b01001110_00_10100_00000_10_00000_00000
+        | opcode << 12
         | (machreg_to_vec(rn) << 5)
         | machreg_to_vec(rd.to_reg())
 }
@@ -830,7 +839,10 @@ impl MachInstEmit for Inst {
                 rm,
             } => {
                 debug_assert!(match alu_op {
-                    ALUOp::SMulH | ALUOp::UMulH => size == OperandSize::Size64,
+                    ALUOp::SMulH | ALUOp::UMulH | ALUOp::Crc32cx => size == OperandSize::Size64,
+                    ALUOp::Crc32cb | ALUOp::Crc32ch | ALUOp::Crc32cw => {
+                        size == OperandSize::Size32
+                    }
                     _ => true,
                 });
                 let top11 = match alu_op {
@@ -851,6 +863,9 @@ impl MachInstEmit for Inst {
                     ALUOp::SubS => 0b01101011_000,
                     ALUOp::SDiv | ALUOp::UDiv => 0b00011010_110,
                     ALUOp::Extr | ALUOp::Lsr | ALUOp::Asr | ALUOp::Lsl => 0b00011010_110,
+                    ALUOp::Crc32cb | ALUOp::Crc32ch | ALUOp::Crc32cw | ALUOp::Crc32cx => {
+                        0b00011010_110
+                    }
                     ALUOp::SMulH => 0b10011011_010,
                     ALUOp::UMulH => 0b10011011_110,
                 };
@@ -864,6 +879,10 @@ impl MachInstEmit for Inst {
                     ALUOp::Asr => 0b001010,
                     ALUOp::Lsl => 0b001000,
                     ALUOp::SMulH | ALUOp::UMulH => 0b011111,
+                    ALUOp::Crc32cb => 0b010100,
+                    ALUOp::Crc32ch => 0b010101,
+                    ALUOp::Crc32cw => 0b010110,
+                    ALUOp::Crc32cx => 0b010111,
                     _ => 0b000000,
                 };
                 debug_assert_ne!(writable_stack_reg(), rd);
@@ -3075,6 +3094,22 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_vec_rr_pair(bits_12_16, rd, rn));
             }
+            &Inst::VecAesRound { op, rd, ri, rn } => {
+                debug_assert_eq!(rd.to_reg(), ri);
+                let opcode = match op {
+                    VecAesRoundOp::Aese => 0b00100,
+                    VecAesRoundOp::Aesd => 0b00101,
+                };
+                sink.put4(enc_aes(opcode, rd, rn));
+            }
+            &Inst::VecAesMix { op, rd, rn } => {
+                debug_assert_eq!(rd.to_reg(), rn);
+                let opcode = match op {
+                    VecAesMixOp::Aesmc => 0b00110,
+                    VecAesMixOp::Aesimc => 0b00111,
+                };
+                sink.put4(enc_aes(opcode, rd, rn));
+            }
             &Inst::VecRRRLong {
                 rd,
                 rn,
@@ -3082,19 +3117,20 @@ impl MachInstEmit for Inst {
                 alu_op,
                 high_half,
             } => {
-                let (u, size, bit14) = match alu_op {
-                    VecRRRLongOp::Smull8 => (0b0, 0b00, 0b1),
-                    VecRRRLongOp::Smull16 => (0b0, 0b01, 0b1),
-                    VecRRRLongOp::Smull32 => (0b0, 0b10, 0b1),
-                    VecRRRLongOp::Umull8 => (0b1, 0b00, 0b1),
-                    VecRRRLongOp::Umull16 => (0b1, 0b01, 0b1),
-                    VecRRRLongOp::Umull32 => (0b1, 0b10, 0b1),
+                let (u, size, opcode) = match alu_op {
+                    VecRRRLongOp::Smull8 => (0b0, 0b00, 0b1100),
+                    VecRRRLongOp::Smull16 => (0b0, 0b01, 0b1100),
+                    VecRRRLongOp::Smull32 => (0b0, 0b10, 0b1100),
+                    VecRRRLongOp::Umull8 => (0b1, 0b00, 0b1100),
+                    VecRRRLongOp::Umull16 => (0b1, 0b01, 0b1100),
+                    VecRRRLongOp::Umull32 => (0b1, 0b10, 0b1100),
+                    VecRRRLongOp::Pmull64 => (0b0, 0b11, 0b1110),
                 };
                 sink.put4(enc_vec_rrr_long(
                     high_half as u32,
                     u,
                     size,
-                    bit14,
+                    opcode,
                     rm,
                     rn,
                     rd,
@@ -3109,16 +3145,16 @@ impl MachInstEmit for Inst {
                 high_half,
             } => {
                 debug_assert_eq!(rd.to_reg(), ri);
-                let (u, size, bit14) = match alu_op {
-                    VecRRRLongModOp::Umlal8 => (0b1, 0b00, 0b0),
-                    VecRRRLongModOp::Umlal16 => (0b1, 0b01, 0b0),
-                    VecRRRLongModOp::Umlal32 => (0b1, 0b10, 0b0),
+                let (u, size, opcode) = match alu_op {
+                    VecRRRLongModOp::Umlal8 => (0b1, 0b00, 0b1000),
+                    VecRRRLongModOp::Umlal16 => (0b1, 0b01, 0b1000),
+                    VecRRRLongModOp::Umlal32 => (0b1, 0b10, 0b1000),
                 };
                 sink.put4(enc_vec_rrr_long(
                     high_half as u32,
                     u,
                     size,
-                    bit14,
+                    opcode,
                     rm,
                     rn,
                     rd,

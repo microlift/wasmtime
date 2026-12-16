@@ -213,6 +213,19 @@ impl TargetIsa for X64Backend {
         self.x64_flags.has_ssse3()
     }
 
+    fn has_x86_aes_lowering(&self) -> bool {
+        self.x64_flags.has_aes()
+    }
+
+    fn has_x86_pclmulqdq_lowering(&self) -> bool {
+        self.x64_flags.has_pclmulqdq()
+    }
+
+    fn has_x86_crc32_lowering(&self) -> bool {
+        // Matches the lowering's `use_sse42`.
+        self.x64_flags.has_sse41() && self.x64_flags.has_sse42()
+    }
+
     fn default_argument_extension(&self) -> ir::ArgumentExtension {
         // This is copied/carried over from a historical piece of code in
         // Wasmtime:

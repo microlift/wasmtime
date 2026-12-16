@@ -243,6 +243,18 @@ impl TargetIsa for AArch64Backend {
         false
     }
 
+    fn has_x86_aes_lowering(&self) -> bool {
+        self.isa_flags.has_aes()
+    }
+
+    fn has_x86_pclmulqdq_lowering(&self) -> bool {
+        self.isa_flags.has_aes()
+    }
+
+    fn has_x86_crc32_lowering(&self) -> bool {
+        self.isa_flags.has_crc32()
+    }
+
     fn default_argument_extension(&self) -> ir::ArgumentExtension {
         // This is copied/carried over from a historical piece of code in
         // Wasmtime:

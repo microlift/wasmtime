@@ -597,12 +597,16 @@ information about this check\
         }
 
         let host_feature = match flag {
+            // aarch64 and x64 both call AES "aes"
+            "has_aes" => "aes",
+
             // aarch64 features to detect
             "has_lse" => "lse",
             "has_pauth" => "paca",
             "has_fp16" => "fp16",
             "has_dotprod" => "dotprod",
             "has_i8mm" => "i8mm",
+            "has_crc32" => "crc",
 
             // aarch64 features which don't need detection
             // No effect on its own.
@@ -643,6 +647,7 @@ information about this check\
             "has_avx512vbmi" => "avx512vbmi",
             "has_avx512vnni" => "avx512vnni",
             "has_lzcnt" => "lzcnt",
+            "has_pclmulqdq" => "pclmulqdq",
 
             // pulley features
             "big_endian" if cfg!(target_endian = "big") => return Ok(()),
