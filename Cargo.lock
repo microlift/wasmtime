@@ -3114,9 +3114,8 @@ dependencies = [
 
 [[package]]
 name = "regalloc2"
-version = "0.15.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "757712e8e61590d6d4f5d563483755538b5aa13467837a3b41cd9832509a7f85"
+version = "0.15.4"
+source = "git+https://github.com/microlift/regalloc2?branch=main#855b6a4344383daf9ec0ee7648ebe365042e59ae"
 dependencies = [
  "allocator-api2",
  "bumpalo",

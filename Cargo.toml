@@ -361,7 +361,9 @@ pulley-interpreter-fuzz = { path = 'pulley/fuzz' }
 
 # Bytecode Alliance maintained dependencies:
 # ---------------------------
-regalloc2 = "0.15.2"
+# microlift/regalloc2 carries fastalloc debug-location fixes that Microlift's
+# fault states need.
+regalloc2 = { git = "https://github.com/microlift/regalloc2", branch = "main", version = "0.15.4" }
 wasip1 = { version = "1.0.0", default-features = false }
 
 # cap-std family:
