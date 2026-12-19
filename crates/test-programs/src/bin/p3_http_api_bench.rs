@@ -7,20 +7,16 @@
 //! WASI api multiple times in a loop. The total time in nanoseconds is printed
 //! to stdout.
 
-use test_programs::p3::{
-    wasi::cli::environment,
-    wasi::clocks::monotonic_clock,
-    wasi::http::{
+use wasip3::{
+    cli::environment,
+    clocks::monotonic_clock,
+    http::{
         client,
         types::{ErrorCode, Fields, Request, Response, Scheme, Trailers},
     },
     wit_future, wit_stream,
 };
 use wit_bindgen::{FutureWriter, StreamWriter};
-
-struct Component;
-
-test_programs::p3::export!(Component);
 
 /// Arguments are created, and results dropped, in chunks of this many calls
 /// to bound usage of memory and other resources.
@@ -30,32 +26,6 @@ type BodyWriters = (
     StreamWriter<u8>,
     FutureWriter<Result<Option<Trailers>, ErrorCode>>,
 );
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        let args = environment::get_arguments();
-        let [_, api, iters] = &args[..] else {
-            panic!("usage: p3_http_api_bench <api> <iters>");
-        };
-        let iters: u64 = iters.parse().unwrap();
-
-        let mut elapsed = 0;
-        let mut remaining = iters;
-        while remaining > 0 {
-            let n = remaining.min(CHUNK);
-            remaining -= n;
-            let n = usize::try_from(n).unwrap();
-            elapsed += match api.as_str() {
-                "request.new" => request_new(n),
-                "response.consume-body" => response_consume_body(n).await,
-                "client.send" => client_send(n).await,
-                api => panic!("unknown API `{api}`"),
-            };
-        }
-        println!("{elapsed}");
-        Ok(())
-    }
-}
 
 /// Time `n` calls to `request.new`, passing a body stream as a proxy would.
 fn request_new(n: usize) -> u64 {
@@ -151,5 +121,29 @@ fn new_outgoing_requests(n: usize) -> (Vec<Request>, Vec<BodyWriters>) {
         .unzip()
 }
 
-// Unused function; required since this file is built as a `bin`:
-fn main() {}
+fn main() {
+    wit_bindgen::block_on(async {
+        let args = environment::get_arguments();
+        let [_, api, iters] = &args[..] else {
+            panic!("usage: p3_http_api_bench <api> <iters>");
+        };
+        let iters: u64 = iters.parse().unwrap();
+
+        let mut elapsed = 0;
+        let mut remaining = iters;
+        while remaining > 0 {
+            let n = remaining.min(CHUNK);
+            remaining -= n;
+            let n = usize::try_from(n).unwrap();
+            elapsed += match api.as_str() {
+                "request.new" => request_new(n),
+                "response.consume-body" => response_consume_body(n).await,
+                "client.send" => client_send(n).await,
+                api => panic!("unknown API `{api}`"),
+            };
+        }
+        println!("{elapsed}");
+        Ok::<(), ()>(())
+    })
+    .unwrap()
+}

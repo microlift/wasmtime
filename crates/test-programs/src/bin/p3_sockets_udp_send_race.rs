@@ -1,17 +1,12 @@
 use core::future::Future as _;
 use core::pin::pin;
 use core::task::{Context, Waker};
+use test_programs::p3::sockets::*;
 
-use test_programs::p3::wasi::sockets::types::{
-    ErrorCode, IpAddress, IpAddressFamily, IpSocketAddress, UdpSocket,
-};
+use wasip3::sockets::types::{ErrorCode, IpAddress, IpAddressFamily, IpSocketAddress, UdpSocket};
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         let port = |name| std::env::var(name).unwrap().parse().unwrap();
         let loopback = IpAddress::new_loopback(IpAddressFamily::Ipv4);
         let allowed = IpSocketAddress::new(loopback, port("ALLOWED_PORT"));
@@ -36,8 +31,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
         sock.disconnect().unwrap();
         assert!(matches!(send.await, Err(ErrorCode::InvalidState)));
 
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

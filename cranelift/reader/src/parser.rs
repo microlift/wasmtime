@@ -21,7 +21,8 @@ use cranelift_codegen::ir::{
     AbiParam, ArgumentExtension, ArgumentPurpose, Block, BlockArg, Constant, ConstantData,
     DynamicStackSlot, DynamicStackSlotData, DynamicTypeData, ExtFuncData, ExternalName, FuncRef,
     Function, GlobalValue, GlobalValueData, JumpTableData, MemFlagsData, MemFlagsSet, Opcode,
-    SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, UserFuncName, Value, types,
+    SigRef, Signature, StackLimit, StackSlot, StackSlotData, StackSlotKind, UserFuncName, Value,
+    types,
 };
 use cranelift_codegen::isa::{self, CallConv};
 use cranelift_codegen::packed_option::ReservedValue;
@@ -406,11 +407,11 @@ impl Context {
     }
 
     // Configure the stack limit of the current function.
-    fn add_stack_limit(&mut self, limit: GlobalValue, loc: Location) -> ParseResult<()> {
-        if self.function.stack_limit.is_some() {
+    fn add_stack_limit(&mut self, limit: StackLimit, loc: Location) -> ParseResult<()> {
+        if self.function.stack_limit != StackLimit::None {
             return err!(loc, "stack limit defined twice");
         }
-        self.function.stack_limit = Some(limit);
+        self.function.stack_limit = limit;
         Ok(())
     }
 
@@ -1376,6 +1377,8 @@ impl<'a> Parser<'a> {
     // Parse a function signature.
     //
     // signature ::=  * "(" [paramlist] ")" ["->" retlist] [callconv]
+    //                  ["notrap"] ["nothrow"] ["reads" "(" regionset ")"]
+    //                  ["writes" "(" regionset ")"]
     //
     fn parse_signature(&mut self) -> ParseResult<Signature> {
         // Calling convention defaults to `fast`, but can be changed.
@@ -1393,6 +1396,7 @@ impl<'a> Parser<'a> {
 
         // The calling convention is optional.
         match self.token() {
+            Some(Token::Identifier("notrap" | "nothrow" | "reads" | "writes")) => {}
             Some(Token::Identifier(text)) => match text.parse() {
                 Ok(cc) => {
                     self.consume();
@@ -1403,7 +1407,68 @@ impl<'a> Parser<'a> {
             _ => {}
         }
 
+        if self.optional(Token::Identifier("notrap")) {
+            sig.traps = false;
+        }
+        if self.optional(Token::Identifier("nothrow")) {
+            sig.throws = false;
+        }
+        if self.optional(Token::Identifier("reads")) {
+            sig.reads = self.parse_alias_region_set()?;
+        }
+        if self.optional(Token::Identifier("writes")) {
+            sig.writes = self.parse_alias_region_set()?;
+        }
+
         Ok(sig)
+    }
+
+    // Parse a parenthesized set of alias regions.
+    //
+    // regionset ::= "(" "none" ")"
+    //             | "(" "all" ")"
+    //             | "(" "all" "except" regionlist ")"
+    //             | "(" regionlist ")"
+    // regionlist ::= region { "," region }
+    // region ::= AliasRegion(region) | "other"
+    //
+    fn parse_alias_region_set(&mut self) -> ParseResult<ir::AliasRegionSet> {
+        self.match_token(Token::LPar, "expected '(' before alias region set")?;
+        let set = if self.optional(Token::Identifier("none")) {
+            ir::AliasRegionSet::none()
+        } else if self.optional(Token::Identifier("all")) {
+            if self.optional(Token::Identifier("except")) {
+                ir::AliasRegionSet::new_excluding(self.parse_alias_region_list()?)
+            } else {
+                ir::AliasRegionSet::all()
+            }
+        } else {
+            ir::AliasRegionSet::new(self.parse_alias_region_list()?)
+        };
+        self.match_token(Token::RPar, "expected ')' after alias region set")?;
+        Ok(set)
+    }
+
+    // Parse a non-empty, comma-separated list of alias regions, where `None` is
+    // the "other" region.
+    fn parse_alias_region_list(&mut self) -> ParseResult<Vec<Option<ir::AliasRegion>>> {
+        let mut regions = Vec::new();
+        loop {
+            match self.token() {
+                Some(Token::AliasRegion(n)) => {
+                    self.consume();
+                    regions.push(Some(ir::AliasRegion::from_u32(n)));
+                }
+                Some(Token::Identifier("other")) => {
+                    self.consume();
+                    regions.push(None);
+                }
+                _ => return err!(self.loc, "expected alias region or 'other'"),
+            }
+            if !self.optional(Token::Comma) {
+                return Ok(regions);
+            }
+        }
     }
 
     // Parse list of function parameter / return value types.
@@ -1512,7 +1577,7 @@ impl<'a> Parser<'a> {
                 Some(Token::Identifier("stack_limit")) => {
                     self.start_gathering_comments();
                     self.parse_stack_limit_decl()
-                        .and_then(|gv| ctx.add_stack_limit(gv, self.loc))
+                        .and_then(|limit| ctx.add_stack_limit(limit, self.loc))
                 }
                 Some(Token::AliasRegion(..)) => {
                     self.start_gathering_comments();
@@ -1977,24 +2042,32 @@ impl<'a> Parser<'a> {
 
     // Parse a stack limit decl
     //
-    // stack-limit-decl ::= * StackLimit "=" GlobalValue(gv)
-    fn parse_stack_limit_decl(&mut self) -> ParseResult<GlobalValue> {
+    // stack-limit-decl ::= * StackLimit "=" GlobalValue(gv) [ "," "handler" "=" FuncRef(fn) ]
+    fn parse_stack_limit_decl(&mut self) -> ParseResult<StackLimit> {
         self.match_stack_limit()?;
         self.match_token(Token::Equal, "expected '=' in stack limit decl")?;
-        let limit = match self.token() {
-            Some(Token::GlobalValue(base_num)) => match GlobalValue::with_number(base_num) {
-                Some(gv) => gv,
-                None => return err!(self.loc, "invalid global value number for stack limit"),
-            },
-            _ => return err!(self.loc, "expected global value"),
+        let limit = self.match_gv("expected global value for stack limit")?;
+
+        let stack_limit = if self.optional(Token::Comma) {
+            match self.token() {
+                Some(Token::Identifier("handler")) => self.consume(),
+                _ => return err!(self.loc, "expected `handler` in stack limit decl"),
+            };
+            self.match_token(
+                Token::Equal,
+                "expected '=' after `handler` in stack limit decl",
+            )?;
+            let func = self.match_fn("expected function reference for stack limit handler")?;
+            StackLimit::Call { limit, func }
+        } else {
+            StackLimit::Trap { limit }
         };
-        self.consume();
 
         // Collect any trailing comments.
         self.token();
         self.claim_gathered_comments(AnyEntity::StackLimit);
 
-        Ok(limit)
+        Ok(stack_limit)
     }
 
     // Parse a function body, add contents to `ctx`.
@@ -3143,6 +3216,39 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "1: unknown calling convention: notacc"
+        );
+
+        // Effects.
+        for text in [
+            "() fast notrap",
+            "() fast nothrow",
+            "() fast reads(none)",
+            "() fast writes(region0, region2, other)",
+            "() fast notrap nothrow reads(all except other) writes(all except region1, other)",
+        ] {
+            assert_eq!(
+                Parser::new(text).parse_signature().unwrap().to_string(),
+                text
+            );
+        }
+        let sig = Parser::new("() reads(all) writes(region1)")
+            .parse_signature()
+            .unwrap();
+        assert!(sig.traps && sig.throws && sig.reads.is_all());
+        assert!(sig.writes.contains(Some(ir::AliasRegion::from_u32(1))));
+        assert_eq!(
+            Parser::new("() reads()")
+                .parse_signature()
+                .unwrap_err()
+                .to_string(),
+            "1: expected alias region or 'other'"
+        );
+        assert_eq!(
+            Parser::new("() writes(region0")
+                .parse_signature()
+                .unwrap_err()
+                .to_string(),
+            "1: expected ')' after alias region set"
         );
 
         // `void` is not recognized as a type by the lexer. It should not appear in files.

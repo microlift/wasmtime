@@ -1,12 +1,8 @@
-use test_programs::p3::wasi::http::types::{ErrorCode, Method, Scheme};
+use wasip3::http::types::{ErrorCode, Method, Scheme};
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        let addr = test_programs::p3::wasi::cli::environment::get_environment()
+fn main() {
+    wit_bindgen::block_on(async {
+        let addr = wasip3::cli::environment::get_environment()
             .into_iter()
             .find_map(|(k, v)| k.eq("HTTP_SERVER").then_some(v))
             .unwrap();
@@ -38,8 +34,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
             ),
             "unexpected error: {err:?}"
         );
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

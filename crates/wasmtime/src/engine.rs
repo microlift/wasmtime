@@ -5,7 +5,7 @@ pub use crate::runtime::code_memory::CustomCodeMemory;
 use crate::runtime::type_registry::TypeRegistry;
 #[cfg(feature = "runtime")]
 use crate::runtime::vm::{GcRuntime, ModuleRuntimeInfo};
-use crate::{Config, RRConfig};
+use crate::{Config, RrConfig};
 use alloc::sync::Arc;
 use core::ptr::NonNull;
 #[cfg(target_has_atomic = "64")]
@@ -289,25 +289,13 @@ impl Engine {
     /// Returns whether the engine is configured to support execution recording
     #[inline]
     pub fn is_recording(&self) -> bool {
-        match self.config().rr_config {
-            #[cfg(feature = "rr")]
-            RRConfig::Recording => true,
-            #[cfg(feature = "rr")]
-            RRConfig::Replaying => false,
-            RRConfig::None => false,
-        }
+        self.tunables().rr == Some(RrConfig::Recording)
     }
 
     /// Returns whether the engine is configured to support execution replaying
     #[inline]
     pub fn is_replaying(&self) -> bool {
-        match self.config().rr_config {
-            #[cfg(feature = "rr")]
-            RRConfig::Replaying => true,
-            #[cfg(feature = "rr")]
-            RRConfig::Recording => false,
-            RRConfig::None => false,
-        }
+        self.tunables().rr == Some(RrConfig::Replaying)
     }
 
     /// Detects whether the bytes provided are a precompiled object produced by
@@ -534,9 +522,11 @@ information about this check\
             | "tls_model" // wasmtime doesn't use tls right now
             | "opt_level" // opt level doesn't change semantics
             | "enable_alias_analysis" // alias analysis-based opts don't change semantics
+            | "enable_licm" // LICM doesn't change semantics
             | "probestack_size_log2" // probestack above asserted disabled
             | "regalloc" // shouldn't change semantics
             | "enable_incremental_compilation_cache_checks" // shouldn't change semantics
+            | "separate_constant_pool" // shouldn't change semantics
             | "enable_atomics" => return Ok(()),
 
             // Everything else is unknown and needs to be added somewhere to
@@ -620,6 +610,10 @@ information about this check\
             // is safe to enable it regardless of whether the host supports it
             // or not.
             "use_bti" => return Ok(()),
+            // `CSDB` is encoded in the hint space, so CPUs that don't
+            // implement it run it as a `NOP`, and it is safe to enable
+            // regardless of the host.
+            "use_csdb" => return Ok(()),
 
             // s390x features to detect
             "has_vxrs_ext2" => "vxrs_ext2",
@@ -638,16 +632,20 @@ information about this check\
             "has_avx2" => "avx2",
             "has_fma" => "fma",
             "has_avx_vnni" => "avxvnni",
+            "has_avx_vnni_int8" => "avxvnniint8",
             "has_bmi1" => "bmi1",
             "has_bmi2" => "bmi2",
             "has_avx512bitalg" => "avx512bitalg",
             "has_avx512dq" => "avx512dq",
             "has_avx512f" => "avx512f",
             "has_avx512vl" => "avx512vl",
+            "has_avx512bw" => "avx512bw",
             "has_avx512vbmi" => "avx512vbmi",
             "has_avx512vnni" => "avx512vnni",
             "has_lzcnt" => "lzcnt",
             "has_pclmulqdq" => "pclmulqdq",
+            "has_gfni" => "gfni",
+            "has_apx" => "apxf",
 
             // pulley features
             "big_endian" if cfg!(target_endian = "big") => return Ok(()),

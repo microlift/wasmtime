@@ -99,6 +99,7 @@ enum VmType {
         reason = "generated uniformly for all VM types via `for_each_vm_type!`"
     )]
     VMTransmitLocalState,
+    VMReplayControl,
 }
 
 /// A key that uniquely identifies an alias region across an entire compilation.
@@ -362,7 +363,7 @@ pub enum GcAccess {
 /// Alias region bookkeeping and load/store helper type.
 ///
 /// This is scoped to a single function: it hands out `ir::AliasRegion`s, which
-/// are indices into one function's `ir::AliasRegionSet`, so a given
+/// are indices into one function's `ir::AliasRegionTable`, so a given
 /// `AliasRegions` must not be reused across functions.
 pub struct AliasRegions<Offsets> {
     pointer_type: ir::Type,
@@ -381,7 +382,7 @@ impl<Offsets> AliasRegions<Offsets> {
 
     /// Make the alias region for a stack map.
     pub fn stack_map_region(
-        regions: &mut ir::AliasRegionSet,
+        regions: &mut ir::AliasRegionTable,
         _ty: ir::Type,
         slot: ir::StackSlot,
         _offset: u32,
@@ -404,7 +405,7 @@ impl<Offsets> AliasRegions<Offsets> {
     }
 
     /// Get or create the alias region for the given key.
-    fn insert_region(regions: &mut ir::AliasRegionSet, key: AliasRegionKey) -> ir::AliasRegion {
+    fn insert_region(regions: &mut ir::AliasRegionTable, key: AliasRegionKey) -> ir::AliasRegion {
         let user_id = key.into_raw();
         let region = regions.insert(ir::AliasRegionData {
             user_id,
@@ -674,6 +675,7 @@ macro_rules! define_vm_type_alias_region_helpers {
     (@field_ty $pt:expr, UnsafeCell < $inner:tt >) => {
         define_vm_type_alias_region_helpers!(@field_ty $pt, $inner)
     };
+    (@field_ty $pt:expr, UnsafeCell < Option < VmPtr < $g:ty >>>) => { $pt };
 
     // Classify a field type to its Cranelift `ir::Type`, given `$pt` (the
     // target pointer type as an `ir::Type`).
@@ -1679,19 +1681,6 @@ where
         self.vmstore_context_gc_heap_current_length_load(cursor.func)
             .emit(cursor, vmstore_ctx)
     }
-
-    /// Get the alias region for the `VMStoreContext::stack_chain` field.
-    ///
-    /// The `VMStackChain` is two pointers wide and is emitted by the stack
-    /// switching `VMStackChain` load/store helpers, which take a region
-    /// argument; this provides that region.
-    pub fn vmstore_context_stack_chain_region(
-        &mut self,
-        func: &mut ir::Function,
-    ) -> ir::AliasRegion {
-        let offset = self.offsets.get_ptr_size().vm_store_context().stack_chain();
-        self.vmstore_context_region(func, offset.into())
-    }
 }
 
 /// Component-specific methods.
@@ -1820,30 +1809,13 @@ impl<Offsets> AliasRegions<Offsets>
 where
     Offsets: GetPtrSize,
 {
-    /// Get the alias region for the `VMContRef::parent_chain` field.
-    ///
-    /// Like `VMStoreContext::stack_chain`, this field is a two-pointer-wide
-    /// `VMStackChain`, which is not yet defined by `for_each_vm_type!` and so
-    /// has no alias region of its own. Its bytes are therefore mapped to the
-    /// containing `VMContRef`'s regions, keyed by the field's offset within it.
-    pub fn vm_cont_ref_parent_chain_region(&mut self, func: &mut ir::Function) -> ir::AliasRegion {
-        let offset = self.offsets.get_ptr_size().vm_cont_ref().parent_chain();
-        self.region(
-            func,
-            AliasRegionKey::Vm {
-                ty: VmType::VMContRef,
-                offset: offset.into(),
-            },
-        )
-    }
-
     /// Get the alias region for the top-of-stack pointer at the start of the
     /// `VMContRef::stack` field.
     ///
     /// `VMContinuationStack` is a platform-specific struct private to the
     /// runtime, is not one of the types defined by `for_each_vm_type!`, and so
-    /// has no alias region of its own; as with `parent_chain` above, its bytes
-    /// are mapped to the containing `VMContRef`'s regions.
+    /// has no alias region of its own. Its bytes are mapped to the containing
+    /// `VMContRef`'s regions.
     pub fn vm_cont_ref_top_of_stack_region(&mut self, func: &mut ir::Function) -> ir::AliasRegion {
         let offset = self.offsets.get_ptr_size().vm_cont_ref().stack();
         self.region(

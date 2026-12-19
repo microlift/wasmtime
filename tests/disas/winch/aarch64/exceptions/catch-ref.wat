@@ -18,7 +18,7 @@
 ;;       str     x28, [sp, #-0x10]!
 ;;       mov     x28, sp
 ;;       ldur    x16, [x0, #8]
-;;       ldur    x16, [x16, #0x18]
+;;       ldur    x16, [x16, #0x10]
 ;;       mov     x17, #0
 ;;       movk    x17, #0x30
 ;;       add     x16, x16, x17
@@ -30,7 +30,7 @@
 ;;       stur    x0, [x28, #8]
 ;;       stur    x1, [x28]
 ;;       mov     x0, x9
-;;       bl      #0x484
+;;       bl      #0x4ac
 ;;       ├─╼ exception frame offset: SP = FP - 0x20
 ;;       ╰─╼ exception handler: tag=0, context at [SP+0x8], handler=0x158
 ;;   48: ldur    x9, [x28, #8]
@@ -57,8 +57,8 @@
 ;;       mov     sp, x28
 ;;       ldur    x9, [x28, #0xc]
 ;;       ldur    x1, [x9, #8]
-;;       ldur    x2, [x1, #0x28]
-;;       ldur    x1, [x1, #0x20]
+;;       ldur    x2, [x1, #0x20]
+;;       ldur    x1, [x1, #0x18]
 ;;       mov     x2, x1
 ;;       add     x2, x2, x0, uxtx
 ;;       ldur    w1, [x28]
@@ -101,7 +101,7 @@
 ;;       mov     sp, x28
 ;;       mov     x0, x9
 ;;       ldur    w1, [x28, #0xc]
-;;       bl      #0x4b4
+;;       bl      #0x4dc
 ;;       ├─╼ exception frame offset: SP = FP - 0x30
 ;;       ╰─╼ exception handler: tag=0, context at [SP+0x18], handler=0x158
 ;;  14c: add     x28, x28, #0x10
@@ -114,8 +114,8 @@
 ;;       mov     sp, x28
 ;;       ldur    x9, [x28, #8]
 ;;       ldur    x1, [x9, #8]
-;;       ldur    x2, [x1, #0x28]
-;;       ldur    x1, [x1, #0x20]
+;;       ldur    x2, [x1, #0x20]
+;;       ldur    x1, [x1, #0x18]
 ;;       mov     x16, x0
 ;;       add     x16, x16, #0x20
 ;;       cmp     x16, x2, uxtx
@@ -135,7 +135,7 @@
 ;;       mov     x0, x9
 ;;       ldur    w1, [x28]
 ;;       mov     x2, #0xffffffff
-;;       bl      #0x42c
+;;       bl      #0x454
 ;;  1cc: add     x28, x28, #4
 ;;       ╰─╼ stack_map: frame_size=48, frame_offsets=[4]
 ;;       mov     sp, x28
@@ -157,7 +157,7 @@
 ;;       mov     sp, x28
 ;;       mov     x0, x9
 ;;       ldur    w1, [x28, #4]
-;;       bl      #0x4b4
+;;       bl      #0x4dc
 ;;  220: add     x28, x28, #8
 ;;       ╰─╼ stack_map: frame_size=48, frame_offsets=[4]
 ;;       mov     sp, x28

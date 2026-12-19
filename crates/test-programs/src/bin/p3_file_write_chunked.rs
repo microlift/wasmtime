@@ -1,22 +1,7 @@
 use futures::join;
-use test_programs::p3::wasi::filesystem::types::{
-    Descriptor, DescriptorFlags, OpenFlags, PathFlags,
-};
-use test_programs::p3::{wasi, wit_stream};
+use wasip3::filesystem::types::{Descriptor, DescriptorFlags, OpenFlags, PathFlags};
+use wasip3::wit_stream;
 use wit_bindgen::StreamResult;
-
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        let preopens = wasi::filesystem::preopens::get_directories();
-        let (dir, _) = &preopens[0];
-        test_chunked_write(dir, "chunked_write.txt").await;
-        Ok(())
-    }
-}
 
 fn bytes(offset: &mut usize, len: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(len);
@@ -81,5 +66,11 @@ async fn test_chunked_write(dir: &Descriptor, filename: &str) {
 }
 
 fn main() {
-    unreachable!()
+    wit_bindgen::block_on(async {
+        let preopens = wasip3::filesystem::preopens::get_directories();
+        let (dir, _) = &preopens[0];
+        test_chunked_write(dir, "chunked_write.txt").await;
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }

@@ -205,3 +205,143 @@ fn tiny_wasm_stack_traps_on_entry(config: &mut Config) -> Result<()> {
     }
     Ok(())
 }
+
+// With signals-based traps disabled the stack-limit check happens before the
+// overflowing function has set up its frame. Test that the backtrace is still
+// correct: it contains all the frames that fit on the stack, the most recent of
+// which is the caller of the overflowing function.
+//
+// Other aspects of stack overflow without signals-based traps are tested in
+// `tests/misc_testsuite/stack-overflow-*.wast`.
+#[test]
+fn backtrace_without_signals_based_traps() -> Result<()> {
+    const STACK_SIZE: usize = 512 << 10;
+    const NUM_LIVE: usize = 4096;
+
+    // Keep many values live across the recursive call to get a big frame.
+    let calls = "(call $one) ".repeat(NUM_LIVE);
+    let adds = "i64.add ".repeat(NUM_LIVE);
+    let wat = format!(
+        r#"
+            (module
+                (func $one (result i64) (i64.const 1))
+                (func $big (export "big") (result i64)
+                    {calls}
+                    (call $big)
+                    {adds}))
+        "#
+    );
+
+    let mut config = Config::new();
+    config.signals_based_traps(false);
+    config.max_wasm_stack(STACK_SIZE);
+    let engine = Engine::new(&config)?;
+    let module = Module::new(&engine, &wat)?;
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let big = instance.get_typed_func::<(), i64>(&mut store, "big")?;
+
+    let err = big.call(&mut store, ()).unwrap_err();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::StackOverflow));
+
+    let frames = err.downcast_ref::<WasmBacktrace>().unwrap().frames();
+    let max_frames = STACK_SIZE / (NUM_LIVE * 8);
+    assert!(
+        frames.len() > 1 && frames.len() <= max_frames,
+        "unexpected backtrace length {}: {frames:?}",
+        frames.len()
+    );
+    for frame in frames {
+        assert_eq!(frame.func_name(), Some("big"));
+    }
+    Ok(())
+}
+
+// A synchronous host function may re-enter wasm on a different stack. This test
+// ensures that if the new stack is above the old one, the `max_wasm_stack`
+// limit is still enforced.
+#[wasmtime_test]
+fn reenter_on_higher_stack_gets_fresh_limit(config: &mut Config) -> Result<()> {
+    const MAX_WASM_STACK: usize = 128 << 10;
+    // Much larger than `MAX_WASM_STACK` so that if we reenter on the higher
+    // stack, but use the old limit, the bounded recursion below completes.
+    const THREAD_STACK: usize = 16 << 20;
+
+    config.max_wasm_stack(MAX_WASM_STACK);
+    let engine = Engine::new(config)?;
+    let module = Module::new(
+        &engine,
+        r#"
+            (module
+                (import "" "reenter" (func $reenter))
+                (global $depth (export "depth") (mut i32) (i32.const 0))
+                (func $recurse (export "recurse") (param i32)
+                    (global.set $depth (i32.add (global.get $depth) (i32.const 1)))
+                    (if (local.get 0)
+                        (then (call $recurse (i32.sub (local.get 0) (i32.const 1))))))
+                (func (export "main") call $reenter))
+        "#,
+    )?;
+
+    // Create two threads and determine which has the higher stack.
+    let pool = || {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(THREAD_STACK)
+            .build()
+    };
+    let (a, b) = (pool()?, pool()?);
+    let stack_addr = || {
+        let x = 0u8;
+        std::hint::black_box(&x) as *const u8 as usize
+    };
+    let (low, high) = if a.install(stack_addr) < b.install(stack_addr) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let high = std::sync::Arc::new(high);
+
+    // implement `reenter` to call `recurse` on the higher stack.
+    let mut linker = Linker::new(&engine);
+    let high2 = high.clone();
+    linker.func_wrap("", "reenter", move |mut caller: Caller<'_, u32>| {
+        let recurse = caller
+            .get_export("recurse")
+            .unwrap()
+            .into_func()
+            .unwrap()
+            .typed::<u32, ()>(&caller)
+            .unwrap();
+        let n = *caller.data();
+
+        // Re-enter on the higher stack: this must hit the stack limit.
+        let err = high2.install(|| recurse.call(&mut caller, n)).unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::StackOverflow));
+
+        // And back on this stack the original limit must still be in place.
+        let err = recurse.call(&mut caller, n).unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::StackOverflow));
+        Ok(())
+    })?;
+
+    let mut store = Store::new(&engine, 0u32);
+    let instance = linker.instantiate(&mut store, &module)?;
+    let recurse = instance.get_typed_func::<u32, ()>(&mut store, "recurse")?;
+    let main = instance.get_typed_func::<(), ()>(&mut store, "main")?;
+    let depth = instance.get_global(&mut store, "depth").unwrap();
+
+    // Measure how deep wasm can recurse with `MAX_WASM_STACK` on a fresh
+    // entry to the higher stack.
+    let err = high
+        .install(|| recurse.call(&mut store, u32::MAX))
+        .unwrap_err();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::StackOverflow));
+    let max_depth = depth.get(&mut store).unwrap_i32() as u32;
+
+    // Recurse a bit further than that, which should overflow with the correct
+    // limit but easily fit within `THREAD_STACK` with a stale limit.
+    *store.data_mut() = max_depth + max_depth / 4;
+    low.install(|| main.call(&mut store, ()))?;
+    Ok(())
+}

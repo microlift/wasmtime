@@ -1,0 +1,63 @@
+# pull_request_target runs this workflow from the default branch with a
+# write token, even for PRs from forks. That is safe only because this job
+# never checks out or runs code from the PR. Keep it that way.
+name: Approved Contributors
+on:
+  pull_request_target:
+    types: [opened, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  enforce:
+    # Skip comments that can't be /vouch commands without spending a runner.
+    if: >-
+      github.repository == 'bytecodealliance/wasmtime' && (
+        github.event_name == 'pull_request_target' ||
+        contains(github.event.comment.body, '/vouch')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@v3.4.0
+        with:
+          client-id: ${{ vars.APPROVED_CONTRIBUTORS_APP_ID }}
+          private-key: ${{ secrets.APPROVED_CONTRIBUTORS_APP_KEY }}
+          owner: bytecodealliance
+          repositories: contributor-permissions
+      - uses: bytecodealliance/approved-contributors@v0.6
+        with:
+          permissions-repo: bytecodealliance/contributor-permissions
+          allowlist-path: wasmtime-wasmtools-witbindgen-allowlist.txt
+          blocklist-path: wasmtime-wasmtools-witbindgen-blocklist.txt
+          permissions-token: ${{ steps.app-token.outputs.token }}
+          message: |
+            Thanks @{author} for your contribution to this repository, but
+            this automated bot is closing this PR.
+
+            Bytecode Alliance projects have been overwhelmed with drive-by
+            AI-generated PRs which are [extractive
+            contributions](https://github.com/bytecodealliance/governance/blob/main/AI_TOOL_POLICY.md#extractive-contributions),
+            and this bot is an attempt to push back. We now ask all new
+            contributors to please [open an issue on the Wasmtime repo
+            introducing
+            yourself](https://github.com/bytecodealliance/wasmtime/issues/new?template=contributor-introduction.md).
+
+            After a maintainer approves you as a contributor, you may re-open
+            any PRs closed by this bot.
+
+            For more information on our contributor approval process, see [the
+            contributing docs](https://docs.wasmtime.dev/contributing.html).
+
+            If you believe this PR was caught by this bot erroneously, please
+            open an issue saying so.
+          blocked-message: |
+            @{author} is not permitted to contribute to this project, so this
+            pull request has been closed automatically. For more information
+            see the Wasmtime [Contributing
+            docs](https://docs.wasmtime.dev/contributing.html).

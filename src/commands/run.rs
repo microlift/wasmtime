@@ -9,8 +9,6 @@ use crate::common::{Profile, RunCommon, RunTarget};
 use clap::Parser;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "debug")]
-use std::pin::Pin;
 use std::thread;
 use wasmtime::{
     Engine, Error, Func, Module, Result, Store, StoreLimits, Val, ValType, bail,
@@ -24,8 +22,6 @@ use wasmtime_wasi_config::{WasiConfig, WasiConfigVariables};
 use wasmtime_wasi_http::WasiHttpCtx;
 #[cfg(feature = "wasi-keyvalue")]
 use wasmtime_wasi_keyvalue::{WasiKeyValue, WasiKeyValueCtx, WasiKeyValueCtxBuilder};
-#[cfg(feature = "wasi-nn")]
-use wasmtime_wasi_nn::wit::WasiNnView;
 
 fn parse_preloads(s: &str) -> Result<(String, PathBuf)> {
     let parts: Vec<&str> = s.splitn(2, '=').collect();
@@ -36,7 +32,7 @@ fn parse_preloads(s: &str) -> Result<(String, PathBuf)> {
 }
 
 /// Runs a WebAssembly module
-#[derive(Parser)]
+#[derive(Parser, Default)]
 pub struct RunCommand {
     #[command(flatten)]
     #[expect(missing_docs, reason = "don't want to mess with clap doc-strings")]
@@ -86,6 +82,48 @@ pub struct RunCommand {
     pub module_and_args: Vec<OsString>,
 }
 
+/// How `wasmtime run` exits.
+enum Exit {
+    /// The program exited with this status through WASI.
+    Status(i32),
+    /// The program trapped: the error is printed, and the process exits as
+    /// with `abort`.
+    Trap,
+    /// Any other error, which `main` returns.
+    Error,
+}
+
+impl Exit {
+    fn of(store: &Store<Host>, e: &Error) -> Self {
+        if store.data().wasip1_ctx.is_some()
+            && let Some(exit) = e.downcast_ref::<wasmtime_wasi::I32Exit>()
+        {
+            Exit::Status(exit.0)
+        } else if e.is::<wasmtime::Trap>() {
+            Exit::Trap
+        } else {
+            Exit::Error
+        }
+    }
+
+    /// The process's exit code.
+    fn code(&self) -> i32 {
+        match self {
+            Exit::Status(code) => *code,
+            Exit::Trap => cfg_select! {
+                unix => {
+                    rustix::process::EXIT_SIGNALED_SIGABRT
+                }
+                windows => {
+                    // https://docs.microsoft.com/en-us/cpp/c-runtime-library/reference/abort?view=vs-2019
+                    3
+                }
+            },
+            Exit::Error => 1,
+        }
+    }
+}
+
 impl RunCommand {
     /// Split off a sub-command representing the invocation of a
     /// debugger component side-car to this execution.
@@ -97,6 +135,16 @@ impl RunCommand {
     /// debugging (e.g., implicitly set `-D guest-debug=y`).
     #[cfg(feature = "debug")]
     pub(crate) fn debugger_run(&mut self) -> Result<Option<RunCommand>> {
+        Self::debugger_for(&mut self.run.common, &self.run.gdbstub)
+    }
+
+    /// Like `debugger_run`, for the debuggee's `common` options and its
+    /// `gdbstub` option, which `wasmtime replay` shares.
+    #[cfg(feature = "debug")]
+    pub(crate) fn debugger_for(
+        common: &mut wasmtime_cli_flags::CommonOptions,
+        gdbstub: &crate::common::GdbstubOption,
+    ) -> Result<Option<RunCommand>> {
         fn set_implicit_option(
             place: &str,
             name: &str,
@@ -116,8 +164,8 @@ impl RunCommand {
         // When -g is specified, set up the debugger path and args from
         // the built-in gdbstub component.
         #[cfg(feature = "gdbstub")]
-        let override_bytes = if let Some(addr) = self.run.gdbstub.as_deref() {
-            if self.run.common.debug.debugger.is_some() {
+        let override_bytes = if let Some(addr) = gdbstub.addr.as_deref() {
+            if common.debug.debugger.is_some() {
                 bail!("-g/--gdb cannot be combined with -Ddebugger=");
             }
             // Accept either a bare port number or a full address:port.
@@ -129,33 +177,36 @@ impl RunCommand {
                     .with_context(|| format!("invalid gdbstub address: `{addr}`"))?;
                 addr.to_string()
             };
-            self.run.common.debug.debugger = Some("<built-in gdbstub>".into());
-            self.run.common.debug.arg.push(addr);
+            common.debug.debugger = Some("<built-in gdbstub>".into());
+            common.debug.arg.push(addr);
             Some(gdbstub_component_artifact::gdbstub()?)
         } else {
             None
         };
         #[cfg(not(feature = "gdbstub"))]
-        let override_bytes = None;
+        let override_bytes = {
+            let _ = gdbstub;
+            None
+        };
 
-        if let Some(debugger_component_path) = self.run.common.debug.debugger.as_ref() {
+        if let Some(debugger_component_path) = common.debug.debugger.as_ref() {
             set_implicit_option(
                 "debuggee",
                 "guest_debug",
-                &mut self.run.common.debug.guest_debug,
+                &mut common.debug.guest_debug,
                 true,
             )?;
             set_implicit_option(
                 "debuggee",
                 "epoch_interruption",
-                &mut self.run.common.wasm.epoch_interruption,
+                &mut common.wasm.epoch_interruption,
                 true,
             )?;
 
             let mut debugger_run = RunCommand::try_parse_from(
                 ["run".into(), debugger_component_path.into()]
                     .into_iter()
-                    .chain(self.run.common.debug.arg.iter().map(OsString::from)),
+                    .chain(common.debug.arg.iter().map(OsString::from)),
             )?;
             debugger_run.module_bytes = override_bytes;
 
@@ -180,19 +231,19 @@ impl RunCommand {
                 "debugger",
                 "inherit_stdin",
                 &mut debugger_run.run.common.wasi.inherit_stdin,
-                self.run.common.debug.inherit_stdin.unwrap_or(false),
+                common.debug.inherit_stdin.unwrap_or(false),
             )?;
             set_implicit_option(
                 "debugger",
                 "inherit_stdout",
                 &mut debugger_run.run.common.wasi.inherit_stdout,
-                self.run.common.debug.inherit_stdout.unwrap_or(false),
+                common.debug.inherit_stdout.unwrap_or(false),
             )?;
             set_implicit_option(
                 "debugger",
                 "inherit_stderr",
                 &mut debugger_run.run.common.wasi.inherit_stderr,
-                self.run.common.debug.inherit_stderr.unwrap_or(false),
+                common.debug.inherit_stderr.unwrap_or(false),
             )?;
             Ok(Some(debugger_run))
         } else {
@@ -244,6 +295,7 @@ impl RunCommand {
 
             #[cfg(feature = "debug")]
             let debug_run = self.debugger_run()?;
+            self.run.check_recording()?;
 
             let engine = self.new_engine()?;
             let main = self.run.load_module(
@@ -255,27 +307,6 @@ impl RunCommand {
 
             #[cfg(feature = "debug")]
             if let Some(mut debug_run) = debug_run {
-                let debug_engine = debug_run.new_engine()?;
-                let debug_main = debug_run.run.load_module(
-                    &debug_engine,
-                    debug_run.module_and_args[0].as_ref(),
-                    debug_run.module_bytes.as_ref().map(|v| &v[..]),
-                )?;
-                let (mut debug_store, debug_linker) =
-                    debug_run.new_store_and_linker(&debug_engine, &debug_main)?;
-
-                let debug_component = match debug_main {
-                    RunTarget::Core(_) => wasmtime::bail!(
-                        "Debugger component is a core module; only components are supported"
-                    ),
-                    RunTarget::Component(c) => c,
-                };
-                let mut debug_linker = match debug_linker {
-                    CliLinker::Core(_) => unreachable!(),
-                    CliLinker::Component(l) => l,
-                };
-                debug_run.add_debugger_api(&mut debug_linker)?;
-
                 // Pre-register the main module on the debuggee store
                 // so that `debug_all_modules()` returns it before any
                 // Wasm executes. This lets the debugger see modules
@@ -290,35 +321,27 @@ impl RunCommand {
                     }
                 }
 
-                debug_run
-                    .invoke_debugger(
-                        &mut debug_store,
-                        &debug_component,
-                        &mut debug_linker,
-                        store,
-                        move |store| {
-                            Box::pin(async move {
-                                let engine_clone = store.engine().clone();
-                                let cancel =
-                                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                                let cancel_clone = cancel.clone();
-                                let epoch_thread = thread::spawn(move || {
-                                    while !cancel_clone.load(std::sync::atomic::Ordering::Relaxed) {
-                                        thread::sleep(std::time::Duration::from_millis(1));
-                                        engine_clone.increment_epoch();
-                                    }
-                                });
-                                self.instantiate_and_run(&engine, &mut linker, &main, store)
-                                    .await?;
-                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                epoch_thread
-                                    .join()
-                                    .map_err(|_| wasmtime::Error::msg("epoch thread panicked"))?;
-                                Ok(())
-                            })
-                        },
-                    )
-                    .await?;
+                let debuggee = wasmtime_debugger::Debuggee::new(store, move |store| {
+                    Box::pin(async move {
+                        let engine_clone = store.engine().clone();
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let cancel_clone = cancel.clone();
+                        let epoch_thread = thread::spawn(move || {
+                            while !cancel_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                                thread::sleep(std::time::Duration::from_millis(1));
+                                engine_clone.increment_epoch();
+                            }
+                        });
+                        self.instantiate_and_run(&engine, &mut linker, &main, store)
+                            .await?;
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        epoch_thread
+                            .join()
+                            .map_err(|_| wasmtime::Error::msg("epoch thread panicked"))?;
+                        Ok(())
+                    })
+                });
+                debug_run.run_debugger(debuggee, None).await?;
                 return Ok(());
             }
 
@@ -387,7 +410,15 @@ impl RunCommand {
 
         let host = Host::default();
 
-        let mut store = Store::new(&engine, host);
+        let mut store = self.run.new_store(engine, host)?;
+
+        // The `run` subcommand of Wasmtime runs just a single component in its
+        // own process, so we're not worried about resource exhaustion here
+        // really. Increase the default maximum number of fibers to being
+        // limited by system resources instead of whatever `wasmtime`'s default
+        // is.
+        store.set_max_fibers(u32::MAX);
+
         self.populate_with_wasi(&mut linker, &mut store)?;
         self.run.configure_store(&mut store, |t| &mut t.limits)?;
 
@@ -409,7 +440,7 @@ impl RunCommand {
     /// profiling, and performs the execution. The resulting instance is
     /// returned.
     pub async fn instantiate_and_run(
-        &self,
+        &mut self,
         engine: &Engine,
         linker: &mut CliLinker,
         main: &RunTarget,
@@ -478,35 +509,38 @@ impl RunCommand {
         })
         .await;
 
-        // Load the main wasm module.
-        let instance = match result.unwrap_or_else(|elapsed| {
+        let result = result.unwrap_or_else(|elapsed| {
             Err(wasmtime::Error::from(wasmtime::Trap::Interrupt))
                 .with_context(|| format!("timed out after {elapsed}"))
-        }) {
+        });
+        if let Some(target) = self.run.record_target() {
+            // Compute the exit code to record, if any. We only record
+            // actions of the guest itself, not the CLI's mapping of
+            // guest actions to exit codes. So: WASI exits get
+            // recorded, but a trap or other error, which becomes an
+            // exit code from the original run process, is not
+            // recorded as a guest exit code.
+            let code = match &result {
+                Err(e) => match Exit::of(store, e) {
+                    Exit::Status(code) => Some(code),
+                    Exit::Trap | Exit::Error => None,
+                },
+                Ok(_) => None,
+            };
+            crate::rr::finish_recording(store, &target, code)?;
+        }
+
+        // Load the main wasm module.
+        let instance = match result {
             Ok(instance) => instance,
-            Err(e) => {
-                // Exit the process if Wasmtime understands the error;
-                // otherwise, fall back on Rust's default error printing/return
-                // code.
-                if store.data().wasip1_ctx.is_some() {
-                    if let Some(exit) = e.downcast_ref::<wasmtime_wasi::I32Exit>() {
-                        std::process::exit(exit.0);
-                    }
-                }
-                if e.is::<wasmtime::Trap>() {
+            Err(e) => match Exit::of(store, &e) {
+                Exit::Status(code) => std::process::exit(code),
+                exit @ Exit::Trap => {
                     eprintln!("Error: {e:?}");
-                    cfg_select! {
-                        unix => {
-                            std::process::exit(rustix::process::EXIT_SIGNALED_SIGABRT);
-                        }
-                        windows => {
-                            // https://docs.microsoft.com/en-us/cpp/c-runtime-library/reference/abort?view=vs-2019
-                            std::process::exit(3);
-                        }
-                    }
+                    std::process::exit(exit.code());
                 }
-                return Err(e);
-            }
+                Exit::Error => return Err(e),
+            },
         };
 
         Ok(instance)
@@ -717,7 +751,20 @@ impl RunCommand {
         let finish_epoch_handler =
             self.setup_epoch_handler(store, main_target, profiled_modules)?;
 
-        let result = match linker {
+        let result = self.run_main_target(store, linker, main_target).await;
+
+        finish_epoch_handler(store);
+
+        result
+    }
+
+    async fn run_main_target(
+        &self,
+        store: &mut Store<Host>,
+        linker: &mut CliLinker,
+        main_target: &RunTarget,
+    ) -> Result<CliInstance> {
+        match linker {
             CliLinker::Core(linker) => {
                 let module = main_target.unwrap_core();
                 let instance = linker
@@ -767,10 +814,7 @@ impl RunCommand {
                     .map(CliInstance::Component)
                     .map_err(|e| self.handle_core_dump(&mut *store, e))
             }
-        };
-        finish_epoch_handler(store);
-
-        result
+        }
     }
 
     #[cfg(feature = "component-model")]
@@ -893,28 +937,40 @@ impl RunCommand {
         }
     }
 
-    /// Invoke a debugger component with a debuggee.
+    /// Runs this command, a debugger component, against `debuggee`.
     ///
-    /// The debugger runs in `store` (using run's `Host`), while the
-    /// debuggee wraps an arbitrary store type `T` and body closure.
+    /// The debugger runs in its own store (using run's `Host`), while the
+    /// debuggee wraps an arbitrary store type `T`. `output` handles the output
+    /// of a replay (see `wasmtime_debugger::add_debuggee`).
     #[cfg(feature = "debug")]
-    pub(crate) async fn invoke_debugger<
-        T: Send + 'static,
-        F: FnOnce(&mut Store<T>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>
-            + Send
-            + 'static,
-    >(
-        &self,
-        store: &mut Store<Host>,
-        component: &wasmtime::component::Component,
-        linker: &mut wasmtime::component::Linker<Host>,
-        debuggee_host: Store<T>,
-        body: F,
+    pub(crate) async fn run_debugger<T: Send + 'static>(
+        &mut self,
+        debuggee: wasmtime_debugger::Debuggee<T>,
+        output: Option<wasmtime_debugger::OutputHandler>,
     ) -> Result<()> {
-        let instance = linker.instantiate_async(&mut *store, component).await?;
-        let command = wasmtime_debugger::DebuggerComponent::new(&mut *store, &instance)?;
-        let debuggee = wasmtime_debugger::Debuggee::new(debuggee_host, body);
-        let debuggee = wasmtime_debugger::add_debuggee(store.data_mut().ctx().table, debuggee)?;
+        let engine = self.new_engine()?;
+        let main = self.run.load_module(
+            &engine,
+            self.module_and_args[0].as_ref(),
+            self.module_bytes.as_ref().map(|v| &v[..]),
+        )?;
+        let (mut store, linker) = self.new_store_and_linker(&engine, &main)?;
+        let component = match main {
+            RunTarget::Core(_) => wasmtime::bail!(
+                "Debugger component is a core module; only components are supported"
+            ),
+            RunTarget::Component(c) => c,
+        };
+        let mut linker = match linker {
+            CliLinker::Core(_) => unreachable!(),
+            CliLinker::Component(l) => l,
+        };
+        self.add_debugger_api(&mut linker)?;
+
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        let command = wasmtime_debugger::DebuggerComponent::new(&mut store, &instance)?;
+        let debuggee =
+            wasmtime_debugger::add_debuggee(store.data_mut().ctx().table, debuggee, output)?;
         {
             // Manually construct a borrow -- wasmtime-wit-bindgen
             // generates code that consumes the `Resource<T>` for
@@ -924,7 +980,7 @@ impl RunCommand {
             let args = self.compute_argv()?;
             command
                 .bytecodealliance_wasmtime_debugger()
-                .call_debug(&mut *store, borrowed, &args)
+                .call_debug(&mut store, borrowed, &args)
                 .await?;
         }
         let mut debuggee = store.data_mut().ctx().table.delete(debuggee)?;
@@ -1116,14 +1172,15 @@ impl RunCommand {
             Some(path) => path,
             None => return err,
         };
-        if !err.is::<wasmtime::Trap>() {
+        let Some(core_dump) = err.downcast_ref::<wasmtime::WasmCoreDump>() else {
             return err;
-        }
+        };
         let source_name = self.module_and_args[0]
             .to_str()
             .unwrap_or_else(|| "unknown");
 
-        if let Err(coredump_err) = super::write_core_dump(store, &err, &source_name, coredump_path)
+        if let Err(coredump_err) =
+            super::write_core_dump(store, core_dump, &source_name, coredump_path)
         {
             eprintln!("warning: coredump failed to generate: {coredump_err}");
             err
@@ -1174,33 +1231,14 @@ impl RunCommand {
         }
 
         if self.run.common.wasi.nn == Some(true) {
-            #[cfg(not(feature = "wasi-nn"))]
-            {
-                bail!("Cannot enable wasi-nn when the binary is not compiled with this feature.");
-            }
-            #[cfg(all(feature = "wasi-nn", feature = "component-model"))]
-            {
-                let (backends, registry) = self.collect_preloaded_nn_graphs()?;
-                match linker {
-                    CliLinker::Core(linker) => {
-                        wasmtime_wasi_nn::witx::add_to_linker(linker, |host| {
-                            host.wasi_nn_witx.as_mut().unwrap()
-                        })?;
-                        store.data_mut().wasi_nn_witx =
-                            Some(wasmtime_wasi_nn::witx::WasiNnCtx::new(backends, registry));
-                    }
-                    #[cfg(feature = "component-model")]
-                    CliLinker::Component(linker) => {
-                        wasmtime_wasi_nn::wit::add_to_linker(linker, |h: &mut Host| {
-                            let ctx = h.wasip1_ctx.as_mut().expect("wasi is not configured");
-                            let nn_ctx = h.wasi_nn_wit.as_mut().unwrap();
-                            WasiNnView::new(ctx.ctx().table, nn_ctx)
-                        })?;
-                        store.data_mut().wasi_nn_wit =
-                            Some(wasmtime_wasi_nn::wit::WasiNnCtx::new(backends, registry));
-                    }
-                }
-            }
+            bail!(
+                "\
+Support for wasmtime-wasi-nn has been removed from this CLI and \
+maintained in a separate https://github.com/bytecodealliance/wasmtime-wasi-nn \
+repository and for more information see \
+https://github.com/bytecodealliance/wasmtime/issues/14937\
+"
+            );
         }
 
         if self.run.common.wasi.config == Some(true) {
@@ -1358,22 +1396,13 @@ impl RunCommand {
         self.run
             .configure_wasip2(&mut builder, self.run.common.wasm.timeout.is_none())?;
         store.data_mut().wasip1_ctx = Some(builder.build_p1());
+        self.run.record_wasi_output(
+            store,
+            |host| host.wasip1_ctx().ctx().ctx,
+            self.run.common.wasi.inherit_stdout.unwrap_or(true),
+            self.run.common.wasi.inherit_stderr.unwrap_or(true),
+        )?;
         Ok(())
-    }
-
-    #[cfg(feature = "wasi-nn")]
-    fn collect_preloaded_nn_graphs(
-        &self,
-    ) -> Result<(Vec<wasmtime_wasi_nn::Backend>, wasmtime_wasi_nn::Registry)> {
-        let graphs = self
-            .run
-            .common
-            .wasi
-            .nn_graph
-            .iter()
-            .map(|g| (g.format.clone(), g.dir.clone()))
-            .collect::<Vec<_>>();
-        wasmtime_wasi_nn::preload(&graphs)
     }
 }
 
@@ -1392,11 +1421,6 @@ pub struct Host {
     // crate. This has both `wasmtime_wasi::WasiCtx` as well as a
     // `ResourceTable` internally to be used.
     wasip1_ctx: Option<wasmtime_wasi::p1::WasiP1Ctx>,
-
-    #[cfg(feature = "wasi-nn")]
-    wasi_nn_wit: Option<wasmtime_wasi_nn::wit::WasiNnCtx>,
-    #[cfg(feature = "wasi-nn")]
-    wasi_nn_witx: Option<wasmtime_wasi_nn::witx::WasiNnCtx>,
 
     #[cfg(feature = "wasi-http")]
     wasi_http: Option<WasiHttpCtx>,

@@ -11,7 +11,7 @@ use crate::{
     AsContext, AsContextMut, EqRef, GcHeapOutOfMemory, GcRefImpl, GcRootIndex, HeapType,
     OwnedRooted, RefType, Rooted, StructType, Val, ValRaw, ValType, WasmTy, bail_bug,
     prelude::*,
-    store::{AutoAssertNoGc, StoreContextMut, StoreOpaque, StoreResourceLimiter},
+    store::{AutoAssertNoGc, StoreContext, StoreOpaque, StoreResourceLimiter},
 };
 use alloc::sync::Arc;
 use core::mem::{self, MaybeUninit};
@@ -46,7 +46,7 @@ use wasmtime_environ::{GcStructLayout, VMGcKind, VMSharedTypeIndex};
 /// )?;
 ///
 /// // Create an allocator for the struct type.
-/// let allocator = StructRefPre::new(&mut store, struct_ty);
+/// let allocator = StructRefPre::new(&mut store, struct_ty)?;
 ///
 /// {
 ///     let mut scope = RootScope::new(&mut store);
@@ -71,18 +71,24 @@ impl StructRefPre {
     /// Create a new `StructRefPre` that is associated with the given store
     /// and type.
     ///
+    /// # Errors
+    ///
+    /// This function will return an [`OutOfMemory`](crate::OutOfMemory) error
+    /// when memory allocation fails. See the `OutOfMemory` type's
+    /// documentation for details on Wasmtime's out-of-memory handling.
+    ///
     /// # Panics
     ///
     /// Panics if `ty` was not created with the same
     /// [`Engine`](crate::Engine) as `store`.
-    pub fn new(mut store: impl AsContextMut, ty: StructType) -> Self {
-        Self::_new(store.as_context_mut().0, ty)
+    pub fn new(mut store: impl AsContextMut, ty: StructType) -> Result<Self> {
+        Ok(Self::_new(store.as_context_mut().0, ty)?)
     }
 
-    pub(crate) fn _new(store: &mut StoreOpaque, ty: StructType) -> Self {
-        store.insert_gc_host_alloc_type(ty.registered_type().clone());
+    pub(crate) fn _new(store: &mut StoreOpaque, ty: StructType) -> Result<Self, OutOfMemory> {
+        store.insert_gc_host_alloc_type(ty.registered_type().clone())?;
         let store_id = store.id();
-        StructRefPre { store_id, ty }
+        Ok(StructRefPre { store_id, ty })
     }
 
     pub(crate) fn layout(&self) -> &GcStructLayout {
@@ -135,7 +141,7 @@ impl StructRefPre {
 /// )?;
 ///
 /// // Create an allocator for the struct type.
-/// let allocator = StructRefPre::new(&mut store, struct_ty);
+/// let allocator = StructRefPre::new(&mut store, struct_ty)?;
 ///
 /// {
 ///     let mut scope = RootScope::new(&mut store);
@@ -221,6 +227,10 @@ impl StructRef {
     /// If the given `fields` values' types do not match the field types of the
     /// `allocator`'s struct type, an error is returned.
     ///
+    /// If the `fields` values holds a GC reference that is not rooted, an error is
+    /// returned, since allocating may collect garbage; see
+    /// [`Val::ensure_rooted`].
+    ///
     /// If the allocation cannot be satisfied because the GC heap is currently
     /// out of memory, then a [`GcHeapOutOfMemory<()>`][crate::GcHeapOutOfMemory]
     /// error is returned. The allocation might succeed on a second attempt if
@@ -266,6 +276,10 @@ impl StructRef {
     /// If the given `fields` values' types do not match the field types of the
     /// `allocator`'s struct type, an error is returned.
     ///
+    /// If the `fields` values holds a GC reference that is not rooted, an error is
+    /// returned, since allocating may collect garbage; see
+    /// [`Val::ensure_rooted`].
+    ///
     /// If the allocation cannot be satisfied because the GC heap is currently
     /// out of memory, then a [`GcHeapOutOfMemory<()>`][crate::GcHeapOutOfMemory]
     /// error is returned. The allocation might succeed on a second attempt if
@@ -292,6 +306,8 @@ impl StructRef {
         fields: &[Val],
         asyncness: Asyncness,
     ) -> Result<Rooted<StructRef>> {
+        // The trace does not represent the host's allocation of GC objects.
+        store.rr.reject("host allocation of GC objects")?;
         Self::type_check_fields(store, allocator, fields)?;
         store
             .retry_after_gc_async(limiter, (), asyncness, |store, ()| {
@@ -317,6 +333,8 @@ impl StructRef {
                 val.comes_from_same_store(store),
                 "field value comes from the wrong store",
             );
+            // Allocation may collect garbage, so the values must be rooted.
+            val.validate_rooted().context("unrooted field value")?;
             let ty = ty.element_type().unpack();
             val.ensure_matches_ty(store, ty)
                 .context("field type mismatch")?;
@@ -353,6 +371,12 @@ impl StructRef {
         // uninitialized fields as a GC reference.
         let mut store = AutoAssertNoGc::new(store);
         match (|| {
+            // Do all fallible preparation of the field values, such as
+            // interning `funcref`s, before writing any fields, so that we
+            // never fail with only some of them written.
+            for val in fields {
+                VMGcRef::prepare_to_initialize_val(&mut store, val)?;
+            }
             for (index, (ty, val)) in allocator.ty.fields().zip(fields).enumerate() {
                 structref.initialize_field(
                     &mut store,
@@ -364,7 +388,7 @@ impl StructRef {
             }
             Ok(())
         })() {
-            Ok(()) => Ok(Rooted::new(&mut store, structref.into())),
+            Ok(()) => Ok(Rooted::new(&mut store, structref.into())?),
             Err(e) => {
                 store
                     .require_gc_store_mut()?
@@ -439,6 +463,12 @@ impl StructRef {
     /// Note that `i8` and `i16` field values are zero-extended into
     /// `Val::I32(_)`s.
     ///
+    /// GC references are returned as unrooted references
+    /// ([`MaybeRooted::Unrooted`](crate::MaybeRooted::Unrooted)), valid until
+    /// the store's GC heap next changes; root them with
+    /// [`Val::ensure_rooted`] or [`Val::ensure_all_rooted`] to keep them for
+    /// longer.
+    ///
     /// # Errors
     ///
     /// Return an error if this reference has been unrooted.
@@ -448,19 +478,18 @@ impl StructRef {
     /// Panics if this reference is associated with a different store.
     pub fn fields<'a, T: 'static>(
         &'a self,
-        store: impl Into<StoreContextMut<'a, T>>,
+        store: impl Into<StoreContext<'a, T>>,
     ) -> Result<impl ExactSizeIterator<Item = Val> + 'a> {
         self._fields(store.into().0)
     }
 
     pub(crate) fn _fields<'a>(
         &'a self,
-        store: &'a mut StoreOpaque,
+        store: &'a StoreOpaque,
     ) -> Result<impl ExactSizeIterator<Item = Val> + 'a> {
         assert!(self.comes_from_same_store(store));
-        let store = AutoAssertNoGc::new(store);
 
-        let gc_ref = self.inner.try_gc_ref(&store)?;
+        let gc_ref = self.inner.try_gc_ref(store)?;
         let header = store.require_gc_store()?.header(gc_ref)?;
         debug_assert!(header.matches_kind(VMGcKind::StructRef));
 
@@ -481,14 +510,14 @@ impl StructRef {
             len,
         });
 
-        struct Fields<'a, 'b> {
+        struct Fields<'a> {
             structref: &'a StructRef,
-            store: AutoAssertNoGc<'b>,
+            store: &'a StoreOpaque,
             index: usize,
             len: usize,
         }
 
-        impl Iterator for Fields<'_, '_> {
+        impl Iterator for Fields<'_> {
             type Item = Val;
 
             #[inline]
@@ -499,7 +528,7 @@ impl StructRef {
                     return None;
                 }
                 self.index += 1;
-                self.structref._field(&mut self.store, i).ok()
+                self.structref._field(self.store, i).ok()
             }
 
             #[inline]
@@ -509,7 +538,7 @@ impl StructRef {
             }
         }
 
-        impl ExactSizeIterator for Fields<'_, '_> {
+        impl ExactSizeIterator for Fields<'_> {
             #[inline]
             fn len(&self) -> usize {
                 self.len - self.index
@@ -517,20 +546,20 @@ impl StructRef {
         }
     }
 
-    fn header<'a>(&self, store: &'a AutoAssertNoGc<'_>) -> Result<&'a VMGcHeader> {
+    fn header<'a>(&self, store: &'a StoreOpaque) -> Result<&'a VMGcHeader> {
         assert!(self.comes_from_same_store(&store));
         let gc_ref = self.inner.try_gc_ref(store)?;
         Ok(store.require_gc_store()?.header(gc_ref)?)
     }
 
-    fn structref<'a>(&self, store: &'a AutoAssertNoGc<'_>) -> Result<&'a VMStructRef> {
+    fn structref<'a>(&self, store: &'a StoreOpaque) -> Result<&'a VMStructRef> {
         assert!(self.comes_from_same_store(&store));
         let gc_ref = self.inner.try_gc_ref(store)?;
         debug_assert!(self.header(store)?.matches_kind(VMGcKind::StructRef));
         Ok(gc_ref.as_structref_unchecked())
     }
 
-    fn layout(&self, store: &AutoAssertNoGc<'_>) -> Result<Arc<GcStructLayout>> {
+    fn layout(&self, store: &StoreOpaque) -> Result<Arc<GcStructLayout>> {
         assert!(self.comes_from_same_store(&store));
         let type_index = self.type_index(store)?;
         super::gc_struct_layout(store.engine(), type_index)
@@ -552,6 +581,12 @@ impl StructRef {
     /// Note that `i8` and `i16` field values are zero-extended into
     /// `Val::I32(_)`s.
     ///
+    /// GC references are returned as unrooted references
+    /// ([`MaybeRooted::Unrooted`](crate::MaybeRooted::Unrooted)), valid until
+    /// the store's GC heap next changes; root them with
+    /// [`Val::ensure_rooted`] or [`Val::ensure_all_rooted`] to keep them for
+    /// longer.
+    ///
     /// # Errors
     ///
     /// Returns an `Err(_)` if the index is out of bounds or this reference has
@@ -560,14 +595,13 @@ impl StructRef {
     /// # Panics
     ///
     /// Panics if this reference is associated with a different store.
-    pub fn field(&self, mut store: impl AsContextMut, index: usize) -> Result<Val> {
-        let mut store = AutoAssertNoGc::new(store.as_context_mut().0);
-        self._field(&mut store, index)
+    pub fn field(&self, store: impl AsContext, index: usize) -> Result<Val> {
+        self._field(store.as_context().0, index)
     }
 
-    pub(crate) fn _field(&self, store: &mut AutoAssertNoGc<'_>, index: usize) -> Result<Val> {
+    pub(crate) fn _field(&self, store: &StoreOpaque, index: usize) -> Result<Val> {
         assert!(self.comes_from_same_store(store));
-        let structref = self.structref(store)?.unchecked_copy();
+        let structref = self.structref(store)?;
         let field_ty = self.field_ty(store, index)?;
         let layout = self.layout(store)?;
         structref.read_field(store, &layout, field_ty.element_type(), index)
@@ -602,7 +636,12 @@ impl StructRef {
         index: usize,
         value: Val,
     ) -> Result<()> {
+        // The trace does not represent the host's writes to GC objects.
+        store.rr.reject("host mutation of GC objects")?;
         assert!(self.comes_from_same_store(store));
+        value
+            .validate_rooted()
+            .with_context(|| format!("cannot set field {index}: unrooted value"))?;
         let mut store = AutoAssertNoGc::new(store);
 
         let field_ty = self.field_ty(&store, index)?;
@@ -639,8 +678,8 @@ impl StructRef {
     pub(crate) fn from_cloned_gc_ref(
         store: &mut AutoAssertNoGc<'_>,
         gc_ref: VMGcRef,
-    ) -> Rooted<Self> {
-        debug_assert!(gc_ref.is_structref(&*store.unwrap_gc_store().gc_heap));
+    ) -> Result<Rooted<Self>, OutOfMemory> {
+        debug_assert!(gc_ref.is_structref(&**store.unwrap_gc_store().gc_heap.get()));
         Rooted::new(store, gc_ref)
     }
 }
@@ -691,7 +730,7 @@ unsafe impl WasmTy for Rooted<StructRef> {
         self.wasm_ty_store(store, ptr, ValRaw::anyref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         Self::wasm_ty_load(store, ptr.get_anyref(), StructRef::from_cloned_gc_ref)
     }
 }
@@ -735,7 +774,7 @@ unsafe impl WasmTy for Option<Rooted<StructRef>> {
         <Rooted<StructRef>>::wasm_ty_option_store(self, store, ptr, ValRaw::anyref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         <Rooted<StructRef>>::wasm_ty_option_load(
             store,
             ptr.get_anyref(),
@@ -790,7 +829,7 @@ unsafe impl WasmTy for OwnedRooted<StructRef> {
         self.wasm_ty_store(store, ptr, ValRaw::anyref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         Self::wasm_ty_load(store, ptr.get_anyref(), StructRef::from_cloned_gc_ref)
     }
 }
@@ -837,7 +876,7 @@ unsafe impl WasmTy for Option<OwnedRooted<StructRef>> {
         <OwnedRooted<StructRef>>::wasm_ty_option_store(self, store, ptr, ValRaw::anyref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         <OwnedRooted<StructRef>>::wasm_ty_option_load(
             store,
             ptr.get_anyref(),

@@ -1,12 +1,8 @@
 use futures::join;
-use test_programs::p3::wasi::http::client;
-use test_programs::p3::wasi::http::types::{ErrorCode, Headers, Method, Request, Scheme, Trailers};
-use test_programs::p3::{wit_future, wit_stream};
+use wasip3::http::client;
+use wasip3::http::types::{ErrorCode, Headers, Method, Request, Scheme, Trailers};
+use wasip3::{wit_future, wit_stream};
 use wit_bindgen::{FutureReader, FutureWriter, StreamReader, StreamWriter};
-
-struct Component;
-
-test_programs::p3::export!(Component);
 
 fn make_request() -> (
     Request,
@@ -38,7 +34,7 @@ fn make_request_with_contents(
     request
         .set_scheme(Some(&Scheme::Http))
         .expect("setting scheme");
-    let addr = test_programs::p3::wasi::cli::environment::get_environment()
+    let addr = wasip3::cli::environment::get_environment()
         .into_iter()
         .find_map(|(k, v)| k.eq("HTTP_SERVER").then_some(v))
         .unwrap();
@@ -52,8 +48,8 @@ fn make_request_with_contents(
     (request, trailers_tx, transmit)
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         println!("writing enough");
         {
             let (request, mut contents_tx, trailers_tx, transmit) = make_request();
@@ -115,8 +111,10 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
                 async { client::send(request).await },
                 async { transmit.await },
                 async {
-                    let remaining = contents_tx.write_all(b"more than 11 bytes".to_vec()).await;
-                    assert_eq!(String::from_utf8_lossy(&remaining), "more than 11 bytes");
+                    // The host may accept the write before it finds that the
+                    // contents are too long, so the error is reported on
+                    // `transmit` rather than here
+                    _ = contents_tx.write_all(b"more than 11 bytes".to_vec()).await;
                     _ = trailers_tx.write(Ok(None)).await;
                 },
             );
@@ -161,18 +159,14 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
                 "unexpected handle result: {handle:#?}"
             );
             // With no contents stream the body ends before reaching the
-            // declared length, so the host aborts the request body write.
+            // declared length, which the host reports like a short stream.
             let err = transmit.expect_err("request transmission should have failed");
             assert!(
-                matches!(
-                    err,
-                    ErrorCode::HttpProtocolError | ErrorCode::HttpRequestBodySize(Some(0))
-                ),
+                matches!(err, ErrorCode::HttpRequestBodySize(Some(0))),
                 "unexpected error: {err:#?}"
             );
         }
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

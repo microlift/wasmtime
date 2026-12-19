@@ -2,6 +2,7 @@ pub(crate) mod component_sync_call;
 mod gc;
 pub(crate) mod stack_switching;
 
+use self::gc::Initialized;
 use crate::alias_region::{AliasRegions, GcAccess};
 use crate::compiler::Compiler;
 use crate::translate::{
@@ -206,7 +207,7 @@ pub struct FuncEnvironment<'module_environment> {
     fact_sync_call_slot: Option<ir::StackSlot>,
 
     /// Caches of signatures for builtin functions.
-    builtin_functions: BuiltinFunctions,
+    pub(crate) builtin_functions: BuiltinFunctions,
 
     /// Offsets to struct fields accessed by JIT code.
     pub(crate) offsets: VMOffsets<u8>,
@@ -233,15 +234,6 @@ pub struct FuncEnvironment<'module_environment> {
     epoch_ptr_var: cranelift_frontend::Variable,
 
     fuel_consumed: i64,
-
-    /// A stack limit for when signals-based traps are disabled.
-    ///
-    /// Typically this resides in the `stack_limit` value of `ir::Function` but
-    /// that requires signal handlers on the host and when that's disabled this
-    /// is here with an explicit check instead. Note that the explicit check is
-    /// always present even if this is a "leaf" function, as we have to call
-    /// into the host to trap when signal handlers are disabled.
-    pub(crate) stack_limit_at_function_entry: Option<VmctxLoadChain>,
 
     /// Function-local support for translating stack-switching operations.
     stack_switching: StackSwitchingSupport,
@@ -271,6 +263,11 @@ pub struct FuncEnvironment<'module_environment> {
     /// Present only when this module is being compiled as part of a component.
     pub(crate) component_regions:
         Option<AliasRegions<wasmtime_environ::component::VMComponentOffsets<u8>>>,
+
+    /// If > 0, then GC cannot happen in this block of code. If this blocks
+    /// a GC then `gc_deferred` should be set.
+    gc_forbidden: u32,
+    gc_deferred: bool,
 }
 
 impl<'module_environment> FuncEnvironment<'module_environment> {
@@ -336,8 +333,6 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
 
             translation,
 
-            stack_limit_at_function_entry: None,
-
             stack_switching: StackSwitchingSupport::default(),
 
             state_slot: None,
@@ -348,6 +343,8 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             func_body_offset,
 
             alias_regions: AliasRegions::new(offsets),
+            gc_forbidden: 0,
+            gc_deferred: false,
         }
     }
 
@@ -796,6 +793,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
     fn fuel_check(&mut self, builder: &mut FunctionBuilder) {
         self.fuel_increment_var(builder);
         let out_of_gas_block = builder.create_block();
+        builder.set_cold_block(out_of_gas_block);
         let continuation_block = builder.create_block();
 
         // Note that our fuel is encoded as adding positive values to a
@@ -1573,6 +1571,21 @@ impl TranslateTrap<VMOffsets<u8>> for FuncEnvironment<'_> {
     fn debug_tags(&self, srcloc: ir::SourceLoc) -> Vec<ir::DebugTag> {
         FuncEnvironment::debug_tags(self, srcloc)
     }
+
+    // During replay, a trap is a debug event, at which the activation stops in
+    // the trampoline of `rr_raise_event` before the trap is raised.
+    fn before_raise(&mut self, builder: &mut FunctionBuilder<'_>) {
+        if self.tunables.rr != Some(wasmtime_environ::RrConfig::Replaying)
+            || !self.tunables.debug_guest
+        {
+            return;
+        }
+        let debug_tags = self.debug_tags(builder.srcloc());
+        let event = self.builtin_funcref(builder, BuiltinFunctionIndex::rr_raise_event());
+        let vmctx = self.vmctx_val(&mut builder.cursor());
+        let inst = builder.ins().call(event, &[vmctx]);
+        builder.func.debug_tags.set(inst, debug_tags);
+    }
 }
 
 /// A place at which a call to a builtin function can be inserted:
@@ -1838,6 +1851,12 @@ impl FuncEnvironment<'_> {
             _ => unreachable!("unexpected store size {size}"),
         };
 
+        // Fold buffered fuel into `fuel_var` before branching so that both
+        // the hit and not-hit paths account for it; see `fuel_sync_around`.
+        if self.tunables.consume_fuel {
+            self.fuel_increment_var(builder);
+        }
+
         let hit = builder.create_block();
         let done = builder.create_block();
         builder.ins().brif(watched, hit, &[], done, &[]);
@@ -1852,7 +1871,9 @@ impl FuncEnvironment<'_> {
         let addr = builder.ins().iadd_imm_s(index, offset.cast_signed());
         let len = builder.ins().iconst(I32, i64::from(size));
         let watch = self.builtin_functions.memory_watch_store(builder.func);
-        self.call_builtin(builder, watch, &[vmctx, memory, addr, len, lo, hi]);
+        self.fuel_sync_around(builder, |this, builder| {
+            this.call_builtin(builder, watch, &[vmctx, memory, addr, len, lo, hi]);
+        });
         builder.ins().jump(done, &[]);
         builder.switch_to_block(done);
         builder.seal_block(done);
@@ -1911,7 +1932,28 @@ impl FuncEnvironment<'_> {
         let dst = Self::to_u64(builder, dst);
         let len = Self::to_u64(builder, len);
         let watch = self.builtin_functions.memory_watch_range(builder.func);
-        self.call_builtin(builder, watch, &[vmctx, memory, dst, len]);
+        self.fuel_sync_around(builder, |this, builder| {
+            this.call_builtin(builder, watch, &[vmctx, memory, dst, len]);
+        });
+    }
+
+    /// Emits `f`, which calls a builtin that may invoke the debug handler,
+    /// with the locally cached fuel synchronized with the store around it:
+    /// the handler may observe or modify the store's fuel (e.g. with
+    /// `Store::set_fuel`).
+    fn fuel_sync_around(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        f: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>),
+    ) {
+        if self.tunables.consume_fuel {
+            self.fuel_increment_var(builder);
+            self.fuel_save_from_var(builder);
+        }
+        f(self, builder);
+        if self.tunables.consume_fuel {
+            self.fuel_load_into_var(builder);
+        }
     }
 
     fn to_u64(builder: &mut FunctionBuilder<'_>, value: ir::Value) -> ir::Value {
@@ -3102,7 +3144,7 @@ impl FuncEnvironment<'_> {
             builder,
             CheckedEntity::Table {
                 table: table_index,
-                initialized: false,
+                initialized: Initialized::No,
             },
             result_idx,
             init_value,
@@ -3168,7 +3210,7 @@ impl FuncEnvironment<'_> {
     ) -> WasmResult<()> {
         let table_data = self.get_or_create_table(builder.func, table_index);
         let (dst, flags) = table_data.prepare_table_addr(self, builder, index, table_index);
-        self.emit_table_set(builder, table_index, dst, flags, value, true)
+        self.emit_table_set(builder, table_index, dst, flags, value, Initialized::Yes)
     }
 
     /// Helper to store `value` into the table address at `addr` using `flags`.
@@ -3182,32 +3224,21 @@ impl FuncEnvironment<'_> {
         addr: ir::Value,
         flags: ir::MemFlagsData,
         value: ir::Value,
-        initialized: bool,
+        initialized: Initialized,
     ) -> WasmResult<()> {
         let table = self.module.tables[table_index];
         match table.ref_type.heap_type.top() {
             // GC-managed types.
             WasmHeapTopType::Any | WasmHeapTopType::Extern | WasmHeapTopType::Exn => {
-                let mut gc = gc::gc_compiler(self)?;
-                if initialized {
-                    gc.translate_write_gc_reference(
-                        self,
-                        builder,
-                        table.ref_type,
-                        addr,
-                        value,
-                        flags,
-                    )
-                } else {
-                    gc.translate_init_gc_reference(
-                        self,
-                        builder,
-                        table.ref_type,
-                        addr,
-                        value,
-                        flags,
-                    )
-                }
+                gc::gc_compiler(self)?.translate_write_gc_reference(
+                    self,
+                    builder,
+                    table.ref_type,
+                    addr,
+                    value,
+                    flags,
+                    initialized,
+                )
             }
 
             // Function types.
@@ -3266,7 +3297,7 @@ impl FuncEnvironment<'_> {
             builder,
             CheckedEntity::Table {
                 table: table_index,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             dst,
             val,
@@ -3506,12 +3537,12 @@ impl FuncEnvironment<'_> {
             CheckedEntity::Array {
                 ty: dst_ty,
                 array: dst_array,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             CheckedEntity::Array {
                 ty: src_ty,
                 array: src_array,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             dst_index,
             src_index,
@@ -3541,7 +3572,7 @@ impl FuncEnvironment<'_> {
             CheckedEntity::Array {
                 ty,
                 array,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             index,
             value,
@@ -3573,7 +3604,7 @@ impl FuncEnvironment<'_> {
             CheckedEntity::Array {
                 array,
                 ty,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             CheckedEntity::Data {
                 segment: data_index,
@@ -3608,7 +3639,7 @@ impl FuncEnvironment<'_> {
             CheckedEntity::Array {
                 array,
                 ty,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             CheckedEntity::Elem(self.translation.passive_elem_map[elem_index]),
             dst_index,
@@ -3852,7 +3883,7 @@ impl FuncEnvironment<'_> {
         global_index: GlobalIndex,
         val: ir::Value,
     ) -> WasmResult<()> {
-        self.emit_global_set(builder, global_index, val, true)
+        self.emit_global_set(builder, global_index, val, Initialized::Yes)
     }
 
     /// Helper to translate the `global.set` instruction.
@@ -3865,7 +3896,7 @@ impl FuncEnvironment<'_> {
         builder: &mut FunctionBuilder<'_>,
         global_index: GlobalIndex,
         val: ir::Value,
-        initialized: bool,
+        initialized: Initialized,
     ) -> WasmResult<()> {
         debug_assert!(
             self.get_const_value_for_global(global_index).is_none(),
@@ -3883,12 +3914,15 @@ impl FuncEnvironment<'_> {
             let src = builder.ins().iadd(base, offset);
             let region = self.global_alias_region(builder.func, global_index);
             let flags = ir::MemFlagsData::trusted().with_alias_region(Some(region));
-            let mut gc = gc::gc_compiler(self)?;
-            if initialized {
-                gc.translate_write_gc_reference(self, builder, ty, src, val, flags)?;
-            } else {
-                gc.translate_init_gc_reference(self, builder, ty, src, val, flags)?;
-            }
+            gc::gc_compiler(self)?.translate_write_gc_reference(
+                self,
+                builder,
+                ty,
+                src,
+                val,
+                flags,
+                initialized,
+            )?;
         } else {
             let ty = super::value_type(self.isa, wasm_ty);
             let mut flags = ir::MemFlagsData::trusted();
@@ -4238,6 +4272,17 @@ impl FuncEnvironment<'_> {
         // The bound is empirical: measured on aarch64, inline is ~1.7-2.7x faster
         // than the libcall through 128 bytes and ties by 256 (cost grows with the
         // length, since every chunk is loaded before any is stored).
+        //
+        // Spectre safety: this path uses the constant `bytes` rather than the
+        // speculation-guarded `len`, which is fine because `dst` and `src` are
+        // themselves guarded (see `BulkOp::MemoryCopy`). The inline expansion
+        // is not a libcall: it is a fixed set of loads and stores at constant
+        // offsets in `[0, bytes)` from `src`/`dst`, with no data-dependent
+        // direction or tail-first access as in a host `memmove`. So past a
+        // mispredicted bounds check, every access is within
+        // `INLINE_COPY_MAX_BYTES` of a null base, which is never mapped.
+        // Constant lengths above this bound take the libcall below with the
+        // guarded `len`, like dynamic lengths.
         const INLINE_COPY_MAX_BYTES: u64 = 128;
         if let BulkOp::MemoryCopy {
             dst,
@@ -4297,12 +4342,16 @@ impl FuncEnvironment<'_> {
         let idx_type = entity.index_type(self);
 
         // Bounds check `dst+len` and convert it to a raw heap address.
-        let raw_dst_addr = self.translate_entity_bounds_check(builder, entity, dst, len)?;
+        let EntityBoundsCheck {
+            addr: raw_dst_addr,
+            spectre_oob,
+        } = self.translate_entity_bounds_check(builder, entity, dst, len)?;
 
         // Fit the `len` value to `pointer_type`. Note that at this point it's
         // guaranteed inbounds so there's no loss in precision.
         let len_ptr =
             self.unchecked_cast_wasm_addr_to_native_addr(&mut builder.cursor(), len, idx_type);
+        let len_ptr = Self::spectre_guard_len(builder, len_ptr, &[spectre_oob]);
 
         match entity {
             CheckedEntity::Memory(_) => self.raw_bulk_memory_operation(
@@ -4375,13 +4424,20 @@ impl FuncEnvironment<'_> {
 
         // Funcref values are intern'd when stored on the GC heap, and the
         // interning can be an expensive operation. Do it once up-front instead
-        // of each iteration in this case.
+        // of each iteration in this case. Note that when initializing a new
+        // array, the caller already did this, with `gc::prepare_init_value`,
+        // before allocating the array.
         let (is_pre_interned_funcref, value) = match (entity, elem_ty) {
-            (CheckedEntity::Array { .. }, WasmStorageType::Val(WasmValType::Ref(r)))
-                if r.heap_type.top() == WasmHeapTopType::Func =>
-            {
-                (true, gc::intern_func_ref(self, builder, r, value)?)
-            }
+            (
+                CheckedEntity::Array { initialized, .. },
+                WasmStorageType::Val(WasmValType::Ref(r)),
+            ) if r.heap_type.top() == WasmHeapTopType::Func => match initialized {
+                Initialized::Yes => (true, gc::intern_func_ref(self, builder, r, value)?),
+                Initialized::No => {
+                    assert_eq!(builder.func.dfg.value_type(value), I32);
+                    (true, value)
+                }
+            },
             _ => (false, value),
         };
 
@@ -4457,10 +4513,16 @@ impl FuncEnvironment<'_> {
                         elem_addr,
                         0,
                     );
-                } else if initialized {
-                    gc::write_field_at_addr(self, builder, elem_ty, elem_addr, access, value)?
                 } else {
-                    gc::init_field_at_addr(self, builder, elem_ty, elem_addr, access, value)?
+                    gc::write_field_at_addr(
+                        self,
+                        builder,
+                        elem_ty,
+                        elem_addr,
+                        access,
+                        value,
+                        initialized,
+                    )?
                 }
             }
             _ => unreachable!(),
@@ -4656,13 +4718,21 @@ impl FuncEnvironment<'_> {
 
         // Perform a bounds check for the src/dst entities and compute the raw
         // heap addresses at the same time.
-        let dst_raw_addr = self.translate_entity_bounds_check(builder, dst_entity, dst, dst_len)?;
-        let src_raw_addr = self.translate_entity_bounds_check(builder, src_entity, src, src_len)?;
+        let EntityBoundsCheck {
+            addr: dst_raw_addr,
+            spectre_oob: dst_spectre_oob,
+        } = self.translate_entity_bounds_check(builder, dst_entity, dst, dst_len)?;
+        let EntityBoundsCheck {
+            addr: src_raw_addr,
+            spectre_oob: src_spectre_oob,
+        } = self.translate_entity_bounds_check(builder, src_entity, src, src_len)?;
 
         // Fit the `len` value to `pointer_type`. Note that at this point it's
         // guaranteed inbounds so there's no loss in precision.
         let len_ptr =
             self.unchecked_cast_wasm_addr_to_native_addr(&mut builder.cursor(), len, len_idx_ty);
+        let len_ptr =
+            Self::spectre_guard_len(builder, len_ptr, &[dst_spectre_oob, src_spectre_oob]);
 
         // A constant wasm length lets a small copy be expanded inline. Capture it
         // straight from wasm here (a count of entity elements; for memories an
@@ -4715,17 +4785,43 @@ impl FuncEnvironment<'_> {
         }
     }
 
+    /// Speculation-hardens a bulk operation's length, `len`, by replacing it
+    /// with zero if any of the `spectre_oob` conditions, as returned by
+    /// `translate_entity_bounds_check`, is set.
+    ///
+    /// The bounds checks themselves are conditional branches, so on a
+    /// mispredicted branch a bulk operation may otherwise be executed with an
+    /// out-of-bounds length. While the addresses passed to the operation are
+    /// guarded themselves (see `translate_entity_bounds_check`), a null
+    /// address with an arbitrary length still describes an arbitrary range of
+    /// memory, for example for a backwards `memmove` which starts at the end.
+    fn spectre_guard_len(
+        builder: &mut FunctionBuilder<'_>,
+        mut len: ir::Value,
+        spectre_oob: &[Option<ir::Value>],
+    ) -> ir::Value {
+        for oob in spectre_oob.iter().copied().flatten() {
+            let ty = builder.func.dfg.value_type(len);
+            let zero = builder.ins().iconst(ty, 0);
+            len = builder.ins().select_spectre_guard(oob, zero, len);
+        }
+        len
+    }
+
     /// Performs a bounds check and raises a trap if `idx+len` is out-of-bounds
     /// for `len`.
     ///
-    /// Returns the raw host-native address of `idx+len`.
+    /// Returns the raw host-native address of `idx`, along with the
+    /// out-of-bounds condition to use for speculation hardening of anything
+    /// else derived from `idx` and `len`, if spectre mitigations are enabled
+    /// for `entity`. See `EntityBoundsCheck` for more information.
     fn translate_entity_bounds_check(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
         entity: impl Into<CheckedEntity>,
         idx: ir::Value,
         len: ir::Value,
-    ) -> WasmResult<ir::Value> {
+    ) -> WasmResult<EntityBoundsCheck> {
         let entity = entity.into();
         let pointer_type = self.pointer_type();
         let idx_type = entity.index_type(self);
@@ -4803,10 +4899,34 @@ impl FuncEnvironment<'_> {
         // This is the actual bounds check that verifies that this operation is
         // in-bounds. Once control flow gets past here we know that nothing can
         // overflow and everything is in-bounds.
-        let inbounds = builder
+        let oob = builder
             .ins()
             .icmp(IntCC::UnsignedGreaterThan, end64, entity_size64);
-        self.trapnz(builder, inbounds, trap_code);
+        self.trapnz(builder, oob, trap_code);
+
+        // The traps above are conditional branches which, if mispredicted, let
+        // the operation speculatively proceed with out-of-bounds operands.
+        // Like accesses to single elements of linear memories and tables (see
+        // `bounds_checks.rs` and `TableData::prepare_table_addr`), guard
+        // against that by computing the out-of-bounds condition as a value
+        // and using it below to force the returned address to null. Callers
+        // use the same condition to guard the length of the operation.
+        //
+        // For 64-bit indices the `idx + len` addition above may have
+        // speculatively wrapped around past its overflow trap, in which case
+        // `end64` may look in-bounds. That's detected by the wrapped sum being
+        // less than one of its operands.
+        let spectre_oob = if entity.spectre_mitigations_enabled(self) {
+            Some(match idx_type {
+                IndexType::I32 => oob,
+                IndexType::I64 => {
+                    let overflow = builder.ins().icmp(IntCC::UnsignedLessThan, end64, idx);
+                    builder.ins().bor(oob, overflow)
+                }
+            })
+        } else {
+            None
+        };
 
         // Compute the actual raw heap address to return
         let base = match entity {
@@ -4875,7 +4995,12 @@ impl FuncEnvironment<'_> {
                 builder.ins().imul_imm_s(idx, i64::from(elem_size))
             }
         };
-        Ok(builder.ins().iadd(base, byte_offset))
+        let mut addr = builder.ins().iadd(base, byte_offset);
+        if let Some(oob) = spectre_oob {
+            let null = builder.ins().iconst(pointer_type, 0);
+            addr = builder.ins().select_spectre_guard(oob, null, addr);
+        }
+        Ok(EntityBoundsCheck { addr, spectre_oob })
     }
 
     fn load_runtime_data_length(
@@ -4930,11 +5055,11 @@ impl FuncEnvironment<'_> {
             builder,
             CheckedEntity::Table {
                 table: dst_table_index,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             CheckedEntity::Table {
                 table: src_table_index,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             dst,
             src,
@@ -5060,10 +5185,23 @@ impl FuncEnvironment<'_> {
             );
         }
 
+        // When copying into a freshly-allocated GC object nothing may collect
+        // garbage (or yield, or unwind) until the object is fully initialized,
+        // as otherwise the collector would see the object's uninitialized
+        // contents. Collecting garbage is therefore forbidden in the GC
+        // compiler used for read barriers in the loop below until after the
+        // loop.
+        //
+        // Today this is only `array.new_elem` with an element segment of GC
+        // references.
+        let guard = self.block_gc(builder, dst_entity.forbids_gc_in_op());
+        let this = &mut *guard.env;
+        let builder = &mut *guard.builder;
+
         // For other copies, this is a per-element loop. Use the helper to
         // setup the general structure, and then the per-element closures is
         // used to dispatch `other` further.
-        self.translate_per_element_copy(
+        this.translate_per_element_copy(
             builder,
             dst_entity,
             src_entity,
@@ -5079,13 +5217,13 @@ impl FuncEnvironment<'_> {
                     // `translate_table_get` which are a bit tricky with
                     // funcrefs.
                     CheckedEntity::Table { table, initialized } => {
-                        assert!(initialized);
+                        assert_eq!(initialized, Initialized::Yes);
                         this.translate_table_get(builder, table, src_index)?
                     }
                     CheckedEntity::Array {
                         initialized, ty, ..
                     } => {
-                        assert!(initialized);
+                        assert_eq!(initialized, Initialized::Yes);
                         let read_ty = src_entity.storage_type(this);
                         gc::read_field_at_addr(
                             this,
@@ -5137,11 +5275,15 @@ impl FuncEnvironment<'_> {
                         initialized, ty, ..
                     } => {
                         let access = GcAccess::ArrayElements { ty };
-                        if initialized {
-                            gc::write_field_at_addr(this, builder, write_ty, dst, access, val)?
-                        } else {
-                            gc::init_field_at_addr(this, builder, write_ty, dst, access, val)?
-                        }
+                        gc::write_field_at_addr(
+                            this,
+                            builder,
+                            write_ty,
+                            dst,
+                            access,
+                            val,
+                            initialized,
+                        )?
                     }
                     CheckedEntity::Memory(_)
                     | CheckedEntity::Data { .. }
@@ -5150,9 +5292,7 @@ impl FuncEnvironment<'_> {
                 }
                 Ok(())
             },
-        )?;
-
-        Ok(())
+        )
     }
 
     /// If `value` is an `iconst`, return its immediate as a `u64`.
@@ -5188,9 +5328,9 @@ impl FuncEnvironment<'_> {
         src_region: ir::AliasRegion,
         dst_region: ir::AliasRegion,
     ) {
-        // `trusted()` (notrap + aligned) is sound: the range is already
-        // bounds-checked, and each load feeds only its paired store, so the
-        // backend selects unaligned moves regardless of the `aligned` flag.
+        // These accesses are `notrap` because the range is already
+        // bounds-checked, but they are deliberately not `aligned`.
+        //
         // Endianness is pinned to `Little` because Pulley's `v128` load/store
         // only encode the little-endian variant, and matching load/store
         // endianness preserves the destination bytes either way.
@@ -5200,10 +5340,12 @@ impl FuncEnvironment<'_> {
         // the entity's other (region-tagged) accesses; otherwise a region-less
         // load here could be forwarded a stale value across an intervening
         // region-tagged store to the same address.
-        let load_flags = ir::MemFlagsData::trusted()
+        let load_flags = ir::MemFlagsData::new()
+            .with_notrap()
             .with_endianness(Endianness::Little)
             .with_alias_region(Some(src_region));
-        let store_flags = ir::MemFlagsData::trusted()
+        let store_flags = ir::MemFlagsData::new()
+            .with_notrap()
             .with_endianness(Endianness::Little)
             .with_alias_region(Some(dst_region));
         const WIDTHS: &[(u64, ir::Type)] = &[
@@ -5516,7 +5658,7 @@ impl FuncEnvironment<'_> {
             builder,
             CheckedEntity::Table {
                 table: table_index,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             CheckedEntity::Elem(self.translation.passive_elem_map[ElemIndex::from_u32(seg_index)]),
             dst,
@@ -5739,16 +5881,11 @@ impl FuncEnvironment<'_> {
             // `fuel_before_op` so that the fuel visible at the breakpoint
             // accounts for all operators prior to (but not including) this
             // one.
-            if self.tunables.consume_fuel {
-                self.fuel_increment_var(builder);
-                self.fuel_save_from_var(builder);
-            }
             let builtin = self.builtin_functions.patchable_breakpoint(builder.func);
             let vmctx = self.vmctx_val(&mut builder.cursor());
-            self.call_builtin(builder, builtin, &[vmctx]);
-            if self.tunables.consume_fuel {
-                self.fuel_load_into_var(builder);
-            }
+            self.fuel_sync_around(builder, |this, builder| {
+                this.call_builtin(builder, builtin, &[vmctx]);
+            });
         }
         if self.tunables.consume_fuel {
             self.fuel_before_op(op, builder, self.is_reachable());
@@ -5789,16 +5926,6 @@ impl FuncEnvironment<'_> {
     }
 
     pub fn before_translate_function(&mut self, builder: &mut FunctionBuilder) -> WasmResult<()> {
-        // If an explicit stack limit is requested, emit one here at the start
-        // of the function.
-        if let Some(limit) = self.stack_limit_at_function_entry.take() {
-            let vmctx = self.vmctx_val(&mut builder.cursor());
-            let limit = limit.emit(&mut builder.cursor(), vmctx);
-            let sp = builder.ins().get_stack_pointer(self.pointer_type());
-            let overflow = builder.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
-            self.conditionally_trap(builder, overflow, ir::TrapCode::STACK_OVERFLOW);
-        }
-
         self.update_state_slot_vmctx(builder);
 
         // Additionally we initialize `fuel_var` if it will get used.
@@ -6529,7 +6656,7 @@ impl FuncEnvironment<'_> {
     ) -> WasmResult<()> {
         let index = self.module.global_index(global);
         let val = self.translate_const_expr(builder, expr)?;
-        self.emit_global_set(builder, index, val, false)
+        self.emit_global_set(builder, index, val, Initialized::No)
     }
 
     /// Initializes all passive element segments for a module.
@@ -6555,6 +6682,12 @@ impl FuncEnvironment<'_> {
         match exprs {
             TableSegmentElements::Functions(indices) => {
                 for (i, func) in indices.iter().enumerate() {
+                    // Be sure to consume at least some fuel proportional to the
+                    // size of this segment since this otherwise has no fuel
+                    // accounting.
+                    self.fuel_consumed += self.tunables.operator_cost.cost(&Operator::RefFunc {
+                        function_index: func.as_u32(),
+                    });
                     let func = self.translate_ref_func(builder.cursor(), *func)?;
                     let flags = self.element_segment_memflags(builder.func);
                     builder.ins().store(
@@ -6575,8 +6708,15 @@ impl FuncEnvironment<'_> {
                     let flags = self.element_segment_memflags(builder.func);
                     match ty.heap_type.top() {
                         WasmHeapTopType::Extern | WasmHeapTopType::Any | WasmHeapTopType::Exn => {
-                            gc::gc_compiler(self)?
-                                .translate_init_gc_reference(self, builder, *ty, dst, val, flags)?;
+                            gc::gc_compiler(self)?.translate_write_gc_reference(
+                                self,
+                                builder,
+                                *ty,
+                                dst,
+                                val,
+                                flags,
+                                Initialized::No,
+                            )?;
                         }
                         WasmHeapTopType::Func | WasmHeapTopType::Cont => {
                             builder.ins().store(
@@ -6623,7 +6763,7 @@ impl FuncEnvironment<'_> {
             builder,
             CheckedEntity::Table {
                 table,
-                initialized: false,
+                initialized: Initialized::No,
             },
             dst,
             val,
@@ -6654,7 +6794,7 @@ impl FuncEnvironment<'_> {
             builder,
             CheckedEntity::Table {
                 table: segment.table_index,
-                initialized: true,
+                initialized: Initialized::Yes,
             },
             offset,
             segment_len,
@@ -6684,7 +6824,7 @@ impl FuncEnvironment<'_> {
                     builder,
                     CheckedEntity::Table {
                         table: segment.table_index,
-                        initialized: true,
+                        initialized: Initialized::Yes,
                     },
                     CheckedEntity::Elem(Some(passive_index)),
                     offset,
@@ -6707,6 +6847,12 @@ impl FuncEnvironment<'_> {
         match elements {
             TableSegmentElements::Functions(indices) => {
                 for (i, func) in indices.iter().enumerate() {
+                    // Be sure to consume at least some fuel proportional to the
+                    // size of this segment since this otherwise has no fuel
+                    // accounting.
+                    self.fuel_consumed += self.tunables.operator_cost.cost(&Operator::RefFunc {
+                        function_index: func.as_u32(),
+                    });
                     let func = self.translate_ref_func(builder.cursor(), *func)?;
                     let index = builder.ins().iadd_imm_s(offset, i64::try_from(i).unwrap());
                     self.translate_table_set(builder, segment.table_index, func, index)?;
@@ -6731,6 +6877,11 @@ impl FuncEnvironment<'_> {
         offset: &MemorySegmentOffset,
         data: RuntimeDataIndex,
     ) -> WasmResult<()> {
+        // Memory segment initialization can have a bit of control flow below,
+        // so make sure that any pending fuel isn't lost and is flushed out in
+        // counters before the control-flow takes effect.
+        self.fuel_flush_consumed(builder);
+
         let mut end = None;
         let offset = match offset {
             // This is a bit subtle, but the goal here is to make a dynamic
@@ -6963,6 +7114,14 @@ enum BulkOp {
     /// statically-known byte length (from a constant wasm length); the inline
     /// fast path in `raw_bulk_memory_operation` uses it to expand small copies.
     ///
+    /// When Spectre mitigations are enabled, `dst`, `src` and `len` must also
+    /// be speculation-guarded, i.e. derived from the `addr` and `spectre_oob`
+    /// of `translate_entity_bounds_check`, so that they are null (addresses)
+    /// or zero (length) past a mispredicted bounds check. `const_len` is not
+    /// guarded; the inline fast path relies solely on the guarded `dst` and
+    /// `src` for safety, which suffices because it only accesses a small,
+    /// constant range from each.
+    ///
     /// `src_entity`/`dst_entity` are the source and destination entities,
     /// carried so that the inline fast path can tag its loads/stores with each
     /// entity's alias region (the per-memory or GC-heap region); otherwise a
@@ -7007,7 +7166,7 @@ enum CheckedEntity {
         /// The index of the table that's being accessed.
         table: TableIndex,
         /// Whether or not this table has been initialized yet.
-        initialized: bool,
+        initialized: Initialized,
     },
     /// A WebAssembly data segment loaded in chunks of `element_size` bytes.
     ///
@@ -7038,9 +7197,31 @@ enum CheckedEntity {
         /// The `(ref array)` value.
         array: ir::Value,
         /// Whether or not this array is initialized already. For example this
-        /// is `false` during `array.new_*` instructions.
-        initialized: bool,
+        /// is `Initialized::No` during `array.new_*` instructions.
+        initialized: Initialized,
     },
+}
+
+/// The result of `FuncEnvironment::translate_entity_bounds_check`.
+#[derive(Copy, Clone)]
+struct EntityBoundsCheck {
+    /// The raw host-native address of the first element of the checked range.
+    ///
+    /// If Spectre mitigations are enabled for the entity then this is
+    /// null during speculative execution past a mispredicted, failing
+    /// bounds check.
+    addr: ir::Value,
+
+    /// If Spectre mitigations are enabled for the entity, then a
+    /// value which is nonzero if and only if the checked range is out
+    /// of bounds.
+    ///
+    /// Architecturally this is always zero, since the bounds check
+    /// traps otherwise. It is intended for use with
+    /// `select_spectre_guard` to harden other values derived from the
+    /// checked range, such as the length of a bulk operation, against
+    /// speculative execution.
+    spectre_oob: Option<ir::Value>,
 }
 
 impl From<MemoryIndex> for CheckedEntity {
@@ -7114,6 +7295,27 @@ impl CheckedEntity {
         }
     }
 
+    /// Returns whether bounds checks of bulk operations on this entity should
+    /// be hardened against speculative execution.
+    fn spectre_mitigations_enabled(&self, env: &FuncEnvironment<'_>) -> bool {
+        // Pulley has no lowering of `select_spectre_guard`, and
+        // Wasmtime already forces the Spectre settings off for Pulley
+        // since it never uses signals-based traps, but be explicit
+        // here.
+        if env.is_pulley() {
+            return false;
+        }
+        match self {
+            CheckedEntity::Memory(_)
+            | CheckedEntity::Data { .. }
+            | CheckedEntity::RuntimeData(_)
+            | CheckedEntity::Array { .. } => env.heap_access_spectre_mitigation(),
+            CheckedEntity::Table { .. } | CheckedEntity::Elem(_) => {
+                env.isa.flags().enable_table_access_spectre_mitigation()
+            }
+        }
+    }
+
     /// Returns whether it's safe to use `memset` on this entity for candidate
     /// bit patterns.
     fn allows_memset(&self, env: &FuncEnvironment) -> bool {
@@ -7134,6 +7336,25 @@ impl CheckedEntity {
             // Tables that are lazily initialized can't be memset because the
             // initialized bit needs to be set when storing values.
             CheckedEntity::Table { .. } => false,
+        }
+    }
+
+    /// Returns whether this entity forbids a GC to happen while some sort of
+    /// bulk operation is handled.
+    ///
+    /// The main property to test for here is uninitialized values. GC can't see
+    /// partially-initialized values, so GC is forbidden when the destination of
+    /// an operation is uninitialized.
+    fn forbids_gc_in_op(&self) -> bool {
+        match *self {
+            CheckedEntity::Memory(_)
+            | CheckedEntity::Data { .. }
+            | CheckedEntity::RuntimeData(_)
+            | CheckedEntity::Elem(_) => false,
+
+            CheckedEntity::Table { initialized, .. } | CheckedEntity::Array { initialized, .. } => {
+                initialized == Initialized::No
+            }
         }
     }
 }

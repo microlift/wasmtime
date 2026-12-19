@@ -119,6 +119,8 @@ impl<'a> Arbitrary<'a> for CodegenSettings {
                     std:"bmi1" => clif:"has_bmi1",
                     std:"bmi2" => clif:"has_bmi2",
                     std:"lzcnt" => clif:"has_lzcnt",
+                    std:"gfni" => clif:"has_gfni",
+                    std:"avxvnniint8" => clif:"has_avx_vnni_int8",
 
                     // not a lot of cpus support avx512 so these are weighted
                     // to get enabled much less frequently.
@@ -126,6 +128,7 @@ impl<'a> Arbitrary<'a> for CodegenSettings {
                     std:"avx512dq" => clif:"has_avx512dq" ratio: 1 in 1000,
                     std:"avx512f" => clif:"has_avx512f" ratio: 1 in 1000,
                     std:"avx512vl" => clif:"has_avx512vl" ratio: 1 in 1000,
+                    std:"avx512bw" => clif:"has_avx512bw" ratio: 1 in 1000,
                     std:"avx512vbmi" => clif:"has_avx512vbmi" ratio: 1 in 1000,
                 },
                 "aarch64" => {

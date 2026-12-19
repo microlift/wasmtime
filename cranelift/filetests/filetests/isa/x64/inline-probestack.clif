@@ -16,15 +16,14 @@ block0:
 }
 
 ; VCode:
-;   pushq %rbp
-;   movq %rsp, %rbp
-;   subq $0x800, %rsp
+;   push rbp
+;   mov rbp, rsp
+;   sub rsp, 0x800
 ; block0:
-;   leaq <offset:1>+(%rsp), %rax
-;   addq $0x800, %rsp
-;   movq %rbp, %rsp
-;   popq %rbp
-;   retq
+;   lea rax, ptr [rsp+<offset:1>]
+;   mov rsp, rbp
+;   pop rbp
+;   ret
 ;
 ; Disassembled:
 ; block0: ; offset 0x0
@@ -33,7 +32,6 @@ block0:
 ;   subq $0x800, %rsp
 ; block1: ; offset 0xb
 ;   leaq (%rsp), %rax
-;   addq $0x800, %rsp
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq
@@ -47,22 +45,21 @@ block0:
 }
 
 ; VCode:
-;   pushq %rbp
-;   movq %rsp, %rbp
-;   subq $0x1000, %rsp
-;   movl $0x0, (%rsp)
-;   subq $0x1000, %rsp
-;   movl $0x0, (%rsp)
-;   subq $0x1000, %rsp
-;   movl $0x0, (%rsp)
-;   addq $0x3000, %rsp
-;   subq $0x3000, %rsp
+;   push rbp
+;   mov rbp, rsp
+;   sub rsp, 0x1000
+;   mov dword ptr [rsp], 0x0
+;   sub rsp, 0x1000
+;   mov dword ptr [rsp], 0x0
+;   sub rsp, 0x1000
+;   mov dword ptr [rsp], 0x0
+;   add rsp, 0x3000
+;   sub rsp, 0x3000
 ; block0:
-;   leaq <offset:1>+(%rsp), %rax
-;   addq $0x3000, %rsp
-;   movq %rbp, %rsp
-;   popq %rbp
-;   retq
+;   lea rax, ptr [rsp+<offset:1>]
+;   mov rsp, rbp
+;   pop rbp
+;   ret
 ;
 ; Disassembled:
 ; block0: ; offset 0x0
@@ -78,7 +75,6 @@ block0:
 ;   subq $0x3000, %rsp
 ; block1: ; offset 0x3c
 ;   leaq (%rsp), %rax
-;   addq $0x3000, %rsp
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq
@@ -92,16 +88,15 @@ block0:
 }
 
 ; VCode:
-;   pushq %rbp
-;   movq %rsp, %rbp
-;   stack_probe_loop %r11, frame_size=100000, guard_size=4096
-;   subq $0x186a0, %rsp
+;   push rbp
+;   mov rbp, rsp
+;   stack_probe_loop r11, frame_size=100000, guard_size=4096
+;   sub rsp, 0x186a0
 ; block0:
-;   leaq <offset:1>+(%rsp), %rax
-;   addq $0x186a0, %rsp
-;   movq %rbp, %rsp
-;   popq %rbp
-;   retq
+;   lea rax, ptr [rsp+<offset:1>]
+;   mov rsp, rbp
+;   pop rbp
+;   ret
 ;
 ; Disassembled:
 ; block0: ; offset 0x0
@@ -117,7 +112,7 @@ block0:
 ;   subq $0x186a0, %rsp
 ; block1: ; offset 0x33
 ;   leaq (%rsp), %rax
-;   addq $0x186a0, %rsp
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq
+

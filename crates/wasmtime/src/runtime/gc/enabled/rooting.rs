@@ -161,6 +161,7 @@
 //! can. However, if you really must, consider also using an `AutoAssertNoGc`
 //! across the block of code that is manipulating raw GC references.
 
+use crate::bail_bug;
 use crate::runtime::vm::{GcRootsList, GcStore, VMGcRef};
 use crate::{
     AsContext, AsContextMut, GcRef, Result, RootedGcRef,
@@ -445,7 +446,7 @@ pub(crate) struct RootSet {
 
     /// List of liveness flags and corresponding `SlabId`s into the
     /// `owned_rooted` slab.
-    liveness_flags: Vec<(Weak<()>, SlabId)>,
+    liveness_flags: TryVec<(Weak<()>, SlabId)>,
 
     /// High-water mark for liveness flag trimming. We use this to
     /// ensure we have amortized constant-time behavior on adding
@@ -454,7 +455,7 @@ pub(crate) struct RootSet {
 
     /// Strictly LIFO-ordered GC roots, for use with `RootScope` and
     /// `Rooted<T>`.
-    lifo_roots: Vec<LifoRoot>,
+    lifo_roots: TryVec<LifoRoot>,
 
     /// Generation counter for entries to prevent ABA bugs with `RootScope` and
     /// `Rooted<T>`.
@@ -468,11 +469,14 @@ struct LifoRoot {
 }
 
 impl RootSet {
-    pub(crate) fn trace_roots(&mut self, gc_roots_list: &mut GcRootsList) {
+    pub(crate) fn trace_roots(
+        &mut self,
+        gc_roots_list: &mut GcRootsList,
+    ) -> Result<(), OutOfMemory> {
         log::trace!("Begin trace user LIFO roots");
         for root in &mut self.lifo_roots {
             unsafe {
-                gc_roots_list.add_vmgcref_root((&mut root.gc_ref).into(), "user LIFO root");
+                gc_roots_list.add_vmgcref_root((&mut root.gc_ref).into(), "user LIFO root")?;
             }
         }
         log::trace!("End trace user LIFO roots");
@@ -480,10 +484,11 @@ impl RootSet {
         log::trace!("Begin trace user owned roots");
         for (_id, root) in self.owned_rooted.iter_mut() {
             unsafe {
-                gc_roots_list.add_vmgcref_root(root.into(), "user owned root");
+                gc_roots_list.add_vmgcref_root(root.into(), "user owned root")?;
             }
         }
         log::trace!("End trace user owned roots");
+        Ok(())
     }
 
     /// Enter a LIFO rooting scope.
@@ -551,16 +556,34 @@ impl RootSet {
         ret
     }
 
-    pub(crate) fn push_lifo_root(&mut self, store_id: StoreId, gc_ref: VMGcRef) -> GcRootIndex {
+    /// Reserve capacity for `additional` more LIFO roots.
+    pub(crate) fn reserve_lifo_roots(&mut self, additional: usize) -> Result<(), OutOfMemory> {
+        self.lifo_roots.reserve(additional)
+    }
+
+    /// Push `gc_ref` onto the LIFO root set.
+    ///
+    /// On allocation failure, returns `gc_ref` back to the caller, which is
+    /// responsible for dropping it.
+    pub(crate) fn push_lifo_root(
+        &mut self,
+        store_id: StoreId,
+        gc_ref: VMGcRef,
+    ) -> Result<GcRootIndex, (VMGcRef, OutOfMemory)> {
+        if let Err(oom) = self.lifo_roots.reserve(1) {
+            return Err((gc_ref, oom));
+        }
         let generation = self.lifo_generation;
         let index = self.lifo_roots.len();
         let index = PackedIndex::new_lifo(index);
-        self.lifo_roots.push(LifoRoot { generation, gc_ref });
-        GcRootIndex {
+        self.lifo_roots
+            .push(LifoRoot { generation, gc_ref })
+            .expect("reserved capacity");
+        Ok(GcRootIndex {
             store_id,
             generation,
             index,
-        }
+        })
     }
 
     /// Trim any stale (dropped) owned roots.
@@ -801,24 +824,28 @@ impl RootSet {
 ///     .get_typed_func::<Option<Rooted<ExternRef>>, Option<Rooted<ExternRef>>>(&mut store, "func")?
 ///     .call(&mut store, Some(hello))?;
 ///
-/// // Similarly, getting a GC reference from a Wasm instance's exported global
-/// // or table yields a `Rooted<T>`.
+/// // Getting a GC reference from a Wasm instance's exported global or table
+/// // yields an unrooted reference, which we can choose to root as a `Rooted<T>`.
 ///
 /// let global = instance
 ///     .get_global(&mut store, "global")
 ///     .ok_or_else(|| Error::msg("missing `global` export"))?;
 /// let global_val = global.get(&mut store);
-/// let global_ref: Option<&Rooted<_>> = global_val
+/// let global_ref: Option<Rooted<_>> = global_val
 ///     .externref()
-///     .ok_or_else(|| Error::msg("not an externref"))?;
+///     .ok_or_else(|| Error::msg("not an externref"))?
+///     .map(|r| r.to_rooted(&mut store))
+///     .transpose()?;
 ///
 /// let table = instance.get_table(&mut store, "table").unwrap();
 /// let table_elem = table
 ///     .get(&mut store, 3)
 ///     .ok_or_else(|| Error::msg("table out of bounds"))?;
-/// let table_elem_ref: Option<&Rooted<_>> = table_elem
+/// let table_elem_ref: Option<Rooted<_>> = table_elem
 ///     .as_extern()
-///     .ok_or_else(|| Error::msg("not an externref"))?;
+///     .ok_or_else(|| Error::msg("not an externref"))?
+///     .map(|r| r.to_rooted(&mut store))
+///     .transpose()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -992,13 +1019,25 @@ impl<T: GcRef> Rooted<T> {
     /// `gc_ref` should be a GC reference pointing to an instance of the GC type
     /// that `T` represents. Failure to uphold this invariant is memory safe but
     /// will result in general incorrectness such as panics and wrong results.
-    pub(crate) fn new(store: &mut AutoAssertNoGc<'_>, gc_ref: VMGcRef) -> Rooted<T> {
+    ///
+    /// Takes ownership of `gc_ref`: on allocation failure, it is dropped.
+    pub(crate) fn new(
+        store: &mut AutoAssertNoGc<'_>,
+        gc_ref: VMGcRef,
+    ) -> Result<Rooted<T>, OutOfMemory> {
         let id = store.id();
         let roots = store.gc_roots_mut();
-        let inner = roots.push_lifo_root(id, gc_ref);
-        Rooted {
-            inner,
-            _phantom: marker::PhantomData,
+        match roots.push_lifo_root(id, gc_ref) {
+            Ok(inner) => Ok(Rooted {
+                inner,
+                _phantom: marker::PhantomData,
+            }),
+            Err((gc_ref, oom)) => {
+                if let Some(gc_store) = store.optional_gc_store_mut() {
+                    gc_store.drop_gc_ref(gc_ref);
+                }
+                Err(oom)
+            }
         }
     }
 
@@ -1013,7 +1052,7 @@ impl<T: GcRef> Rooted<T> {
     /// invariant is memory safe but will result in general incorrectness such
     /// as panics and wrong results.
     pub(crate) fn from_gc_root_index(inner: GcRootIndex) -> Rooted<T> {
-        debug_assert!(inner.index.is_lifo());
+        assert!(inner.index.is_lifo());
         Rooted {
             inner,
             _phantom: marker::PhantomData,
@@ -1067,13 +1106,83 @@ impl<T: GcRef> Rooted<T> {
     /// # }
     /// ```
     pub fn to_owned_rooted(&self, mut store: impl AsContextMut) -> Result<OwnedRooted<T>> {
-        self._to_owned_rooted(store.as_context_mut().0)
+        self.to_owned_rooted_(store.as_context_mut().0)
     }
 
-    pub(crate) fn _to_owned_rooted(&self, store: &mut StoreOpaque) -> Result<OwnedRooted<T>> {
+    pub(crate) fn to_owned_rooted_(&self, store: &mut StoreOpaque) -> Result<OwnedRooted<T>> {
         let mut store = AutoAssertNoGc::new(store);
         let gc_ref = self.try_clone_gc_ref(&mut store)?;
         Ok(OwnedRooted::new(&mut store, gc_ref)?)
+    }
+
+    /// Get an [`Unrooted<T>`](crate::Unrooted) reference to the same GC
+    /// object, which is valid until the store's GC heap next changes.
+    ///
+    /// Unlike rooting, this needs only shared access to the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this reference has been unrooted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this reference is associated with a different store.
+    pub fn to_unrooted(&self, store: impl AsContext) -> Result<crate::Unrooted<T>> {
+        self.to_unrooted_(store.as_context().0)
+    }
+
+    pub(crate) fn to_unrooted_(&self, store: &StoreOpaque) -> Result<crate::Unrooted<T>> {
+        let gc_ref = self.try_gc_ref(store)?;
+        Ok(crate::Unrooted::new(store, gc_ref))
+    }
+
+    /// Root all of the given unrooted references in the current LIFO rooting
+    /// scope, pushing their roots onto `out` in the same order.
+    ///
+    /// Taking `out` as a parameter, rather than returning a new `Vec`, lets
+    /// callers reuse an existing allocation.
+    ///
+    /// Any single rooting operation, such as
+    /// [`Unrooted::to_rooted`](crate::Unrooted::to_rooted), changes
+    /// the store's GC heap, and so invalidates *every* unrooted
+    /// reference into it, not just the one that was rooted. Rooting a
+    /// list of unrooted references one at a time therefore fails when
+    /// perfoming the second rooting action. This function solves for
+    /// that use-case by providing a *batched* rooting action.
+    ///
+    /// See [`Val::ensure_all_rooted`](crate::Val::ensure_all_rooted) for the
+    /// same operation on [`Val`](crate::Val)s, and
+    /// [`OwnedRooted::to_all_owned_rooted`] to root the references until the
+    /// returned handles are dropped instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and roots nothing and leaves `out` unchanged, if any
+    /// of `refs` is no longer valid.
+    ///
+    /// This function will return an [`OutOfMemory`](crate::OutOfMemory)
+    /// error when memory allocation fails. See the `OutOfMemory` type's
+    /// documentation for details on Wasmtime's out-of-memory handling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any of `refs` is associated with a different store.
+    pub fn to_all_rooted(
+        mut store: impl AsContextMut,
+        refs: &[crate::Unrooted<T>],
+        out: &mut Vec<Rooted<T>>,
+    ) -> Result<()> {
+        let store = store.as_context_mut().0;
+        crate::Unrooted::validate_all(store, refs)?;
+        reserve_for_all_rooted(out, refs.len())?;
+        store.gc_roots_mut().reserve_lifo_roots(refs.len())?;
+        let mut store = AutoAssertNoGc::new(store);
+        for r in refs {
+            // Cannot fail: we reserved capacity above.
+            let rooted = r.to_rooted_unchecked(&mut store)?;
+            out.push(rooted);
+        }
+        Ok(())
     }
 
     /// Are these two `Rooted<T>`s the same GC root?
@@ -1102,7 +1211,7 @@ impl<T: GcRef> Rooted<T> {
     ///
     ///     // `c` is a different GC root, in a different scope, even though it
     ///     // is rooting the same object.
-    ///     let c = a.to_owned_rooted(&mut scope)?.to_rooted(&mut scope);
+    ///     let c = a.to_owned_rooted(&mut scope)?.to_rooted(&mut scope)?;
     ///     assert!(!Rooted::rooted_eq(a, c));
     /// }
     ///
@@ -1153,7 +1262,7 @@ impl<T: GcRef> Rooted<T> {
     ///
     ///     // `c` is a different GC root, in a different scope, but still
     ///     // rooting the same object.
-    ///     let c = a.to_owned_rooted(&mut scope)?.to_rooted(&mut scope);
+    ///     let c = a.to_owned_rooted(&mut scope)?.to_rooted(&mut scope)?;
     ///     assert!(!Rooted::ref_eq(&scope, &a, &c)?);
     /// }
     ///
@@ -1245,10 +1354,11 @@ impl<T: GcRef> Rooted<T> {
     pub(super) fn wasm_ty_load(
         store: &mut AutoAssertNoGc<'_>,
         raw_gc_ref: u32,
-        from_cloned_gc_ref: impl Fn(&mut AutoAssertNoGc<'_>, VMGcRef) -> Self,
-    ) -> Self {
-        debug_assert_ne!(raw_gc_ref, 0);
-        let gc_ref = VMGcRef::from_raw_u32(raw_gc_ref).expect("non-null");
+        from_cloned_gc_ref: impl Fn(&mut AutoAssertNoGc<'_>, VMGcRef) -> Result<Self, OutOfMemory>,
+    ) -> Result<Self> {
+        let Some(gc_ref) = VMGcRef::from_raw_u32(raw_gc_ref) else {
+            bail_bug!("a non-nullable GC reference is null");
+        };
 
         let gc_ref = match store.optional_gc_store_mut() {
             Some(s) => s.clone_gc_ref(&gc_ref),
@@ -1260,7 +1370,7 @@ impl<T: GcRef> Rooted<T> {
             }
         };
 
-        from_cloned_gc_ref(store, gc_ref)
+        Ok(from_cloned_gc_ref(store, gc_ref)?)
     }
 
     /// Common implementation of the `WasmTy::store` trait method for all
@@ -1285,11 +1395,13 @@ impl<T: GcRef> Rooted<T> {
     pub(super) fn wasm_ty_option_load(
         store: &mut AutoAssertNoGc<'_>,
         raw_gc_ref: u32,
-        from_cloned_gc_ref: impl Fn(&mut AutoAssertNoGc<'_>, VMGcRef) -> Self,
-    ) -> Option<Self> {
-        let gc_ref = VMGcRef::from_raw_u32(raw_gc_ref)?;
+        from_cloned_gc_ref: impl Fn(&mut AutoAssertNoGc<'_>, VMGcRef) -> Result<Self, OutOfMemory>,
+    ) -> Result<Option<Self>> {
+        let Some(gc_ref) = VMGcRef::from_raw_u32(raw_gc_ref) else {
+            return Ok(None);
+        };
         let gc_ref = store.clone_gc_ref(&gc_ref);
-        Some(from_cloned_gc_ref(store, gc_ref))
+        Ok(Some(from_cloned_gc_ref(store, gc_ref)?))
     }
 
     pub(crate) fn try_gc_ref<'a>(&self, store: &'a StoreOpaque) -> Result<&'a VMGcRef> {
@@ -1440,7 +1552,7 @@ where
         self.store.as_context_mut().0.gc_roots_mut()
     }
 
-    fn lifo_roots(&mut self) -> &mut Vec<LifoRoot> {
+    fn lifo_roots(&mut self) -> &mut TryVec<LifoRoot> {
         &mut self.gc_roots().lifo_roots
     }
 
@@ -1450,6 +1562,7 @@ where
     ///
     /// ```
     /// # use wasmtime::*;
+    /// # fn foo() -> Result<()> {
     /// let mut store = Store::<()>::default();
     ///
     /// {
@@ -1457,13 +1570,23 @@ where
     ///
     ///     // Ensure we have enough storage pre-allocated to root five GC
     ///     // references inside this scope without any underlying reallocation.
-    ///     scope.reserve(5);
+    ///     scope.reserve(5)?;
     ///
     ///     // ...
     /// }
+    /// # Ok(())
+    /// # }
+    /// # foo().unwrap();
     /// ```
-    pub fn reserve(&mut self, additional: usize) {
-        self.lifo_roots().reserve(additional);
+    ///
+    /// # Errors
+    ///
+    /// This function will return an [`OutOfMemory`](crate::OutOfMemory) error
+    /// when memory allocation fails. See the `OutOfMemory` type's
+    /// documentation for details on Wasmtime's out-of-memory handling.
+    pub fn reserve(&mut self, additional: usize) -> Result<()> {
+        self.lifo_roots().reserve(additional)?;
+        Ok(())
     }
 }
 
@@ -1664,12 +1787,30 @@ where
         // takes time linear in the number of roots.
         store.trim_gc_liveness_flags(false);
 
+        // Do all fallible allocation up front, so that we don't leave
+        // anything half-registered on failure.
+        let reserved = (|| -> Result<Arc<()>, OutOfMemory> {
+            let roots = store.gc_roots_mut();
+            roots.owned_rooted.reserve(1)?;
+            roots.liveness_flags.reserve(1)?;
+            try_new::<Arc<()>>(())
+        })();
+        let liveness_flag = match reserved {
+            Ok(flag) => flag,
+            Err(oom) => {
+                if let Some(gc_store) = store.optional_gc_store_mut() {
+                    gc_store.drop_gc_ref(gc_ref);
+                }
+                return Err(oom);
+            }
+        };
+
         let roots = store.gc_roots_mut();
-        let id = roots.owned_rooted.alloc(gc_ref)?;
-        let liveness_flag = Arc::new(());
+        let id = roots.owned_rooted.alloc(gc_ref).expect("reserved capacity");
         roots
             .liveness_flags
-            .push((Arc::downgrade(&liveness_flag), id));
+            .push((Arc::downgrade(&liveness_flag), id))
+            .expect("reserved capacity");
         Ok(OwnedRooted {
             inner: GcRootIndex {
                 store_id: store.id(),
@@ -1698,6 +1839,12 @@ where
     ///
     /// This operation does not consume or unroot this `OwnedRooted<T>`.
     ///
+    /// # Errors
+    ///
+    /// This function will return an [`OutOfMemory`](crate::OutOfMemory) error
+    /// when memory allocation fails. See the `OutOfMemory` type's
+    /// documentation for details on Wasmtime's out-of-memory handling.
+    ///
     /// # Panics
     ///
     /// Panics if this object is not associated with the given context's store.
@@ -1722,16 +1869,16 @@ where
     /// assert!(root1.data(&store).is_err());
     ///
     /// // But we can re-root `owned` into this scope.
-    /// let root2 = owned.to_rooted(&mut store);
+    /// let root2 = owned.to_rooted(&mut store)?;
     /// assert!(root2.data(&store).is_ok());
     /// # Ok(())
     /// # }
     /// ```
-    pub fn to_rooted(&self, mut context: impl AsContextMut) -> Rooted<T> {
-        self._to_rooted(context.as_context_mut().0)
+    pub fn to_rooted(&self, mut context: impl AsContextMut) -> Result<Rooted<T>> {
+        Ok(self.to_rooted_(context.as_context_mut().0)?)
     }
 
-    pub(crate) fn _to_rooted(&self, store: &mut StoreOpaque) -> Rooted<T> {
+    pub(crate) fn to_rooted_(&self, store: &mut StoreOpaque) -> Result<Rooted<T>, OutOfMemory> {
         assert!(
             self.comes_from_same_store(store),
             "object used with wrong store"
@@ -1739,6 +1886,77 @@ where
         let mut store = AutoAssertNoGc::new(store);
         let gc_ref = self.clone_gc_ref(&mut store).unwrap();
         Rooted::new(&mut store, gc_ref)
+    }
+
+    /// Get an [`Unrooted<T>`](crate::Unrooted) reference to the same GC
+    /// object, which is valid until the store's GC heap next changes.
+    ///
+    /// Unlike rooting, this needs only shared access to the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this reference is not associated with `store`'s
+    /// GC heap.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this reference is associated with a different store.
+    pub fn to_unrooted(&self, store: impl AsContext) -> Result<crate::Unrooted<T>> {
+        self.to_unrooted_(store.as_context().0)
+    }
+
+    pub(crate) fn to_unrooted_(&self, store: &StoreOpaque) -> Result<crate::Unrooted<T>> {
+        let gc_ref = self.try_gc_ref(store)?;
+        Ok(crate::Unrooted::new(store, gc_ref))
+    }
+
+    /// Root all of the given unrooted references until the returned handles
+    /// are dropped, returning the handles in the same order.
+    ///
+    /// Any single rooting operation, such as
+    /// [`Unrooted::to_rooted`](crate::Unrooted::to_rooted), changes
+    /// the store's GC heap, and so invalidates *every* unrooted
+    /// reference into it, not just the one that was rooted. Rooting a
+    /// list of unrooted references one at a time therefore fails once
+    /// the second reference is rooted. This function solves that
+    /// use-case by providing a *batched* rooting operation.
+    ///
+    /// See [`Rooted::to_all_rooted`] to root the references in the current
+    /// LIFO rooting scope instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and roots nothing and leaves `out` unchanged, if any
+    /// of `refs` is no longer valid.
+    ///
+    /// This function will return an [`OutOfMemory`](crate::OutOfMemory)
+    /// error when memory allocation fails, in which case `out` is also left
+    /// unchanged. See the `OutOfMemory` type's documentation for details on
+    /// Wasmtime's out-of-memory handling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any of `refs` is associated with a different store.
+    pub fn to_all_owned_rooted(
+        mut store: impl AsContextMut,
+        refs: &[crate::Unrooted<T>],
+        out: &mut Vec<OwnedRooted<T>>,
+    ) -> Result<()> {
+        let store = store.as_context_mut().0;
+        crate::Unrooted::validate_all(store, refs)?;
+        reserve_for_all_rooted(out, refs.len())?;
+        let original_len = out.len();
+        let mut store = AutoAssertNoGc::new(store);
+        for r in refs {
+            match r.to_owned_rooted_unchecked(&mut store) {
+                Ok(owned) => out.push(owned),
+                Err(e) => {
+                    out.truncate(original_len);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Are these two GC roots referencing the same underlying GC object?
@@ -1777,7 +1995,7 @@ where
     ///     // `c` is a different GC root, is in a different scope, and is a
     ///     // `Rooted<T>` instead of a `OwnedRooted<T>`, but is still rooting
     ///     // the same object.
-    ///     let c = a.to_rooted(&mut scope);
+    ///     let c = a.to_rooted(&mut scope)?;
     ///     assert!(OwnedRooted::ref_eq(&scope, &a, &c)?);
     ///
     ///     x = ExternRef::new(&mut scope, "goodbye")?.to_owned_rooted(&mut scope)?;
@@ -1858,14 +2076,15 @@ where
     pub(super) fn wasm_ty_load(
         store: &mut AutoAssertNoGc<'_>,
         raw_gc_ref: u32,
-        from_cloned_gc_ref: impl Fn(&mut AutoAssertNoGc<'_>, VMGcRef) -> Rooted<T>,
-    ) -> Self {
-        debug_assert_ne!(raw_gc_ref, 0);
-        let gc_ref = VMGcRef::from_raw_u32(raw_gc_ref).expect("non-null");
+        from_cloned_gc_ref: impl Fn(&mut AutoAssertNoGc<'_>, VMGcRef) -> Result<Rooted<T>, OutOfMemory>,
+    ) -> Result<Self> {
+        let Some(gc_ref) = VMGcRef::from_raw_u32(raw_gc_ref) else {
+            bail_bug!("a non-nullable GC reference is null");
+        };
         let gc_ref = store.clone_gc_ref(&gc_ref);
         RootSet::with_lifo_scope(store, |store| {
-            let rooted = from_cloned_gc_ref(store, gc_ref);
-            rooted._to_owned_rooted(store).expect("rooted is in scope")
+            let rooted = from_cloned_gc_ref(store, gc_ref)?;
+            rooted.to_owned_rooted_(store)
         })
     }
 
@@ -1891,13 +2110,15 @@ where
     pub(super) fn wasm_ty_option_load(
         store: &mut AutoAssertNoGc<'_>,
         raw_gc_ref: u32,
-        from_cloned_gc_ref: impl Fn(&mut AutoAssertNoGc<'_>, VMGcRef) -> Rooted<T>,
-    ) -> Option<Self> {
-        let gc_ref = VMGcRef::from_raw_u32(raw_gc_ref)?;
+        from_cloned_gc_ref: impl Fn(&mut AutoAssertNoGc<'_>, VMGcRef) -> Result<Rooted<T>, OutOfMemory>,
+    ) -> Result<Option<Self>> {
+        let Some(gc_ref) = VMGcRef::from_raw_u32(raw_gc_ref) else {
+            return Ok(None);
+        };
         let gc_ref = store.clone_gc_ref(&gc_ref);
         RootSet::with_lifo_scope(store, |store| {
-            let rooted = from_cloned_gc_ref(store, gc_ref);
-            Some(rooted._to_owned_rooted(store).expect("rooted is in scope"))
+            let rooted = from_cloned_gc_ref(store, gc_ref)?;
+            Ok(Some(rooted.to_owned_rooted_(store)?))
         })
     }
 
@@ -1971,6 +2192,18 @@ impl<T: GcRef> RootedGcRefImpl<T> for OwnedRooted<T> {
     }
 }
 
+/// Reserve room for `additional` more roots in `out`, for
+/// [`Rooted::to_all_rooted`] and [`OwnedRooted::to_all_owned_rooted`], so that
+/// pushing them cannot fail.
+fn reserve_for_all_rooted<R>(out: &mut Vec<R>, additional: usize) -> Result<(), OutOfMemory> {
+    out.try_reserve(additional).map_err(|_| {
+        OutOfMemory::new(
+            out.len()
+                .saturating_add(additional)
+                .saturating_mul(mem::size_of::<R>()),
+        )
+    })
+}
 #[cfg(test)]
 mod tests {
     use crate::ExternRef;

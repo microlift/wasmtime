@@ -1,31 +1,5 @@
-use test_programs::p3::wasi;
-use test_programs::p3::wasi::filesystem::types::{
-    Descriptor, DescriptorFlags, ErrorCode, OpenFlags, PathFlags,
-};
 use test_programs::preview1::config;
-
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        // This test program requires a preopen at the path "sandbox", next to
-        // an "outside" directory which isn't preopened.
-        let preopens = wasi::filesystem::preopens::get_directories();
-        let (dir, _) = preopens
-            .iter()
-            .find(|(_, path)| path == "sandbox")
-            .expect("find preopen named sandbox");
-
-        test_path_rename_trailing_slashes(dir).await;
-        Ok(())
-    }
-}
-
-fn main() {
-    unreachable!()
-}
+use wasip3::filesystem::types::{Descriptor, DescriptorFlags, ErrorCode, OpenFlags, PathFlags};
 
 async fn assert_not_directory(dir: &Descriptor, old_path: &str, new_path: &str) {
     let err = match dir
@@ -104,4 +78,20 @@ async fn test_path_rename_trailing_slashes(dir: &Descriptor) {
     dir.unlink_file_at("file".to_string())
         .await
         .expect("removing a file");
+}
+
+fn main() {
+    wit_bindgen::block_on(async {
+        // This test program requires a preopen at the path "sandbox", next to
+        // an "outside" directory which isn't preopened.
+        let preopens = wasip3::filesystem::preopens::get_directories();
+        let (dir, _) = preopens
+            .iter()
+            .find(|(_, path)| path == "sandbox")
+            .expect("find preopen named sandbox");
+
+        test_path_rename_trailing_slashes(dir).await;
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }

@@ -69,7 +69,7 @@ run_fuzzers! {
     api_calls
     dominator_tree
     gc_access
-    assembler_roundtrip_xed
+    coop_threading
 }
 
 fn pulley_roundtrip(u: Unstructured<'_>) -> Result<()> {
@@ -81,26 +81,6 @@ fn assembler_roundtrip(u: Unstructured<'_>) -> Result<()> {
     use cranelift_assembler_x64::{Inst, fuzz};
     let inst: Inst<fuzz::FuzzRegs> = Arbitrary::arbitrary_take_rest(u)?;
     fuzz::roundtrip(&inst);
-    Ok(())
-}
-
-/// Same as [`assembler_roundtrip`], but checks the assembler against Intel XED
-/// rather than Capstone. XED understands newer encodings (e.g. APX) that the
-/// bundled Capstone cannot decode.
-///
-/// Building XED requires a C compiler and Python, so this is gated behind the
-/// `fuzz-xed` feature and is a no-op without it. The fuzzer is always listed in
-/// `run_fuzzers!` regardless so that the input-byte discriminants of the other
-/// fuzzers stay stable.
-fn assembler_roundtrip_xed(u: Unstructured<'_>) -> Result<()> {
-    #[cfg(all(feature = "fuzz-xed", target_arch = "x86_64", target_os = "linux"))]
-    {
-        use cranelift_assembler_x64::{Inst, fuzz};
-        let inst: Inst<fuzz::FuzzRegs> = Arbitrary::arbitrary_take_rest(u)?;
-        fuzz::roundtrip_xed(&inst);
-    }
-    #[cfg(not(all(feature = "fuzz-xed", target_arch = "x86_64", target_os = "linux")))]
-    let _ = u;
     Ok(())
 }
 
@@ -207,5 +187,12 @@ fn gc_access(mut u: Unstructured<'_>) -> Result<()> {
     let config: wasmtime_fuzzing::generators::Config = u.arbitrary()?;
     let input: wasmtime_fuzzing::generators::GcAccess = u.arbitrary()?;
     wasmtime_fuzzing::oracles::gc_access(config, input);
+    Ok(())
+}
+
+fn coop_threading(mut u: Unstructured<'_>) -> Result<()> {
+    let config: wasmtime_fuzzing::generators::Config = u.arbitrary()?;
+    let program = Arbitrary::arbitrary_take_rest(u)?;
+    wasmtime_fuzzing::oracles::coop_threading::run(config, program).unwrap();
     Ok(())
 }

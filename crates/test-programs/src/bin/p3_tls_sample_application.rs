@@ -1,13 +1,34 @@
 use anyhow::{Context as _, Result, anyhow};
+use bindings::wasi::tls::client::Connector;
 use core::future::Future;
-use test_programs::p3::wasi::sockets::ip_name_lookup::resolve_addresses;
-use test_programs::p3::wasi::sockets::types::{IpAddress, IpSocketAddress, TcpSocket};
-use test_programs::p3::wasi::tls::client::Connector;
-use test_programs::p3::wit_stream;
+use test_programs::p3::sockets::*;
+use wasip3::sockets::ip_name_lookup::resolve_addresses;
+use wasip3::sockets::types::{IpAddress, IpSocketAddress, TcpSocket};
+use wasip3::wit_stream;
 
-struct Component;
+mod bindings {
+    wit_bindgen::generate!({
+        inline: "
+            package wasmtime:test;
 
-test_programs::p3::export!(Component);
+            world testp3 {
+                include wasi:tls/imports@0.3.0-draft;
+            }
+        ",
+        path: "../wasi-tls/src/p3/wit",
+        world: "wasmtime:test/testp3",
+        default_bindings_module: "test_programs::p3",
+        generate_all,
+    });
+
+    impl std::fmt::Display for wasi::tls::types::Error {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.to_debug_string())
+        }
+    }
+
+    impl std::error::Error for wasi::tls::types::Error {}
+}
 
 const PORT: u16 = 443;
 
@@ -117,14 +138,13 @@ where
     panic!("all tests failed");
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         println!("sample app");
         try_live_endpoints(test_tls_sample_application).await;
         println!("invalid cert");
         try_live_endpoints(test_tls_invalid_certificate).await;
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

@@ -1,12 +1,7 @@
 use futures::join;
-use test_programs::p3::wasi::sockets::types::{
-    ErrorCode, IpAddress, IpAddressFamily, IpSocketAddress, TcpSocket,
-};
+use test_programs::p3::sockets::*;
 use test_programs::sockets::supports_ipv6;
-
-struct Component;
-
-test_programs::p3::export!(Component);
+use wasip3::sockets::types::{ErrorCode, IpAddress, IpAddressFamily, IpSocketAddress, TcpSocket};
 
 fn test_tcp_unbound_state_invariants(family: IpAddressFamily) {
     let sock = TcpSocket::create(family).unwrap();
@@ -218,8 +213,8 @@ async fn test_tcp_connected_state_invariants(family: IpAddressFamily) {
     sock.set_send_buffer_size(16000).unwrap();
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         test_tcp_unbound_state_invariants(IpAddressFamily::Ipv4);
         test_tcp_bound_state_invariants(IpAddressFamily::Ipv4);
         test_tcp_listening_state_invariants(IpAddressFamily::Ipv4).await;
@@ -232,8 +227,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
             test_tcp_connected_state_invariants(IpAddressFamily::Ipv6).await;
         }
 
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

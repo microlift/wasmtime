@@ -319,7 +319,8 @@ impl ABIMachineSpec for S390xMachineDeps {
         let mut next_vr = 0;
         let mut next_stack: u32 = 0;
 
-        let ret_area_ptr = if add_ret_area_ptr {
+        let is_tail = call_conv.is_tail();
+        let ret_area_ptr = if add_ret_area_ptr && !is_tail {
             debug_assert_eq!(args_or_rets, ArgsOrRets::Args);
             next_gpr += 1;
             Some(ABIArg::reg(
@@ -440,6 +441,31 @@ impl ABIMachineSpec for S390xMachineDeps {
                 });
             }
         }
+
+        let ret_area_ptr = if add_ret_area_ptr && is_tail {
+            debug_assert_eq!(args_or_rets, ArgsOrRets::Args);
+            Some(match get_intreg_for_arg(call_conv, next_gpr) {
+                Some(reg) => ABIArg::reg(
+                    reg.to_real_reg().unwrap(),
+                    types::I64,
+                    ir::ArgumentExtension::None,
+                    ir::ArgumentPurpose::Normal,
+                ),
+                None => {
+                    next_stack = align_to(next_stack, 8);
+                    let offset = next_stack as i64;
+                    next_stack += 8;
+                    ABIArg::stack(
+                        offset,
+                        types::I64,
+                        ir::ArgumentExtension::None,
+                        ir::ArgumentPurpose::Normal,
+                    )
+                }
+            })
+        } else {
+            ret_area_ptr
+        };
 
         next_stack = align_to(next_stack, 8);
 
@@ -566,6 +592,16 @@ impl ABIMachineSpec for S390xMachineDeps {
         insts
     }
 
+    fn gen_stack_lower_bound_jump(
+        limit_reg: Reg,
+        handler: &ir::ExternalName,
+    ) -> SmallInstVec<Inst> {
+        smallvec![Inst::StackLimitJump {
+            limit: limit_reg,
+            handler: Box::new(handler.clone()),
+        }]
+    }
+
     fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Inst {
         let mem = mem.into();
         Inst::LoadAddr { rd: into_reg, mem }
@@ -575,14 +611,45 @@ impl ABIMachineSpec for S390xMachineDeps {
         spilltmp_reg()
     }
 
-    fn gen_load_base_offset(into_reg: Writable<Reg>, base: Reg, offset: i32, ty: Type) -> Inst {
+    fn gen_load_base_offset(
+        into_reg: Writable<Reg>,
+        base: Reg,
+        offset: i32,
+        ty: Type,
+    ) -> SmallInstVec<Inst> {
+        let mut insts = SmallVec::new();
+        // We have to handle the case where the base register is the stacklimit register,
+        // which is the spilltmp on our platform.  However, if the offset is too large,
+        // emit would require the spilltmp as temporary as well, triggering an assertion.
+        // Handle this case here by precomputing the address into the destination register.
+        let (base, offset) =
+            if base == spilltmp_reg() && SImm20::maybe_from_i64(offset as i64).is_none() {
+                if base != into_reg.to_reg() {
+                    insts.push(Inst::mov64(into_reg, base));
+                }
+                insts.push(Inst::AluRSImm32 {
+                    alu_op: ALUOp::Add64,
+                    rd: into_reg,
+                    ri: into_reg.to_reg(),
+                    imm: offset,
+                });
+                (into_reg.to_reg(), 0)
+            } else {
+                (base, offset)
+            };
         let mem = MemArg::reg_plus_off(base, offset.into(), MemFlagsData::trusted());
-        Inst::gen_load(into_reg, mem, ty)
+        insts.push(Inst::gen_load(into_reg, mem, ty));
+        insts
     }
 
-    fn gen_store_base_offset(base: Reg, offset: i32, from_reg: Reg, ty: Type) -> Inst {
+    fn gen_store_base_offset(
+        base: Reg,
+        offset: i32,
+        from_reg: Reg,
+        ty: Type,
+    ) -> SmallInstVec<Inst> {
         let mem = MemArg::reg_plus_off(base, offset.into(), MemFlagsData::trusted());
-        Inst::gen_store(mem, from_reg, ty)
+        smallvec![Inst::gen_store(mem, from_reg, ty)]
     }
 
     fn gen_sp_reg_adjust(imm: i32) -> SmallInstVec<Inst> {

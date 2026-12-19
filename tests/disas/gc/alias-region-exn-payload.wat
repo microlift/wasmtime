@@ -26,11 +26,11 @@
 
 ;; function u0:0(i64 vmctx, i64, i32, i64) tail {
 ;;     region0 = 123 ""
-;;     region1 = 160 ""
+;;     region1 = 25 ""
 ;;     region2 = 65 ""
 ;;     region3 = 177 ""
-;;     region4 = 206 ""
-;;     region5 = 196 ""
+;;     region4 = 196 ""
+;;     region5 = 160 ""
 ;;     region6 = 130 ""
 ;;     region7 = 227 ""
 ;;     region8 = 77 ""
@@ -41,38 +41,38 @@
 ;;     region13 = 96 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx) -> i32 tail
 ;;     sig1 = (i64 vmctx, i64) -> i8 tail
 ;;     sig2 = (i64 vmctx, i32) -> i8 tail
-;;     fn0 = colocated u805306368:42 sig0
+;;     fn0 = colocated u805306368:43 sig0
 ;;     fn1 = colocated u805306368:22 sig1
-;;     fn2 = colocated u805306368:43 sig2
+;;     fn2 = colocated u805306368:44 sig2
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32, v3: i64):
 ;; @003a                               v4 = call fn0(v0)
 ;; @003a                               v10 = load.i64 notrap aligned readonly can_move region2 v0+32
 ;; @003a                               v11 = load.i32 notrap aligned region3 v10
-;;                                     v45 = iconst.i32 7
-;; @003a                               v14 = uadd_overflow_trap v11, v45, user18  ; v45 = 7
-;;                                     v51 = iconst.i32 -8
-;; @003a                               v16 = band v14, v51  ; v51 = -8
+;;                                     v46 = iconst.i32 7
+;; @003a                               v14 = uadd_overflow_trap v11, v46, user18  ; v46 = 7
+;;                                     v52 = iconst.i32 -8
+;; @003a                               v16 = band v14, v52  ; v52 = -8
 ;; @003a                               v6 = iconst.i32 32
 ;; @003a                               v17 = uadd_overflow_trap v16, v6, user18  ; v6 = 32
 ;; @003a                               v19 = load.i64 notrap aligned readonly can_move region0 v0+8
-;; @003a                               v20 = load.i64 notrap aligned region4 v19+40
+;; @003a                               v20 = load.i64 notrap aligned region4 v19+32
 ;; @003a                               v18 = uextend.i64 v17
 ;; @003a                               v21 = icmp ule v18, v20
 ;; @003a                               brif v21, block2, block3
 ;;
 ;;                                 block2:
-;;                                     v52 = iconst.i32 0x0400_0020
-;; @003a                               v25 = load.i64 notrap aligned readonly can_move region5 v19+32
-;; @003a                               v58 = band.i32 v14, v51  ; v51 = -8
-;; @003a                               v59 = uextend.i64 v58
-;; @003a                               v27 = iadd v25, v59
-;; @003a                               store user2 region8 v52, v27  ; v52 = 0x0400_0020
+;;                                     v53 = iconst.i32 0x0400_0020
+;; @003a                               v25 = load.i64 notrap aligned readonly can_move region5 v19+24
+;; @003a                               v59 = band.i32 v14, v52  ; v52 = -8
+;; @003a                               v60 = uextend.i64 v59
+;; @003a                               v27 = iadd v25, v60
+;; @003a                               store user2 region8 v53, v27  ; v53 = 0x0400_0020
 ;; @003a                               v30 = load.i64 notrap aligned readonly can_move region6 v0+40
 ;; @003a                               v31 = load.i32 notrap aligned readonly can_move region7 v30+12
 ;; @003a                               store user2 region9 v31, v27+4
@@ -90,9 +90,7 @@
 ;; @003a                               v38 = iconst.i64 12
 ;; @003a                               v39 = iadd v27, v38  ; v38 = 12
 ;; @003a                               store user2 little region13 v5, v39  ; v5 = 0
-;; @003a                               try_call fn2(v0, v58), sig2, block4, [ context v0 ]
-;;
-;;                                 block4:
+;; @003a                               v40 = call fn2(v0, v59)
 ;; @003a                               trap user12
 ;;
 ;;                                 block3 cold:
@@ -103,14 +101,14 @@
 ;;
 ;; function u0:1(i64 vmctx, i64, i32, i64) -> i32, i64 tail {
 ;;     region0 = 123 ""
-;;     region1 = 160 ""
-;;     region2 = 196 ""
-;;     region3 = 206 ""
+;;     region1 = 25 ""
+;;     region2 = 160 ""
+;;     region3 = 196 ""
 ;;     region4 = 110 ""
 ;;     region5 = 142 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx, i64, i32, i64) tail
 ;;     fn0 = colocated u0:0 sig0
 ;;     stack_limit = gv2
@@ -120,7 +118,7 @@
 ;;
 ;;                                 block5(v4: i64):
 ;; @0041                               v7 = load.i64 notrap aligned readonly can_move region0 v0+8
-;; @0041                               v8 = load.i64 notrap aligned readonly can_move region2 v7+32
+;; @0041                               v8 = load.i64 notrap aligned readonly can_move region2 v7+24
 ;; @0041                               v5 = ireduce.i32 v4
 ;; @0041                               v6 = uextend.i64 v5
 ;; @0041                               v9 = iadd v8, v6

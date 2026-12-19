@@ -43,14 +43,6 @@ pub struct ComponentStoreData {
     /// are managed.
     instances: TryPrimaryMap<ComponentInstanceId, Option<OwnedComponentInstance>>,
 
-    /// Whether an component instance belonging to this store has trapped. This
-    /// can be used to determine if the `Store` is poisoned.
-    ///
-    /// This is only set if a trap occurs while `has_components` is also set.
-    /// Pure core Wasm instances are required to continue running after traps
-    /// so `Store`s with only core modules are never considered poisoned.
-    component_trapped: bool,
-
     /// Whether a component instance has ever been created in this store.
     has_components: bool,
 
@@ -113,7 +105,6 @@ impl ComponentStoreData {
     pub fn new(engine: &Engine) -> Result<ComponentStoreData> {
         Ok(ComponentStoreData {
             instances: Default::default(),
-            component_trapped: false,
             has_components: false,
             num_component_instances: 0,
             component_host_table: Default::default(),
@@ -158,11 +149,7 @@ impl ComponentStoreData {
         let guest = instance.map(|i| {
             let i = i.id();
             i.assert_belongs_to(store_id);
-            self.instances[i.instance]
-                .as_mut()
-                .unwrap()
-                .get_mut()
-                .instance_states_and_published()
+            self.instances[i.instance].as_mut().unwrap().get_mut()
         });
         (
             vm::component::ResourceTables {
@@ -221,6 +208,10 @@ impl ComponentStoreData {
 
     #[cfg(feature = "component-model-async")]
     pub(crate) fn drop_fibers_and_futures(store: &mut dyn VMStore) {
+        // The store is being torn down, so don't allow anything run below,
+        // such as `Drop` impls using an `Accessor`, to enter guest code.
+        store.set_trapped();
+
         let mut fibers = Vec::new();
         let mut futures = Vec::new();
         store
@@ -399,13 +390,13 @@ impl StoreData {
 impl StoreOpaque {
     #[inline]
     pub(crate) fn component_trapped(&self) -> bool {
-        self.store_data().components.component_trapped
+        self.store_data().components.task_state.trapped()
     }
 
     pub(crate) fn set_trapped(&mut self) {
         let component_data = &mut self.store_data_mut().components;
         if component_data.has_components {
-            component_data.component_trapped = true;
+            component_data.task_state.set_trapped();
         }
     }
 
@@ -778,6 +769,9 @@ impl<T> StoreContextMut<'_, T> {
 #[derive(Default)]
 pub struct ComponentTasksNotConcurrent {
     scopes: TryVec<CallContext>,
+
+    /// See `ComponentTaskState::trapped`.
+    trapped: bool,
 }
 
 impl ComponentTaskState {
@@ -817,6 +811,24 @@ impl ComponentTaskState {
             ComponentTaskState::NotConcurrent(_) => {
                 panic!("expected concurrent state to be present")
             }
+        }
+    }
+
+    #[inline]
+    fn trapped(&self) -> bool {
+        match self {
+            ComponentTaskState::NotConcurrent(state) => state.trapped,
+            #[cfg(feature = "component-model-async")]
+            ComponentTaskState::Concurrent(state) => state.trapped(),
+        }
+    }
+
+    #[inline]
+    fn set_trapped(&mut self) {
+        match self {
+            ComponentTaskState::NotConcurrent(state) => state.trapped = true,
+            #[cfg(feature = "component-model-async")]
+            ComponentTaskState::Concurrent(state) => state.set_trapped(),
         }
     }
 

@@ -1,7 +1,7 @@
 //! Pulley binary code emission.
 
 use super::*;
-use crate::ir::{self, Endianness};
+use crate::ir::Endianness;
 use crate::isa;
 use crate::isa::pulley_shared::PointerWidth;
 use crate::isa::pulley_shared::abi::PulleyMachineDeps;
@@ -42,17 +42,10 @@ where
 {
     _phantom: PhantomData<P>,
     ctrl_plane: ControlPlane,
-    user_stack_map: Option<ir::UserStackMap>,
+    /// Tracks user stack maps for safepoint instructions.
+    stack_maps: StackMapEmitter<InstAndKind<P>>,
     frame_layout: FrameLayout,
-}
-
-impl<P> EmitState<P>
-where
-    P: PulleyTargetKind,
-{
-    fn take_stack_map(&mut self) -> Option<ir::UserStackMap> {
-        self.user_stack_map.take()
-    }
+    post_call_debug_tag_offset: Option<CodeOffset>,
 }
 
 impl<P> MachInstEmitState<InstAndKind<P>> for EmitState<P>
@@ -63,13 +56,14 @@ where
         EmitState {
             _phantom: PhantomData,
             ctrl_plane,
-            user_stack_map: None,
+            stack_maps: StackMapEmitter::default(),
             frame_layout: abi.frame_layout().clone(),
+            post_call_debug_tag_offset: None,
         }
     }
 
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>) {
-        self.user_stack_map = user_stack_map;
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<InstAndKind<P>> {
+        &mut self.stack_maps
     }
 
     fn ctrl_plane_mut(&mut self) -> &mut ControlPlane {
@@ -83,6 +77,10 @@ where
     fn frame_layout(&self) -> &FrameLayout {
         &self.frame_layout
     }
+
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset> {
+        &mut self.post_call_debug_tag_offset
+    }
 }
 
 impl<P> MachInstEmit for InstAndKind<P>
@@ -92,7 +90,7 @@ where
     type State = EmitState<P>;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Self>, emit_info: &Self::Info, state: &mut Self::State) {
+    fn emit(&self, sink: &mut MachBuffers<Self>, emit_info: &Self::Info, state: &mut Self::State) {
         // N.B.: we *must* not exceed the "worst-case size" used to compute
         // where to insert islands, except when islands are explicitly triggered
         // (with an `EmitIsland`). We check this in debug builds. This is `mut`
@@ -117,7 +115,7 @@ where
 
 fn pulley_emit<P>(
     inst: &Inst,
-    sink: &mut MachBuffer<InstAndKind<P>>,
+    sink: &mut MachBuffers<InstAndKind<P>>,
     emit_info: &EmitInfo,
     state: &mut EmitState<P>,
     start_offset: &mut u32,
@@ -188,9 +186,9 @@ fn pulley_emit<P>(
             });
             let end = sink.cur_offset();
             sink.add_reloc_at_offset(end - 4, Reloc::PulleyPcRel, &info.dest.name, 0);
-            if let Some(s) = state.take_stack_map() {
+            if let Some(s) = state.stack_maps.take(sink) {
                 let offset = sink.cur_offset();
-                sink.push_user_stack_map(state, offset, s);
+                state.stack_maps.push(sink, &state.frame_layout, offset, s);
             }
 
             if let Some(try_call) = info.try_call_info.as_ref() {
@@ -201,9 +199,11 @@ fn pulley_emit<P>(
             } else {
                 sink.add_call_site();
             }
+            state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
             if info.patchable {
-                sink.add_patchable_call_site(sink.cur_offset() - start);
+                let call_len = sink.cur_offset() - start;
+                sink.add_patchable_call_site(call_len);
             } else {
                 let adjust = -i32::try_from(info.callee_pop_size).unwrap();
                 for i in PulleyMachineDeps::<P>::gen_sp_reg_adjust(adjust) {
@@ -235,9 +235,9 @@ fn pulley_emit<P>(
         Inst::IndirectCall { info } => {
             enc::call_indirect(sink, info.dest);
 
-            if let Some(s) = state.take_stack_map() {
+            if let Some(s) = state.stack_maps.take(sink) {
                 let offset = sink.cur_offset();
-                sink.push_user_stack_map(state, offset, s);
+                state.stack_maps.push(sink, &state.frame_layout, offset, s);
             }
 
             if let Some(try_call) = info.try_call_info.as_ref() {
@@ -248,6 +248,7 @@ fn pulley_emit<P>(
             } else {
                 sink.add_call_site();
             }
+            state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
             let adjust = -i32::try_from(info.callee_pop_size).unwrap();
             for i in PulleyMachineDeps::<P>::gen_sp_reg_adjust(adjust) {
@@ -304,9 +305,9 @@ fn pulley_emit<P>(
             sink.add_reloc(Reloc::PulleyCallIndirectHost, &info.dest, 0);
             enc::call_indirect_host(sink, 0_u8);
 
-            if let Some(s) = state.take_stack_map() {
+            if let Some(s) = state.stack_maps.take(sink) {
                 let offset = sink.cur_offset();
-                sink.push_user_stack_map(state, offset, s);
+                state.stack_maps.push(sink, &state.frame_layout, offset, s);
             }
 
             if let Some(try_call) = info.try_call_info.as_ref() {
@@ -317,6 +318,7 @@ fn pulley_emit<P>(
             } else {
                 sink.add_call_site();
             }
+            state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
             // If a callee pop is happening here that means that something has
             // messed up, these are expected to be "very simple" signatures.
@@ -586,7 +588,14 @@ fn pulley_emit<P>(
             *start_offset = sink.cur_offset();
         }
 
-        Inst::Raw { raw } => super::generated::emit(raw, sink),
+        Inst::Raw { raw } => {
+            // `Trap` is a safepoint (see `is_safepoint`), but its stack map,
+            // if any, is not recorded.
+            if let RawInst::Trap { .. } = raw {
+                state.stack_maps.discard();
+            }
+            super::generated::emit(raw, sink)
+        }
 
         Inst::EmitIsland { space_needed } => {
             if sink.island_needed(*space_needed) {
@@ -606,11 +615,30 @@ fn pulley_emit<P>(
         Inst::SequencePoint { .. } => {
             // Nothing.
         }
+
+        Inst::StackLimitJump { limit, handler } => {
+            // A single conditional branch directly to the handler. All branches
+            // have their `PcRelOffset` as their trailing 4 bytes.
+            let cond = stack_limit_cond::<P>(*limit);
+            patch_pc_rel_offset(sink, |sink| cond.encode(sink, 0));
+            let end = sink.cur_offset();
+            sink.add_reloc_at_offset(end - 4, Reloc::PulleyPcRel, &**handler, 0);
+        }
+    }
+}
+
+/// The condition, for `Inst::StackLimitJump`, that the stack has overflowed.
+pub(super) fn stack_limit_cond<P: PulleyTargetKind>(limit: XReg) -> Cond {
+    let src1 = XReg::new(stack_reg()).unwrap();
+    let src2 = limit;
+    match P::pointer_width() {
+        PointerWidth::PointerWidth32 => Cond::IfXult32 { src1, src2 },
+        PointerWidth::PointerWidth64 => Cond::IfXult64 { src1, src2 },
     }
 }
 
 fn emit_return_call_common_sequence<T, P>(
-    sink: &mut MachBuffer<InstAndKind<P>>,
+    sink: &mut MachBuffers<InstAndKind<P>>,
     emit_info: &EmitInfo,
     state: &mut EmitState<P>,
     info: &ReturnCallInfo<T>,
@@ -626,7 +654,12 @@ fn emit_return_call_common_sequence<T, P>(
     let mut buffer = MachBuffer::new();
     let mut fake_emit_state = state.clone();
 
-    return_call_emit_impl(&mut buffer, emit_info, &mut fake_emit_state, info);
+    return_call_emit_impl(
+        &mut MachBuffers::text_only(&mut buffer),
+        emit_info,
+        &mut fake_emit_state,
+        info,
+    );
 
     // Finalize the buffer and get the number of bytes emitted.
     let buffer = buffer.finish(&Default::default(), &mut Default::default());
@@ -646,7 +679,7 @@ fn emit_return_call_common_sequence<T, P>(
 
 /// This should not be called directly, Instead prefer to call [emit_return_call_common_sequence].
 fn return_call_emit_impl<T, P>(
-    sink: &mut MachBuffer<InstAndKind<P>>,
+    sink: &mut MachBuffers<InstAndKind<P>>,
     emit_info: &EmitInfo,
     state: &mut EmitState<P>,
     info: &ReturnCallInfo<T>,

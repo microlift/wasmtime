@@ -109,6 +109,9 @@ criteria = []
 [policy.wasmtime]
 audit-as-crates-io = true
 
+[policy.wasmtime-bench-util]
+criteria = "safe-to-run"
+
 [policy.wasmtime-c-api-impl]
 audit-as-crates-io = false
 
@@ -196,9 +199,6 @@ audit-as-crates-io = true
 [policy.wasmtime-wasi-keyvalue]
 audit-as-crates-io = true
 
-[policy.wasmtime-wasi-nn]
-audit-as-crates-io = true
-
 [policy.wasmtime-wasi-tls]
 audit-as-crates-io = true
 
@@ -211,31 +211,18 @@ audit-as-crates-io = true
 [policy.wiggle]
 audit-as-crates-io = true
 
-[policy.wiggle-generate]
-audit-as-crates-io = true
-
-[policy.wiggle-macro]
-audit-as-crates-io = true
-
-[policy.wiggle-test]
-audit-as-crates-io = true
-
 [policy.winch-codegen]
 audit-as-crates-io = true
 
 [policy.wizer-fuzz]
 criteria = []
 
-[[exemptions.addr2line]]
-version = "0.17.0"
+[[exemptions.aws-lc-rs]]
+version = "1.19.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.aes]]
-version = "0.8.4"
-criteria = "safe-to-deploy"
-
-[[exemptions.base64ct]]
-version = "1.6.0"
+[[exemptions.aws-lc-sys]]
+version = "0.47.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.capstone]]
@@ -244,10 +231,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.capstone-sys]]
 version = "0.16.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.constant_time_eq]]
-version = "0.1.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.cpp_demangle]]
@@ -290,6 +273,10 @@ criteria = "safe-to-deploy"
 version = "0.5.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.fs_extra]]
+version = "1.3.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.futures-task]]
 version = "0.3.27"
 criteria = "safe-to-deploy"
@@ -308,24 +295,12 @@ criteria = "safe-to-deploy"
 version = "0.2.6"
 criteria = "safe-to-deploy"
 
-[[exemptions.half]]
-version = "2.4.1"
-criteria = "safe-to-deploy"
-
 [[exemptions.hermit-abi]]
 version = "0.3.9"
 criteria = "safe-to-deploy"
 
-[[exemptions.humantime]]
-version = "2.1.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.hyper-util]]
 version = "0.1.21"
-criteria = "safe-to-deploy"
-
-[[exemptions.ipnet]]
-version = "2.5.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.itertools]]
@@ -355,26 +330,6 @@ version = "0.16.1"
 criteria = "safe-to-deploy"
 notes = "safe when forbid_unsafe feature enabled, which it is in our dep through wasm-wave"
 
-[[exemptions.matrixmultiply]]
-version = "0.3.9"
-criteria = "safe-to-deploy"
-
-[[exemptions.maybe-owned]]
-version = "0.3.4"
-criteria = "safe-to-deploy"
-
-[[exemptions.memmap2]]
-version = "0.2.3"
-criteria = "safe-to-deploy"
-
-[[exemptions.ndarray]]
-version = "0.15.6"
-criteria = "safe-to-deploy"
-
-[[exemptions.num-complex]]
-version = "0.4.6"
-criteria = "safe-to-deploy"
-
 [[exemptions.once_cell]]
 version = "1.12.0"
 criteria = "safe-to-deploy"
@@ -387,24 +342,12 @@ criteria = "safe-to-deploy"
 version = "0.9.114"
 criteria = "safe-to-deploy"
 
-[[exemptions.openvino-finder]]
-version = "0.4.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.openvino-sys]]
-version = "0.4.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.password-hash]]
-version = "0.4.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.pbkdf2]]
-version = "0.11.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.petgraph]]
 version = "0.6.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.portable-atomic]]
+version = "1.15.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.ppv-lite86]]
@@ -415,10 +358,6 @@ criteria = "safe-to-deploy"
 version = "1.11.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.quick-error]]
-version = "1.2.3"
-criteria = "safe-to-deploy"
-
 [[exemptions.r-efi]]
 version = "6.0.0"
 criteria = "safe-to-deploy"
@@ -427,28 +366,16 @@ criteria = "safe-to-deploy"
 version = "0.3.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.rawpointer]]
-version = "0.2.1"
-criteria = "safe-to-deploy"
-
 [[exemptions.redox_syscall]]
 version = "0.2.13"
-criteria = "safe-to-deploy"
+criteria = "safe-to-run"
 
 [[exemptions.redox_users]]
 version = "0.5.3"
 criteria = "safe-to-deploy"
 
-[[exemptions.region]]
-version = "2.2.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.ring]]
 version = "0.17.14"
-criteria = "safe-to-deploy"
-
-[[exemptions.rustls]]
-version = "0.23.37"
 criteria = "safe-to-deploy"
 
 [[exemptions.rustls-pki-types]]
@@ -457,10 +384,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.rustls-webpki]]
 version = "0.103.10"
-criteria = "safe-to-deploy"
-
-[[exemptions.rusty-fork]]
-version = "0.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.schannel]]
@@ -483,32 +406,12 @@ criteria = "safe-to-deploy"
 version = "0.1.17"
 criteria = "safe-to-deploy"
 
-[[exemptions.time]]
-version = "0.3.36"
-criteria = "safe-to-deploy"
-
-[[exemptions.tokio-rustls]]
-version = "0.26.4"
-criteria = "safe-to-deploy"
-
 [[exemptions.typenum]]
 version = "1.15.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.untrusted]]
-version = "0.9.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.ureq]]
-version = "2.9.6"
-criteria = "safe-to-deploy"
-
 [[exemptions.uuid]]
 version = "1.0.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.wait-timeout]]
-version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.webpki-roots]]
@@ -527,32 +430,12 @@ criteria = "safe-to-deploy"
 version = "0.4.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.xed-sys]]
-version = "0.6.0+xed-2024.05.20"
-criteria = "safe-to-deploy"
-
-[[exemptions.zip]]
-version = "0.6.6"
-criteria = "safe-to-deploy"
-
 [[exemptions.zstd]]
 version = "0.11.1+zstd.1.5.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.zstd]]
-version = "0.11.2+zstd.1.5.2"
-criteria = "safe-to-deploy"
-
 [[exemptions.zstd-safe]]
 version = "5.0.1+zstd.1.5.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.zstd-safe]]
-version = "5.0.2+zstd.1.5.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.zstd-sys]]
-version = "2.0.9+zstd.1.5.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.zstd-sys]]

@@ -94,6 +94,7 @@ pub use self::malloc::MallocMemory;
 
 mod shadow;
 pub use self::shadow::ShadowMemory;
+pub use self::shadow::WATCH_CLEAN;
 #[cfg(feature = "debug")]
 pub use self::shadow::WATCH_DEBUG;
 
@@ -312,6 +313,15 @@ impl Memory {
         match self {
             Memory::Local(mem) => mem.byte_size(),
             Memory::Shared(mem) => mem.byte_size(),
+        }
+    }
+
+    /// Resizes a non-shared memory, for record/replay checkpoints.
+    #[cfg(feature = "rr")]
+    pub(crate) fn rr_resize(&mut self, len: usize) -> Result<()> {
+        match self {
+            Memory::Local(mem) => mem.rr_resize(len),
+            Memory::Shared(_) => bail!("shared memories cannot be restored"),
         }
     }
 
@@ -612,17 +622,38 @@ impl LocalMemory {
                 }
             }
 
-            // If memory isn't allowed to move then don't let growth happen
-            // beyond the initial capacity
-            if !self.memory_may_move && new_byte_size > self.alloc.byte_capacity() {
-                bail!("Memory maximum size exceeded");
-            }
-
-            // The shadow grows along with this memory, below.
-            if let Some(shadow) = &self.shadow {
-                if !shadow.can_grow_to(new_byte_size) {
+            // If memory isn't allowed to move then check to see that it's valid
+            // to grow within the current capacity.
+            //
+            // Note though that the capacity tested here may either be
+            // `self.alloc.byte_capacity()` or `self.memory_reservation`.
+            // Compiled code assumes if a memory's initial allocation fits
+            // within the `memory_reservation` tunable then all addresses
+            // outside of `memory_reservation` will trap (assuming
+            // `!self.memory_may_move`). In this situation the byte capacity
+            // might actually be a rounded up version of the memory-reservation
+            // value. If this were to test `byte_capacity` then it would be
+            // possible to grow memory beyond `self.memory_reservation` which
+            // would violate this invariant of compiled code. Hence in this
+            // situation, when the initial size of memory fits within the memory
+            // reservation tunable, the capacity is capped at
+            // `self.memory_reservation` which might be not-page-aligned and
+            // smaller than the byte capacity.
+            if !self.memory_may_move {
+                let mut capacity = self.alloc.byte_capacity();
+                let min = self.ty.minimum_byte_size().unwrap_or(u64::MAX);
+                if min <= u64::try_from(self.memory_reservation).unwrap() {
+                    capacity = capacity.min(self.memory_reservation);
+                }
+                if new_byte_size > capacity {
                     bail!("Memory maximum size exceeded");
                 }
+            }
+
+            // Grow the shadow's allocation first, so that if it fails, the
+            // memory hasn't grown either. Its size follows the memory's below.
+            if let Some(shadow) = &mut self.shadow {
+                shadow.reserve_to(new_byte_size)?;
             }
 
             self.alloc.grow_to(new_byte_size)
@@ -640,7 +671,7 @@ impl LocalMemory {
                     );
                 }
                 if let Some(shadow) = &mut self.shadow {
-                    shadow.grow_to(new_byte_size)?;
+                    shadow.set_byte_size(new_byte_size);
                 }
 
                 Ok(Some((old_byte_size, new_byte_size)))
@@ -662,6 +693,27 @@ impl LocalMemory {
     /// repr(C) struct.
     pub fn vmmemory(&self) -> VMMemoryDefinition {
         vmmemory(&*self.alloc)
+    }
+
+    /// Resizes this memory to `new` bytes, for record/replay checkpoints.
+    /// Bytes beyond the old size read as zero.
+    #[cfg(feature = "rr")]
+    pub fn rr_resize(&mut self, new: usize) -> Result<()> {
+        let old = self.alloc.byte_size();
+        if new > old {
+            // As in `grow`, reserve the shadow's allocation first, so that if
+            // that fails, the memory hasn't grown either.
+            if let Some(shadow) = &mut self.shadow {
+                shadow.reserve_to(new)?;
+            }
+            self.alloc.grow_to(new)?;
+        } else if new < old {
+            rr_shrink(&mut *self.alloc, new)?;
+        }
+        if let Some(shadow) = &mut self.shadow {
+            shadow.resize(new)?;
+        }
+        Ok(())
     }
 
     /// This memory's watchpoint shadow, if compiled code checks it.
@@ -719,6 +771,29 @@ fn vmmemory(alloc: &dyn LinearMemory) -> VMMemoryDefinition {
         base: base.into(),
         current_length: alloc.byte_size().into(),
     }
+}
+
+/// Shrinks `alloc` to `size` bytes, for record/replay checkpoints. Bytes
+/// beyond `size` read as zero after growing again, and are not accessible
+/// until then.
+///
+/// Only Wasmtime's own memories can shrink, not custom `LinearMemory`
+/// implementations.
+#[cfg(feature = "rr")]
+fn rr_shrink(alloc: &mut dyn LinearMemory, size: usize) -> Result<()> {
+    let alloc: &mut dyn core::any::Any = alloc;
+    #[cfg(has_virtual_memory)]
+    if let Some(memory) = alloc.downcast_mut::<MmapMemory>() {
+        return memory.rr_shrink_to(size);
+    }
+    #[cfg(feature = "pooling-allocator")]
+    if let Some(memory) = alloc.downcast_mut::<StaticMemory>() {
+        return memory.rr_shrink_to(size);
+    }
+    if let Some(memory) = alloc.downcast_mut::<MallocMemory>() {
+        return memory.rr_shrink_to(size);
+    }
+    bail!("this kind of linear memory cannot be restored to a smaller size")
 }
 
 /// In the configurations where bounds checks were elided in JIT code (because

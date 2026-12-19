@@ -83,6 +83,23 @@
                             (u64_and (ty_mask ty) (u64_not y))))
       (bor ty x z))
 
+;; Setting or flipping bits that are subsequently masked off is a no-op:
+;;
+;; (x | C1) & C2 --> x & C2, if C1 & C2 == 0
+;; (x ^ C1) & C2 --> x & C2, if C1 & C2 == 0
+(rule band_bor_disjoint_const
+      (simplify (band (fits_in_64 (ty_int ty))
+                      (bor ty x (iconst ty c1))
+                      c2 @ (iconst ty c2_imm)))
+      (if-let true (u64_eq 0 (u64_uextend_imm64 ty (imm64_and ty c1 c2_imm))))
+      (band ty x c2))
+(rule band_bxor_disjoint_const
+      (simplify (band (fits_in_64 (ty_int ty))
+                      (bxor ty x (iconst ty c1))
+                      c2 @ (iconst ty c2_imm)))
+      (if-let true (u64_eq 0 (u64_uextend_imm64 ty (imm64_and ty c1 c2_imm))))
+      (band ty x c2))
+
 ;; (x ^ -1) can be replaced with the `bnot` instruction
 (rule (simplify (bxor ty x (iconst_s ty -1)))
   (bnot ty x))
@@ -103,6 +120,16 @@
 ;; TODO: Explore whether this makes sense for things needing extension too.
 (rule (simplify (bmask $I8 cmp@(icmp _ _ _ _)))
       (ineg $I8 cmp))
+
+;; A condition can have known truthiness even when its exact bits are unknown.
+;; Match both operand orders without relying on prior canonicalization.
+(decl pure multi is_constant_truthy (Value) bool)
+(rule (is_constant_truthy (iconst_u _ 0)) false)
+(rule (is_constant_truthy (iconst_u _ (u64_when_non_zero))) true)
+(rule (is_constant_truthy (bor _ _ (iconst_u _ (u64_when_non_zero)))) true)
+(rule (is_constant_truthy (bor _ (iconst_u _ (u64_when_non_zero)) _)) true)
+(rule (is_constant_truthy (band _ _ (iconst_u _ 0))) false)
+(rule (is_constant_truthy (band _ (iconst_u _ 0) _)) false)
 
 ;; Matches any expressions that preserve "truthiness".
 ;; i.e. If the input is zero it remains zero, and if it is nonzero it can have

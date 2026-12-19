@@ -56,7 +56,9 @@ use core::{fmt, mem, ptr::NonNull};
 /// | &emsp;`wasmtime::Instance`                        | Yes                             |
 /// | &emsp;`wasmtime::Func::call`                      | Yes                             |
 /// | &emsp;Wasm execution                              | Yes                             |
-/// | &emsp;Garbage collector and related APIs          | Not yet                         |
+/// | &emsp;Wasm backtrace capture[^backtraces]         | Not yet                         |
+/// | &emsp;Garbage collector and related APIs          | Yes[^drc]                       |
+/// | &emsp;Exceptions                                  | Yes[^drc]                       |
 /// | &emsp;Component Model with `concurrency_support`  | Not yet                         |
 /// | &emsp;Other instantiation and execution APIs...   | Yes                             |
 /// | **WASI Implementations and Host APIs**            | **Depends**                     |
@@ -64,6 +66,19 @@ use core::{fmt, mem, ptr::NonNull};
 /// | &emsp;`wasmtime_wasi_http`                        | No                              |
 /// | &emsp;`wasmtime_wasi_*`                           | No                              |
 /// | &emsp;Your embedding's APIs / WASI implementation | If *you* implement OOM handling |
+///
+/// [^backtraces]: Capturing and symbolizing a Wasm backtrace when Wasm traps
+/// or when an error propagates out of Wasm (enabled by default; see
+/// `wasmtime::Config::wasm_backtrace_max_frames`) is not yet OOM-safe, so
+/// `Func::call` and Wasm execution may abort on OOM while building the
+/// backtrace. Disable Wasm backtraces with
+/// `Config::wasm_backtrace_max_frames(None)` if you need OOM handling on these
+/// paths.
+///
+/// [^drc]: Except with the deferred reference-counting collector
+/// (`wasmtime::Collector::DeferredReferenceCounting`), which does not handle
+/// OOM. The copying collector (currently the default) and the null collector
+/// do.
 ///
 /// If you encounter an unhandled OOM inside Wasmtime, and it is within a
 /// portion of code where it should be handled, then please [file an

@@ -46,6 +46,7 @@ use wasmtime_wasi::{NamedId, WasiCtxNamedView};
 ///
 ///     wasmtime_wasi_http::p3::bindings::http::types::add_to_linker::<MyStoreState, WasiHttp>(
 ///         &mut linker,
+///         &Default::default(),
 ///         |state| state.http(),
 ///     )?;
 ///     Ok(())
@@ -143,6 +144,9 @@ impl WasiHttpCtx {
     /// be larger than the literal representation of headers on the wire to
     /// account for in-memory Rust-side data structures representing the header
     /// names/values/etc.
+    ///
+    /// Independently of this limit, fields resources are limited to 4096
+    /// distinct field names.
     pub fn set_field_size_limit(&mut self, limit: usize) {
         self.field_size_limit = limit;
     }

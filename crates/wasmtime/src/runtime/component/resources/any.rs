@@ -14,8 +14,9 @@ use crate::component::matching::InstanceType;
 use crate::component::resources::host::{HostResource, HostResourceType};
 use crate::component::resources::{HostResourceIndex, HostResourceTables};
 use crate::component::{ComponentType, Lift, Lower, Resource, ResourceDynamic, ResourceType};
+use crate::component::{Instance, RuntimeInstance};
 use crate::prelude::*;
-use crate::runtime::vm::{UncaughtException, ValRaw};
+use crate::runtime::vm::{CallKind, VMFuncRef, ValRaw};
 use crate::{AsContextMut, StoreContextMut};
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
@@ -128,35 +129,6 @@ impl ResourceAny {
         store: impl AsContextMut,
     ) -> Result<Self> {
         resource.try_into_resource_any(store)
-    }
-
-    /// Creates a new owned resource of type `ty` with the `rep` specified.
-    ///
-    /// Unlike `try_from_resource`, which derives the resource type from a Rust
-    /// type parameter, this takes the type dynamically. It is used to
-    /// synthesize a handle whose type is only known at runtime, such as a
-    /// default value for an `own` result; see
-    /// `Linker::define_unknown_imports_as_default_values`.
-    ///
-    /// No destructor is attached.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `ty` is not host-defined. A guest resource's
-    /// representation belongs to the guest that defines it, so the host
-    /// cannot conjure an instance of one.
-    pub(crate) fn new_own_dynamic(
-        ty: ResourceType,
-        rep: u32,
-        mut store: impl AsContextMut,
-    ) -> Result<Self> {
-        if !ty.is_host_defined() {
-            bail!("cannot synthesize a resource of a non-host-defined type");
-        }
-        let store = store.as_context_mut();
-        let idx =
-            HostResourceTables::new_host(store.0)?.host_resource_lower_own(rep, None, None)?;
-        Ok(ResourceAny::new(idx, ty, true))
     }
 
     /// Attempts to convert this value into a statically typed, host-defined
@@ -276,21 +248,29 @@ impl ResourceAny {
         self.resource_drop_impl(&mut store)
     }
 
-    /// Drops this resource without the `validate_sync_call` check that the
-    /// public [`ResourceAny::resource_drop`] performs.
+    /// Releases this borrowed resource.
     ///
-    /// This is for dropping handles that are already owned by the host while it
-    /// is servicing a guest call, such as the parameters handed to an unknown
-    /// import stubbed by
-    /// [`Linker::define_unknown_imports_as_default_values`](crate::component::Linker::define_unknown_imports_as_default_values).
-    /// Such a stub always runs on a fiber, where `validate_sync_call` would
-    /// reject the public entry point even though the drop itself is the same
-    /// bookkeeping the runtime does whenever a guest drops a handle mid-call.
-    pub(crate) fn resource_drop_in_guest_call<T: 'static>(
-        self,
-        store: &mut StoreContextMut<'_, T>,
-    ) -> Result<()> {
-        self.resource_drop_impl(store)
+    /// Releasing a borrow never runs a destructor, so unlike
+    /// [`ResourceAny::resource_drop`] and friends this can be used however the
+    /// store is being driven.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this resource is owned rather than borrowed; owned
+    /// resources must be destroyed with [`ResourceAny::resource_drop`],
+    /// `ResourceAny::resource_drop_async`, or
+    /// `ResourceAny::resource_drop_concurrent` instead.
+    ///
+    /// Also returns an error if this borrow does not belong to `store` or has
+    /// already been released.
+    pub fn drop_borrow(self, mut store: impl AsContextMut) -> Result<()> {
+        ensure!(
+            !self.owned,
+            "cannot use `drop_borrow` on an owned resource, use `resource_drop` instead"
+        );
+        // This is guaranteed to not actually recursively invoke wasm or other
+        // destructors so it's safe to call.
+        self.resource_drop_impl(&mut store.as_context_mut())
     }
 
     /// Same as [`ResourceAny::resource_drop`] except for use with async stores
@@ -378,45 +358,18 @@ impl ResourceAny {
             _ => unreachable!(),
         };
 
-        let dtor = match slot.dtor {
-            Some(dtor) => dtor.as_non_null(),
-            None => return Ok(()),
+        let Some(dtor) = slot.dtor else {
+            return Ok(());
         };
-        let mut args = [ValRaw::u32(rep)];
 
-        // Setup async-level task infrastructure for this call. This, for
-        // example, prevents the destructor from blocking.
+        // Note that if `slot.instance` is `None` then this is a host resource
+        // being destroyed by the host, which needs no task.
         //
-        // Note that if `slot.instance` is `None` then this is skipped. That
-        // means that this is a host resource being destroyed by the host. In
-        // that case restrictions around blocking and such are exempt.
-        if let Some(instance) = slot.instance {
-            store.0.enter_guest_sync_call(false, instance)?;
-        }
-
-        // This should be safe because `dtor` has been checked to belong to the
-        // `store` provided which means it's valid and still alive. Additionally
-        // destructors have al been previously type-checked and are guaranteed
-        // to take one i32 argument and return no results, so the parameters
-        // here should be configured correctly.
-        let result = unsafe {
-            crate::Func::call_unchecked_raw(
-                store,
-                dtor,
-                NonNull::from(&mut args),
-                UncaughtException::Trap,
-            )
-        };
-        if result.is_err() {
-            store.0.set_trapped();
-        }
-        result?;
-
-        if slot.instance.is_some() {
-            store.0.exit_guest_sync_call()?;
-        }
-
-        Ok(())
+        // SAFETY: `dtor` has been checked to belong to the `store` provided,
+        // which means it's valid and still alive. Additionally destructors
+        // have all been previously type-checked and are guaranteed to take one
+        // i32 argument and return no results.
+        unsafe { call_destructor(store, dtor.as_non_null(), rep, slot.instance) }
     }
 
     fn lower_to_index<U>(&self, cx: &mut LowerContext<'_, U>, ty: InterfaceType) -> Result<u32> {
@@ -520,4 +473,58 @@ unsafe impl Lift for ResourceAny {
         let index = u32::linear_lift_from_memory(cx, InterfaceType::U32, bytes)?;
         ResourceAny::lift_from_index(cx, ty, index)
     }
+}
+
+/// Runs the destructor `dtor` of a resource on its `rep`, as both the
+/// `resource.drop` intrinsic and [`ResourceAny::resource_drop`] do once they
+/// have destroyed the resource.
+///
+/// The destructor of a resource that a component instance defined runs in a
+/// new sync task in `instance`, as the canonical ABI specifies. That task
+/// starts with zeroed `context.{get,set}` slots, and the caller's slots are
+/// restored afterwards. A host-defined resource's destructor, with `instance`
+/// of `None`, runs without one.
+///
+/// The `resource.drop` intrinsic calls this through
+/// `VMStore::call_resource_destructor`.
+///
+/// A trap, or an exception that the destructor does not catch, traps the
+/// store.
+///
+/// # Safety
+///
+/// `dtor` must belong to `store`, and must take one `i32` and return nothing.
+pub(crate) unsafe fn call_destructor<T: 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    dtor: NonNull<VMFuncRef>,
+    rep: u32,
+    instance: Option<RuntimeInstance>,
+) -> Result<()> {
+    if let Some(instance) = instance {
+        store.0.enter_guest_sync_call(false, instance)?;
+    }
+
+    let mut args = [ValRaw::u32(rep)];
+    // SAFETY: per this function's contract, `dtor` is alive and has this
+    // signature.
+    let result = unsafe {
+        crate::Func::call_unchecked_raw(store, dtor, NonNull::from(&mut args), CallKind::Component)
+    };
+    // `call_unchecked_raw` traps the store if the destructor fails, but not if
+    // a call hook fails before it runs, and any failure must trap it, as with
+    // other calls into components.
+    if result.is_err() {
+        store.0.set_trapped();
+    }
+    result?;
+
+    if let Some(instance) = instance {
+        let instance = Instance::from_wasmtime(store.0, instance.instance);
+        store
+            .0
+            .component_resource_tables(Some(instance))?
+            .validate_scope_exit()?;
+        store.0.exit_guest_sync_call()?;
+    }
+    Ok(())
 }

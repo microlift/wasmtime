@@ -28,6 +28,11 @@ impl TestConfig {
     /// the target, or the pooling allocator.
     pub fn apply(&self, opts: &mut CommonOptions) -> Result<()> {
         self.apply_features(opts);
+        if self.guest_debug() {
+            // Guest debugging is incompatible with signals-based traps.
+            opts.debug.guest_debug = Some(true);
+            opts.opts.signals_based_traps = Some(false);
+        }
         let mut flags = self.flags()?;
         opts.merge(&mut flags)?;
 
@@ -64,7 +69,6 @@ impl TestConfig {
             custom_page_sizes,
             multi_memory,
             threads,
-            shared_everything_threads,
             gc,
             function_references,
             relaxed_simd,
@@ -94,6 +98,7 @@ impl TestConfig {
 
             // Not features.
             hogs_memory: _,
+            guest_debug: _,
             spec_test: _,
             flags: _,
         } = *self;
@@ -117,7 +122,6 @@ impl TestConfig {
         w.custom_page_sizes = Some(on(custom_page_sizes));
         w.multi_memory = Some(on(multi_memory));
         w.threads = Some(on(threads));
-        w.shared_everything_threads = Some(on(shared_everything_threads));
         w.gc = Some(gc);
         w.function_references = Some(function_references);
         w.relaxed_simd = Some(relaxed_simd);

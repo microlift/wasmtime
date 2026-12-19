@@ -15,7 +15,6 @@ mod call_hook;
 mod dynamic;
 mod fixed_length_list;
 mod func;
-mod handle_table_limit;
 mod import;
 mod instance;
 mod linker;
@@ -107,6 +106,25 @@ impl ApiStyle {
             }
         }
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn map_type_enabled_by_default() -> Result<()> {
+    let engine = wasmtime::Engine::default();
+    Component::new(&engine, "(component (type (map string u32)))")?;
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn implements_enabled_by_default() -> Result<()> {
+    let engine = wasmtime::Engine::default();
+    Component::new(
+        &engine,
+        r#"(component (import "a" (implements "a:b/c") (instance)))"#,
+    )?;
+    Ok(())
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

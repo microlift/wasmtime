@@ -147,12 +147,16 @@ fn i31ref_table_get() -> Result<()> {
                 let val = table.get(&mut store, i).unwrap();
                 assert_eq!(init.is_null(), val.is_null());
                 assert_eq!(
-                    init.as_any()
-                        .expect("is anyref")
-                        .map(|a| a.as_i31(&store).expect("is in scope")),
-                    val.as_any()
-                        .expect("is anyref")
-                        .map(|a| a.as_i31(&store).expect("is in scope"))
+                    init.as_any().expect("is anyref").map(|a| a
+                        .to_unrooted(&store)
+                        .unwrap()
+                        .as_i31(&store)
+                        .expect("is in scope")),
+                    val.as_any().expect("is anyref").map(|a| a
+                        .to_unrooted(&store)
+                        .unwrap()
+                        .as_i31(&store)
+                        .expect("is in scope"))
                 )
             }
         }
@@ -197,14 +201,16 @@ fn i31ref_table_set() -> Result<()> {
                     let actual = table.get(&mut store, i).unwrap();
                     assert_eq!(expected.is_null(), actual.is_null());
                     assert_eq!(
-                        expected
-                            .as_any()
-                            .expect("is anyref")
-                            .map(|a| a.as_i31(&store).expect("is in scope")),
-                        actual
-                            .as_any()
-                            .expect("is anyref")
-                            .map(|a| a.as_i31(&store).expect("is in scope"))
+                        expected.as_any().expect("is anyref").map(|a| a
+                            .to_unrooted(&store)
+                            .unwrap()
+                            .as_i31(&store)
+                            .expect("is in scope")),
+                        actual.as_any().expect("is anyref").map(|a| a
+                            .to_unrooted(&store)
+                            .unwrap()
+                            .as_i31(&store)
+                            .expect("is in scope"))
                     )
                 }
             }
@@ -237,7 +243,7 @@ fn i31ref_table_grow() -> Result<()> {
             assert!(table.get(&mut store, i).is_none());
         }
         let expected = I31::wrapping_u32(42);
-        let grow_val = AnyRef::from_i31(&mut store, expected);
+        let grow_val = AnyRef::from_i31(&mut store, expected).to_rooted(&mut store)?;
         table.grow(&mut store, 10, grow_val.into())?;
         for i in 10..20 {
             let actual = table.get(&mut store, i).unwrap();
@@ -246,6 +252,8 @@ fn i31ref_table_grow() -> Result<()> {
                     .as_any()
                     .expect("is anyref")
                     .expect("is non null")
+                    .to_unrooted(&store)
+                    .unwrap()
                     .as_i31(&store)
                     .expect("is in scope")
                     .expect("is i31"),
@@ -271,7 +279,7 @@ fn i31ref_table_fill() -> Result<()> {
     let table = Table::new(&mut store, table_ty, Ref::Any(None))?;
 
     let expected = I31::wrapping_u32(42);
-    let fill_val = AnyRef::from_i31(&mut store, expected);
+    let fill_val = AnyRef::from_i31(&mut store, expected).to_rooted(&mut store)?;
     let dst = 3;
     let len = 4;
     table.fill(&mut store, dst, fill_val.into(), len)?;
@@ -287,6 +295,8 @@ fn i31ref_table_fill() -> Result<()> {
                 .as_any()
                 .expect("is anyref")
                 .expect("is non null")
+                .to_unrooted(&store)
+                .unwrap()
                 .as_i31(&store)
                 .expect("is in scope")
                 .expect("is i31"),
@@ -314,7 +324,7 @@ fn i31ref_table_copy() -> Result<()> {
     let dst_table = Table::new(&mut store, table_ty.clone(), Ref::Any(None))?;
 
     let expected = I31::wrapping_u32(42);
-    let init_val = AnyRef::from_i31(&mut store, expected);
+    let init_val = AnyRef::from_i31(&mut store, expected).to_rooted(&mut store)?;
     let src_table = Table::new(&mut store, table_ty, init_val.into())?;
 
     let dst_index = 1;
@@ -335,6 +345,8 @@ fn i31ref_table_copy() -> Result<()> {
                 .as_any()
                 .expect("is anyref")
                 .expect("is non null")
+                .to_unrooted(&store)
+                .unwrap()
                 .as_i31(&store)
                 .expect("is in scope")
                 .expect("is i31"),

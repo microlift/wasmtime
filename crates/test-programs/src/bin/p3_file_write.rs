@@ -1,26 +1,6 @@
 use futures::join;
-use test_programs::p3::wasi::filesystem::types::{
-    Descriptor, DescriptorFlags, ErrorCode, OpenFlags, PathFlags,
-};
-use test_programs::p3::{wasi, wit_stream};
-
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        let preopens = wasi::filesystem::preopens::get_directories();
-        let (dir, _) = &preopens[0];
-
-        test_file_long_write(dir, "long_write.txt").await;
-        Ok(())
-    }
-}
-
-fn main() {
-    unreachable!()
-}
+use wasip3::filesystem::types::{Descriptor, DescriptorFlags, ErrorCode, OpenFlags, PathFlags};
+use wasip3::wit_stream;
 
 async fn test_file_long_write(dir: &Descriptor, filename: &str) {
     let mut content = Vec::new();
@@ -120,4 +100,15 @@ async fn test_file_long_write(dir: &Descriptor, filename: &str) {
             assert_eq!(result.len(), 1);
         },
     };
+}
+
+fn main() {
+    wit_bindgen::block_on(async {
+        let preopens = wasip3::filesystem::preopens::get_directories();
+        let (dir, _) = &preopens[0];
+
+        test_file_long_write(dir, "long_write.txt").await;
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }

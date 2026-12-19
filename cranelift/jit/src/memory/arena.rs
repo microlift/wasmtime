@@ -1,9 +1,9 @@
 use std::io;
-use std::mem::ManuallyDrop;
 use std::ptr;
 
-use cranelift_module::ModuleResult;
+use cranelift_module::{ModuleError, ModuleResult};
 
+use super::sys::{self, Protection};
 use super::{BranchProtection, JITMemoryKind, JITMemoryProvider};
 
 fn align_up(addr: usize, align: usize) -> usize {
@@ -16,15 +16,15 @@ struct Segment {
     ptr: *mut u8,
     len: usize,
     position: usize,
-    target_prot: region::Protection,
+    target_prot: Protection,
     finalized: bool,
 }
 
 impl Segment {
-    fn new(ptr: *mut u8, len: usize, target_prot: region::Protection) -> Self {
+    fn new(ptr: *mut u8, len: usize, target_prot: Protection) -> io::Result<Self> {
         // Segments are created on page boundaries.
-        debug_assert_eq!(ptr as usize % region::page::size(), 0);
-        debug_assert_eq!(len % region::page::size(), 0);
+        debug_assert_eq!(ptr as usize % sys::page_size(), 0);
+        debug_assert_eq!(len % sys::page_size(), 0);
         let mut segment = Segment {
             ptr,
             len,
@@ -34,34 +34,35 @@ impl Segment {
         };
         // Set segment to read-write for initialization. The target permissions
         // will be applied in `finalize`.
-        segment.set_rw();
-        segment
+        segment.set_rw(len)?;
+        Ok(segment)
     }
 
-    fn set_rw(&mut self) {
-        unsafe {
-            region::protect(self.ptr, self.len, region::Protection::READ_WRITE)
-                .expect("unable to change memory protection for jit memory segment");
-        }
+    fn set_rw(&mut self, len: usize) -> io::Result<()> {
+        unsafe { sys::commit(self.ptr, len) }
     }
 
-    fn finalize(&mut self, branch_protection: BranchProtection) {
+    fn finalize(&mut self, branch_protection: BranchProtection) -> ModuleResult<()> {
         if self.finalized {
-            return;
+            return Ok(());
         }
 
         // Executable regions are handled separately to correctly deal with
         // branch protection and cache coherence.
-        if self.target_prot == region::Protection::READ_EXECUTE {
-            super::set_readable_and_executable(self.ptr, self.len, branch_protection)
-                .expect("unable to set memory protection for jit memory segment");
+        if self.target_prot == Protection::ReadExecute {
+            super::set_readable_and_executable(self.ptr, self.len, branch_protection)?;
         } else {
             unsafe {
-                region::protect(self.ptr, self.len, self.target_prot)
-                    .expect("unable to change memory protection for jit memory segment");
+                sys::protect(self.ptr, self.len, self.target_prot).map_err(|e| {
+                    ModuleError::Backend(
+                        anyhow::Error::new(e)
+                            .context("unable to change memory protection for jit memory segment"),
+                    )
+                })?;
             }
         }
         self.finalized = true;
+        Ok(())
     }
 
     // Note: We do pointer arithmetic on `ptr` passed to `Segment::new` here.
@@ -87,14 +88,12 @@ impl Segment {
 /// addresses throughout the lifetime of the JIT.
 ///
 /// Depending on the underlying platform, requesting large parts of the address
-/// space to be allocated might fail. This implementation currently doesn't do
-/// overcommit on Windows.
+/// space to be allocated might fail.
 ///
 /// Note: Memory will be leaked by default unless
 /// [`JITMemoryProvider::free_memory`] is called to ensure function pointers
 /// remain valid for the remainder of the program's life.
 pub struct ArenaMemoryProvider {
-    alloc: ManuallyDrop<Option<region::Allocation>>,
     ptr: *mut u8,
     size: usize,
     position: usize,
@@ -105,17 +104,11 @@ unsafe impl Send for ArenaMemoryProvider {}
 
 impl ArenaMemoryProvider {
     /// Create a new memory region with the given size.
-    pub fn new_with_size(reserve_size: usize) -> Result<Self, region::Error> {
-        let size = align_up(reserve_size, region::page::size());
-        // Note: The region crate uses `MEM_RESERVE | MEM_COMMIT` on Windows.
-        // This means that allocations that exceed the page file plus system
-        // memory will fail here.
-        // https://github.com/darfink/region-rs/pull/34
-        let mut alloc = region::alloc(size, region::Protection::NONE)?;
-        let ptr = alloc.as_mut_ptr();
+    pub fn new_with_size(reserve_size: usize) -> io::Result<Self> {
+        let size = align_up(reserve_size, sys::page_size());
+        let ptr = sys::reserve(size)?;
 
         Ok(Self {
-            alloc: ManuallyDrop::new(Some(alloc)),
             segments: Vec::new(),
             ptr,
             size,
@@ -127,11 +120,11 @@ impl ArenaMemoryProvider {
         &mut self,
         size: usize,
         align: u64,
-        protection: region::Protection,
+        protection: Protection,
     ) -> io::Result<*mut u8> {
         let align = usize::try_from(align).expect("alignment too big");
         assert!(
-            align <= region::page::size(),
+            align <= sys::page_size(),
             "alignment over page size is not supported"
         );
 
@@ -147,13 +140,13 @@ impl ArenaMemoryProvider {
         // Can we resize the last segment?
         if let Some(segment) = self.segments.iter_mut().last() {
             if segment.target_prot == protection && !segment.finalized {
-                let additional_size = align_up(size, region::page::size());
+                let additional_size = align_up(size, sys::page_size());
 
                 // If our reserved arena can fit the additional size, extend the
                 // last segment.
                 if self.position + additional_size <= self.size {
+                    segment.set_rw(segment.len + additional_size)?;
                     segment.len += additional_size;
-                    segment.set_rw();
                     self.position += additional_size;
                     return Ok(segment.allocate(size, align));
                 }
@@ -166,12 +159,8 @@ impl ArenaMemoryProvider {
         Ok(self.segments[i].allocate(size, align))
     }
 
-    fn allocate_segment(
-        &mut self,
-        size: usize,
-        target_prot: region::Protection,
-    ) -> Result<(), io::Error> {
-        let size = align_up(size, region::page::size());
+    fn allocate_segment(&mut self, size: usize, target_prot: Protection) -> Result<(), io::Error> {
+        let size = align_up(size, sys::page_size());
         let ptr = unsafe { self.ptr.add(self.position) };
         if self.position + size > self.size {
             return Err(io::Error::new(
@@ -179,18 +168,22 @@ impl ArenaMemoryProvider {
                 "pre-allocated jit memory region exhausted",
             ));
         }
+        let segment = Segment::new(ptr, size, target_prot)?;
         self.position += size;
-        self.segments.push(Segment::new(ptr, size, target_prot));
+        self.segments.push(segment);
         Ok(())
     }
 
-    pub(crate) fn finalize(&mut self, branch_protection: BranchProtection) {
+    pub(crate) fn finalize(&mut self, branch_protection: BranchProtection) -> ModuleResult<()> {
         for segment in &mut self.segments {
-            segment.finalize(branch_protection);
+            segment.finalize(branch_protection)?;
         }
 
         // Flush any in-flight instructions from the pipeline
-        wasmtime_jit_icache_coherence::pipeline_flush_mt().expect("Failed pipeline flush");
+        wasmtime_jit_icache_coherence::pipeline_flush_mt()
+            .map_err(|e| super::icache_error("Failed pipeline flush", e))?;
+
+        Ok(())
     }
 
     /// Frees the allocated memory region, which would be leaked otherwise.
@@ -200,8 +193,9 @@ impl ArenaMemoryProvider {
             return;
         }
         self.segments.clear();
-        // Drop the allocation, freeing memory.
-        let _: Option<region::Allocation> = self.alloc.take();
+        unsafe {
+            sys::release(self.ptr, self.size).expect("failed to release jit memory");
+        }
         self.ptr = ptr::null_mut();
     }
 }
@@ -226,9 +220,9 @@ impl JITMemoryProvider for ArenaMemoryProvider {
             size,
             align,
             match kind {
-                JITMemoryKind::Executable => region::Protection::READ_EXECUTE,
-                JITMemoryKind::Writable => region::Protection::READ_WRITE,
-                JITMemoryKind::ReadOnly => region::Protection::READ,
+                JITMemoryKind::Executable => Protection::ReadExecute,
+                JITMemoryKind::Writable => Protection::ReadWrite,
+                JITMemoryKind::ReadOnly => Protection::Read,
             },
         )
     }
@@ -238,8 +232,7 @@ impl JITMemoryProvider for ArenaMemoryProvider {
     }
 
     fn finalize(&mut self, branch_protection: BranchProtection) -> ModuleResult<()> {
-        self.finalize(branch_protection);
-        Ok(())
+        self.finalize(branch_protection)
     }
 }
 
@@ -264,8 +257,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_pointer_width = "64", not(target_os = "windows")))]
-    // Windows: See https://github.com/darfink/region-rs/pull/34
+    #[cfg(target_pointer_width = "64")]
     fn large_virtual_allocation() {
         // We should be able to request 1TB of virtual address space on 64-bit
         // platforms. Physical memory should be committed as we go.
@@ -273,7 +265,7 @@ mod tests {
         let mut arena = ArenaMemoryProvider::new_with_size(reserve_size).unwrap();
         let ptr = arena.allocate(1, 1, JITMemoryKind::Writable).unwrap();
         assert_eq!(ptr.addr(), arena.ptr.addr());
-        arena.finalize(BranchProtection::None);
+        arena.finalize(BranchProtection::None).unwrap();
         unsafe { ptr.write_volatile(42) };
         unsafe { arena.free_memory() };
     }

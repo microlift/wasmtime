@@ -486,8 +486,6 @@ wasmtime_option_group! {
         pub threads: Option<bool>,
         /// Configure the ability to create a `shared` memory.
         pub shared_memory: Option<bool>,
-        /// Configure support for the shared-everything-threads proposal.
-        pub shared_everything_threads: Option<bool>,
         /// Configure support for the memory64 proposal.
         pub memory64: Option<bool>,
         /// Configure support for the component-model proposal.
@@ -572,7 +570,7 @@ wasmtime_option_group! {
         pub cli_exit_with_code: Option<bool>,
         /// Deprecated alias for `cli`
         pub common: Option<bool>,
-        /// Enable support for WASI neural network imports (experimental)
+        /// Deprecated and unused
         pub nn: Option<bool>,
         /// Enable support for WASI threading imports (experimental). Implies preview2=false.
         pub threads: Option<bool>,
@@ -598,14 +596,7 @@ wasmtime_option_group! {
         /// Implement WASI Preview1 using new Preview2 implementation (true, default) or legacy
         /// implementation (false)
         pub preview2: Option<bool>,
-        /// Pre-load machine learning graphs (i.e., models) for use by wasi-nn.
-        ///
-        /// Each use of the flag will preload a ML model from the host directory
-        /// using the given model encoding. The model will be mapped to the
-        /// directory name: e.g., `--wasi-nn-graph openvino:/foo/bar` will preload
-        /// an OpenVINO model named `bar`. Note that which model encodings are
-        /// available is dependent on the backends implemented in the
-        /// `wasmtime_wasi_nn` crate.
+        /// Deprecated and unused
         #[serde(skip)]
         pub nn_graph: Vec<WasiNnGraph>,
         /// Flag for WASI preview2 to inherit the host's network within the
@@ -673,14 +664,24 @@ wasmtime_option_group! {
 wasmtime_option_group! {
     #[env = "RECORD"]
     pub struct RecordOptions {
-        /// Filename for the recorded execution trace (or empty string to skip writing a file).
+        /// Filename for the recorded execution trace (or empty string
+        /// to activate the recording infrastructure but skip writing
+        /// a file).
+        ///
+        /// `wasmtime serve` records each request instance to its own
+        /// trace, `PATH.N`.
         pub path: Option<String>,
-        /// Include (optional) signatures to facilitate validation checks during replay
-        /// (see `wasmtime replay` for details).
-        pub validation_metadata: Option<bool>,
-        /// Window size of internal buffering for record events (large windows offer more opportunities
-        /// for coalescing events at the cost of memory usage).
-        pub event_window_size: Option<usize>,
+        /// Write a trace bundle. Ordinarily, recording writes a trace
+        /// file that contains events but not the original Wasm
+        /// bytecode, so replaying also requires the original Wasm
+        /// file(s) that were executed. (They are referred to by hash
+        /// in the trace file, so it will be ensured that replay uses
+        /// the correct ones). Wasmtime can optionally produce a
+        /// "bundle", which is a directory containing the actual trace
+        /// plus all Wasm modules necessary to replay. `wasmtime
+        /// replay` natively understands how to replay this bundle as
+        /// well.
+        pub bundle: Option<bool>,
     }
 
     enum Record {
@@ -859,11 +860,6 @@ static WASM_FEATURE_OPTIONS: &[(WasmFeatures, fn(&WasmOptions) -> Option<bool>, 
     (F::COMPACT_IMPORTS, |w| w.compact_imports, None),
     (F::EXTENDED_CONST, |w| w.extended_const, None),
     (F::THREADS, |w| w.threads, None),
-    (
-        F::SHARED_EVERYTHING_THREADS,
-        |w| w.shared_everything_threads,
-        None,
-    ),
     (F::GC, |w| w.gc, None),
     (F::GC_TYPES, |w| w.gc_support, Some("gc-support")),
     (F::REFERENCE_TYPES, |w| w.reference_types, None),
@@ -1477,12 +1473,43 @@ impl CommonOptions {
         match_feature! {
             ["rr" : &record.path]
             _path => {
-                bail!("recording configuration for `rr` feature is not supported yet");
+                config.rr(Some(wasmtime::RrConfig::Recording));
             },
             _ => err,
         }
 
         Ok(())
+    }
+
+    /// Returns the [`wasmtime::StoreLimits`] described by the `-W` options.
+    ///
+    /// Note that [`CommonOptions::config`] or [`CommonOptions::apply_config`]
+    /// should be called before this to ensure options are processed internally
+    /// correctly.
+    #[cfg(feature = "runtime")]
+    pub fn store_limits(&self) -> wasmtime::StoreLimits {
+        debug_assert!(self.configured, "`config` or `apply_config` not called");
+        let mut limits = wasmtime::StoreLimitsBuilder::new();
+        if let Some(max) = self.wasm.max_memory_size {
+            limits = limits.memory_size(max);
+        }
+        if let Some(max) = self.wasm.max_table_elements {
+            limits = limits.table_elements(max);
+        }
+        if let Some(max) = self.wasm.max_instances {
+            limits = limits.instances(max);
+        }
+        if let Some(max) = self.wasm.max_tables {
+            limits = limits.tables(max);
+        }
+        if let Some(max) = self.wasm.max_memories {
+            limits = limits.memories(max);
+        }
+        if let Some(enable) = self.wasm.trap_on_grow_failure {
+            limits = limits.trap_on_grow_failure(enable);
+        }
+
+        limits.build()
     }
 
     /// Applies the per-`Store` options in `self` to `store`.
@@ -1735,9 +1762,6 @@ impl CommonOptions {
                 multi_value: Some(features.contains(WasmFeatures::MULTI_VALUE)),
                 reference_types: Some(features.contains(WasmFeatures::REFERENCE_TYPES)),
                 relaxed_simd: Some(features.contains(WasmFeatures::RELAXED_SIMD)),
-                shared_everything_threads: Some(
-                    features.contains(WasmFeatures::SHARED_EVERYTHING_THREADS),
-                ),
                 simd: Some(features.contains(WasmFeatures::SIMD)),
                 stack_switching: Some(features.contains(WasmFeatures::STACK_SWITCHING)),
                 tail_call: Some(features.contains(WasmFeatures::TAIL_CALL)),
@@ -1919,6 +1943,34 @@ mod tests {
             assert_eq!(
                 parsed_collector, expected,
                 "Mismatch for input '{collector_value}'. Parsed: {parsed_collector:?}, Expected: {expected:?}",
+            );
+        }
+
+        // Timeout: zero is rejected, as it is on the command line
+        for (timeout_value, expected) in [
+            (
+                "{ secs = 5, nanos = 0 }",
+                Some(std::time::Duration::from_secs(5)),
+            ),
+            (
+                "{ secs = 0, nanos = 1 }",
+                Some(std::time::Duration::from_nanos(1)),
+            ),
+            ("{ secs = 0, nanos = 0 }", None), // should fail
+        ] {
+            let toml = format!(
+                r#"
+                    [wasm]
+                    timeout = {timeout_value}
+                "#,
+            );
+            let parsed_timeout = toml::from_str::<CommonOptions>(&toml)
+                .ok()
+                .and_then(|common_options| common_options.wasm.timeout)
+                .map(|timeout| *timeout);
+            assert_eq!(
+                parsed_timeout, expected,
+                "Mismatch for input '{timeout_value}'. Parsed: {parsed_timeout:?}, Expected: {expected:?}",
             );
         }
     }

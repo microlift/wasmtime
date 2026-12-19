@@ -1,12 +1,8 @@
 use futures::join;
-use test_programs::p3::wasi::http::client;
-use test_programs::p3::wasi::http::types::{Headers, Method, Request, Response, Scheme};
-use test_programs::p3::{wit_future, wit_stream};
+use wasip3::http::client;
+use wasip3::http::types::{Headers, Method, Request, Response, Scheme};
+use wasip3::{wit_future, wit_stream};
 use wit_bindgen::StreamResult;
-
-struct Component;
-
-test_programs::p3::export!(Component);
 
 fn bytes(offset: &mut usize, len: usize) -> Vec<u8> {
     const PATTERN_LEN: usize = 251;
@@ -23,17 +19,10 @@ fn bytes(offset: &mut usize, len: usize) -> Vec<u8> {
 }
 
 fn addr() -> String {
-    test_programs::p3::wasi::cli::environment::get_environment()
+    wasip3::cli::environment::get_environment()
         .into_iter()
         .find_map(|(k, v)| k.eq("HTTP_SERVER").then_some(v))
         .unwrap()
-}
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        test_chunked_write().await;
-        Ok(())
-    }
 }
 
 async fn test_chunked_write() {
@@ -87,5 +76,9 @@ async fn send_and_collect(request: Request) -> Vec<u8> {
 }
 
 fn main() {
-    unreachable!()
+    wit_bindgen::block_on(async {
+        test_chunked_write().await;
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }

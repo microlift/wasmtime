@@ -110,7 +110,8 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         // Stack space.
         let mut next_stack: u32 = 0;
 
-        let ret_area_ptr = if add_ret_area_ptr {
+        let is_tail = call_conv.is_tail();
+        let ret_area_ptr = if add_ret_area_ptr && !is_tail {
             assert!(ArgsOrRets::Args == args_or_rets);
             next_x_reg += 1;
             Some(ABIArg::reg(
@@ -181,6 +182,30 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                 purpose: param.purpose,
             });
         }
+
+        let ret_area_ptr = if add_ret_area_ptr && is_tail {
+            assert!(ArgsOrRets::Args == args_or_rets);
+            Some(if next_x_reg <= x_end {
+                ABIArg::reg(
+                    x_reg(next_x_reg).to_real_reg().unwrap(),
+                    I64,
+                    ir::ArgumentExtension::None,
+                    ir::ArgumentPurpose::Normal,
+                )
+            } else {
+                next_stack = align_to(next_stack, 8);
+                let offset = next_stack as i64;
+                next_stack += 8;
+                ABIArg::stack(
+                    offset,
+                    I64,
+                    ir::ArgumentExtension::None,
+                    ir::ArgumentPurpose::Normal,
+                )
+            })
+        } else {
+            ret_area_ptr
+        };
         let pos = if let Some(ret_area_ptr) = ret_area_ptr {
             args.push_non_formal(ret_area_ptr);
             Some(args.args().len() - 1)
@@ -284,6 +309,13 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         insts
     }
 
+    fn gen_stack_lower_bound_jump(limit_reg: Reg, handler: &ExternalName) -> SmallInstVec<Inst> {
+        smallvec![Inst::StackLimitJump {
+            limit: limit_reg,
+            handler: Box::new(handler.clone()),
+        }]
+    }
+
     fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Inst {
         Inst::LoadAddr {
             rd: into_reg,
@@ -291,14 +323,24 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         }
     }
 
-    fn gen_load_base_offset(into_reg: Writable<Reg>, base: Reg, offset: i32, ty: Type) -> Inst {
+    fn gen_load_base_offset(
+        into_reg: Writable<Reg>,
+        base: Reg,
+        offset: i32,
+        ty: Type,
+    ) -> SmallInstVec<Inst> {
         let mem = AMode::RegOffset(base, offset as i64);
-        Inst::gen_load(into_reg, mem, ty, MemFlagsData::trusted())
+        smallvec![Inst::gen_load(into_reg, mem, ty, MemFlagsData::trusted())]
     }
 
-    fn gen_store_base_offset(base: Reg, offset: i32, from_reg: Reg, ty: Type) -> Inst {
+    fn gen_store_base_offset(
+        base: Reg,
+        offset: i32,
+        from_reg: Reg,
+        ty: Type,
+    ) -> SmallInstVec<Inst> {
         let mem = AMode::RegOffset(base, offset as i64);
-        Inst::gen_store(mem, from_reg, ty, MemFlagsData::trusted())
+        smallvec![Inst::gen_store(mem, from_reg, ty, MemFlagsData::trusted())]
     }
 
     fn gen_sp_reg_adjust(amount: i32) -> SmallInstVec<Inst> {
@@ -483,8 +525,16 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                     MemFlagsData::trusted(),
                 ));
 
-                // Finally, sync the frame pointer with SP
+                // Finally, sync the frame pointer with SP and update the
+                // unwind rules to point to the relocated frame record.
                 insts.push(Inst::gen_move(writable_fp_reg(), stack_reg(), I64));
+                if flags.unwind_info() {
+                    insts.push(Inst::Unwind {
+                        inst: UnwindInst::FrameRecordMoved {
+                            size: incoming_args_diff,
+                        },
+                    });
+                }
             }
         }
 
@@ -877,13 +927,14 @@ const DEFAULT_CLOBBERS: PRegSet = PRegSet::empty()
     .with(pv_reg(31));
 
 const ALL_CLOBBERS: PRegSet = PRegSet::empty()
-    // Specials: x0 is the zero register; x1 is the return address; x2 is SP.
+    // Specials: x0 is the zero register; x1 is the return address; x2 is SP;
+    // x8 is FP (it is saved/restored by the prologue/epilogue as part of the
+    // frame setup, and must not be treated as a clobber).
     .with(px_reg(3))
     .with(px_reg(4))
     .with(px_reg(5))
     .with(px_reg(6))
     .with(px_reg(7))
-    .with(px_reg(8))
     .with(px_reg(9))
     .with(px_reg(10))
     .with(px_reg(11))

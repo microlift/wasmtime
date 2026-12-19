@@ -446,19 +446,12 @@ where
     ) -> Result<()> {
         let entered_host_task = store.0.host_task_create()?;
 
-        let mut lift = LiftContext::new(store.0.store_opaque_mut(), options, instance)?;
+        let mut lift = LiftContext::new(&mut **store.0, options, instance)?;
         let (params, rest) = self.load_params(&mut lift, ty, MAX_FLAT_PARAMS, storage)?;
 
         let ret = self
             .run(store.as_context_mut(), params)
             .finish_sync(store.0, entered_host_task)?;
-
-        // If the store was poisoned while the host function ran, e.g. because
-        // it made a nested call back into the guest which failed but then
-        // returned normally, then don't let the guest continue running.
-        if store.0.component_trapped() {
-            bail!(crate::Trap::CannotEnterComponent);
-        }
 
         let mut lower = LowerContext::new(store, options, instance);
         let fty = &lower.types[ty];
@@ -510,7 +503,7 @@ where
 
         // Lift the parameters, either from flat storage or from linear
         // memory.
-        let mut lift = LiftContext::new(store.0.store_opaque_mut(), options, instance)?;
+        let mut lift = LiftContext::new(&mut **store.0, options, instance)?;
         let (params, rest) = self.load_params(&mut lift, ty, MAX_FLAT_ASYNC_PARAMS, storage)?;
 
         // Load/validate the return pointer, if present.
@@ -535,7 +528,7 @@ where
             entered_host_task,
             Self::RESULT_MAY_REQUIRE_REALLOC,
             move |store, ret, immediate, materialized_host_task| {
-                let mut lower = if Self::RESULT_MAY_REQUIRE_REALLOC {
+                let mut lower = if ret.is_some() && Self::RESULT_MAY_REQUIRE_REALLOC {
                     LowerContext::new(store, options, instance)
                 } else {
                     LowerContext::new_without_realloc(store, options, instance)

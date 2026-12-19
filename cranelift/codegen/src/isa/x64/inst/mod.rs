@@ -93,6 +93,7 @@ impl Inst {
             | Inst::MovFromPReg { .. }
             | Inst::MovToPReg { .. }
             | Inst::StackProbeLoop { .. }
+            | Inst::StackLimitJump { .. }
             | Inst::Args { .. }
             | Inst::Rets { .. }
             | Inst::StackSwitchBasic { .. }
@@ -141,18 +142,18 @@ impl Inst {
 
     pub(crate) fn addq_mi(dst: Writable<Reg>, simm32: i32) -> Self {
         let inst = if let Ok(simm8) = i8::try_from(simm32) {
-            asm::inst::addq_mi_sxb::new(dst, simm8).into()
+            asm::inst::add_mi64_sxb::new(dst, simm8).into()
         } else {
-            asm::inst::addq_mi_sxl::new(dst, simm32).into()
+            asm::inst::add_mi64_sxl::new(dst, simm32).into()
         };
         Inst::External { inst }
     }
 
     pub(crate) fn subq_mi(dst: Writable<Reg>, simm32: i32) -> Self {
         let inst = if let Ok(simm8) = i8::try_from(simm32) {
-            asm::inst::subq_mi_sxb::new(dst, simm8).into()
+            asm::inst::sub_mi64_sxb::new(dst, simm8).into()
         } else {
-            asm::inst::subq_mi_sxl::new(dst, simm32).into()
+            asm::inst::sub_mi64_sxl::new(dst, simm32).into()
         };
         Inst::External { inst }
     }
@@ -169,13 +170,13 @@ impl Inst {
             OperandSize::Size64 => match u32::try_from(simm64) {
                 // If `simm64` is zero-extended use `movl` which zeros the
                 // upper bits.
-                Ok(imm32) => asm::inst::movl_oi::new(dst, imm32).into(),
+                Ok(imm32) => asm::inst::mov_oi32::new(dst, imm32).into(),
                 _ => match i32::try_from(simm64.cast_signed()) {
                     // If `simm64` is sign-extended use `movq` which sign the
                     // upper bits.
-                    Ok(simm32) => asm::inst::movq_mi_sxl::new(dst, simm32).into(),
+                    Ok(simm32) => asm::inst::mov_mi64_sxl::new(dst, simm32).into(),
                     // fall back to embedding the entire immediate.
-                    _ => asm::inst::movabsq_oi::new(dst, simm64).into(),
+                    _ => asm::inst::mov_oi64::new(dst, simm64).into(),
                 },
             },
             // FIXME: the input to this function is a logical `simm64` stored
@@ -189,7 +190,7 @@ impl Inst {
             // meantime this is documented as discarding the upper bits,
             // although this is an old function so that's unlikely to help
             // much.
-            _ => asm::inst::movl_oi::new(dst, simm64 as u32).into(),
+            _ => asm::inst::mov_oi32::new(dst, simm64 as u32).into(),
         };
         Inst::External { inst }
     }
@@ -202,10 +203,10 @@ impl Inst {
             RegMem::Mem { addr } => asm::GprMem::Mem(addr.into()),
         };
         let inst = match ext_mode {
-            ExtMode::BL => asm::inst::movzbl_rm::new(dst, src).into(),
-            ExtMode::BQ => asm::inst::movzbq_rm::new(dst, src).into(),
-            ExtMode::WL => asm::inst::movzwl_rm::new(dst, src).into(),
-            ExtMode::WQ => asm::inst::movzwq_rm::new(dst, src).into(),
+            ExtMode::BL => asm::inst::movzx_rm32_8::new(dst, src).into(),
+            ExtMode::BQ => asm::inst::movzx_rm64_8::new(dst, src).into(),
+            ExtMode::WL => asm::inst::movzx_rm32_16::new(dst, src).into(),
+            ExtMode::WQ => asm::inst::movzx_rm64_16::new(dst, src).into(),
             ExtMode::LQ => {
                 // This instruction selection may seem strange but is correct in
                 // 64-bit mode: section 3.4.1.1 of the Intel manual says that
@@ -213,7 +214,7 @@ impl Inst {
                 // 64-bit result in the destination general-purpose register."
                 // This is applicable beyond `mov` but we use this fact to
                 // zero-extend `src` into `dst`.
-                asm::inst::movl_rm::new(dst, src).into()
+                asm::inst::mov_rm32::new(dst, src).into()
             }
         };
         Inst::External { inst }
@@ -227,11 +228,11 @@ impl Inst {
             RegMem::Mem { addr } => asm::GprMem::Mem(addr.into()),
         };
         let inst = match ext_mode {
-            ExtMode::BL => asm::inst::movsbl_rm::new(dst, src).into(),
-            ExtMode::BQ => asm::inst::movsbq_rm::new(dst, src).into(),
-            ExtMode::WL => asm::inst::movswl_rm::new(dst, src).into(),
-            ExtMode::WQ => asm::inst::movswq_rm::new(dst, src).into(),
-            ExtMode::LQ => asm::inst::movslq_rm::new(dst, src).into(),
+            ExtMode::BL => asm::inst::movsx_rm32_8::new(dst, src).into(),
+            ExtMode::BQ => asm::inst::movsx_rm64_8::new(dst, src).into(),
+            ExtMode::WL => asm::inst::movsx_rm32_16::new(dst, src).into(),
+            ExtMode::WQ => asm::inst::movsx_rm64_16::new(dst, src).into(),
+            ExtMode::LQ => asm::inst::movsxd_rm64::new(dst, src).into(),
         };
         Inst::External { inst }
     }
@@ -239,10 +240,22 @@ impl Inst {
     /// Compares `src1` against `src2`
     pub(crate) fn cmp_mi_sxb(size: OperandSize, src1: Gpr, src2: i8) -> Inst {
         let inst = match size {
-            OperandSize::Size8 => asm::inst::cmpb_mi::new(src1, src2.cast_unsigned()).into(),
-            OperandSize::Size16 => asm::inst::cmpw_mi_sxb::new(src1, src2).into(),
-            OperandSize::Size32 => asm::inst::cmpl_mi_sxb::new(src1, src2).into(),
-            OperandSize::Size64 => asm::inst::cmpq_mi_sxb::new(src1, src2).into(),
+            OperandSize::Size8 => asm::inst::cmp_mi8::new(src1, src2.cast_unsigned()).into(),
+            OperandSize::Size16 => asm::inst::cmp_mi16_sxb::new(src1, src2).into(),
+            OperandSize::Size32 => asm::inst::cmp_mi32_sxb::new(src1, src2).into(),
+            OperandSize::Size64 => asm::inst::cmp_mi64_sxb::new(src1, src2).into(),
+        };
+        Inst::External { inst }
+    }
+
+    /// Tests `src` against itself, which sets flags the same as comparing it
+    /// against zero.
+    pub(crate) fn test_self(size: OperandSize, src: Gpr) -> Inst {
+        let inst = match size {
+            OperandSize::Size8 => asm::inst::test_mr8::new(src, src).into(),
+            OperandSize::Size16 => asm::inst::test_mr16::new(src, src).into(),
+            OperandSize::Size32 => asm::inst::test_mr32::new(src, src).into(),
+            OperandSize::Size64 => asm::inst::test_mr64::new(src, src).into(),
         };
         Inst::External { inst }
     }
@@ -300,7 +313,7 @@ impl Inst {
                     // 64-bit values can be moved directly.
                     let from_addr = asm::GprMem::from(from_addr.into());
                     Inst::External {
-                        inst: asm::inst::movq_rm::new(to_reg, from_addr).into(),
+                        inst: asm::inst::mov_rm64::new(to_reg, from_addr).into(),
                     }
                 }
             }
@@ -338,10 +351,10 @@ impl Inst {
             RegClass::Int => {
                 let from_reg = Gpr::unwrap_new(from_reg);
                 match ty {
-                    types::I8 => asm::inst::movb_mr::new(to_addr, from_reg).into(),
-                    types::I16 => asm::inst::movw_mr::new(to_addr, from_reg).into(),
-                    types::I32 => asm::inst::movl_mr::new(to_addr, from_reg).into(),
-                    types::I64 => asm::inst::movq_mr::new(to_addr, from_reg).into(),
+                    types::I8 => asm::inst::mov_mr8::new(to_addr, from_reg).into(),
+                    types::I16 => asm::inst::mov_mr16::new(to_addr, from_reg).into(),
+                    types::I32 => asm::inst::mov_mr32::new(to_addr, from_reg).into(),
+                    types::I64 => asm::inst::mov_mr64::new(to_addr, from_reg).into(),
                     _ => unreachable!(),
                 }
             }
@@ -568,6 +581,11 @@ impl PrettyPrint for Inst {
                     mov{suffix} {consequent}, {dst}; \
                     $next:"
                 )
+            }
+
+            Inst::StackLimitJump { limit, handler } => {
+                let limit = pretty_print_reg(*limit, 8);
+                format!("cmpq %rsp, {limit} ; ja {handler:?}")
             }
 
             Inst::StackProbeLoop {
@@ -983,6 +1001,11 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         Inst::StackProbeLoop { tmp, .. } => {
             collector.reg_early_def(tmp);
         }
+        Inst::StackLimitJump { .. } => {
+            // Only generated in the prologue, after register allocation, using
+            // fixed scratch registers that aren't visible to regalloc.
+            unreachable!("only generated after register allocation")
+        }
 
         Inst::CallKnown { info } => {
             // Probestack is special and is only inserted after
@@ -1289,13 +1312,13 @@ impl MachInst for Inst {
             // conceivably use `movl %reg, %reg` to zero out the top 32 bits of
             // %reg.
             Self::External {
-                inst: I::movq_mr(asm::inst::movq_mr { rm64, r64 }),
+                inst: I::mov_mr64(asm::inst::mov_mr64 { rm64, r64 }),
             } => match rm64 {
                 asm::GprMem::Gpr(reg) => Some((reg.map(|r| r.to_reg()), r64.as_ref().to_reg())),
                 asm::GprMem::Mem(_) => None,
             },
             Self::External {
-                inst: I::movq_rm(asm::inst::movq_rm { r64, rm64 }),
+                inst: I::mov_rm64(asm::inst::mov_rm64 { r64, rm64 }),
             } => match rm64 {
                 asm::GprMem::Gpr(reg) => Some((r64.as_ref().map(|r| r.to_reg()), reg.to_reg())),
                 asm::GprMem::Mem(_) => None,
@@ -1420,7 +1443,7 @@ impl MachInst for Inst {
         debug_assert!(rc_dst == rc_src);
         let inst = match rc_dst {
             RegClass::Int => {
-                asm::inst::movq_mr::new(dst_reg.map(Gpr::unwrap_new), Gpr::unwrap_new(src_reg))
+                asm::inst::mov_mr64::new(dst_reg.map(Gpr::unwrap_new), Gpr::unwrap_new(src_reg))
                     .into()
             }
             RegClass::Float => {
@@ -1624,6 +1647,10 @@ impl asm::AvailableFeatures for &EmitInfo {
         self.isa_flags.has_avx512vl()
     }
 
+    fn avx512bw(&self) -> bool {
+        self.isa_flags.has_avx512bw()
+    }
+
     fn cmpxchg16b(&self) -> bool {
         self.isa_flags.has_cmpxchg16b()
     }
@@ -1633,6 +1660,10 @@ impl asm::AvailableFeatures for &EmitInfo {
     }
     fn avx_vnni(&self) -> bool {
         self.isa_flags.has_avx_vnni()
+    }
+
+    fn avx_vnni_int8(&self) -> bool {
+        self.isa_flags.has_avx_vnni_int8()
     }
 
     fn avx512dq(&self) -> bool {
@@ -1659,6 +1690,10 @@ impl asm::AvailableFeatures for &EmitInfo {
         self.isa_flags.has_pclmulqdq()
     }
 
+    fn gfni(&self) -> bool {
+        self.isa_flags.has_gfni()
+    }
+
     fn apx(&self) -> bool {
         self.isa_flags.has_apx()
     }
@@ -1668,7 +1703,7 @@ impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, info: &Self::Info, state: &mut Self::State) {
+    fn emit(&self, sink: &mut MachBuffers<Inst>, info: &Self::Info, state: &mut Self::State) {
         emit::emit(self, sink, info, state);
     }
 
@@ -1701,7 +1736,12 @@ impl MachInstLabelUse for LabelUse {
 
     fn max_neg_range(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x8000_0000,
+            // `JmpRel32` subtracts 4 from the label distance when patching
+            // (the displacement is relative to the end of the 4-byte field),
+            // so the most negative distance that still fits in an `i32` is
+            // 4 bytes smaller than for `PCRel32`.
+            LabelUse::JmpRel32 => 0x8000_0000 - 4,
+            LabelUse::PCRel32 => 0x8000_0000,
         }
     }
 
@@ -1712,22 +1752,26 @@ impl MachInstLabelUse for LabelUse {
     }
 
     fn patch(self, buffer: &mut [u8], use_offset: CodeOffset, label_offset: CodeOffset) {
-        let pc_rel = (label_offset as i64) - (use_offset as i64);
-        debug_assert!(pc_rel <= self.max_pos_range() as i64);
-        debug_assert!(pc_rel >= -(self.max_neg_range() as i64));
-        let pc_rel = pc_rel as u32;
-        match self {
-            LabelUse::JmpRel32 => {
-                let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                let value = pc_rel.wrapping_add(addend).wrapping_sub(4);
-                buffer.copy_from_slice(&value.to_le_bytes()[..]);
-            }
-            LabelUse::PCRel32 => {
-                let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                let value = pc_rel.wrapping_add(addend);
-                buffer.copy_from_slice(&value.to_le_bytes()[..]);
-            }
-        }
+        let pc_rel = i64::from(label_offset) - i64::from(use_offset);
+        debug_assert!(pc_rel <= i64::from(self.max_pos_range()));
+        debug_assert!(pc_rel >= -i64::from(self.max_neg_range()));
+        let addend = i64::from(i32::from_le_bytes([
+            buffer[0], buffer[1], buffer[2], buffer[3],
+        ]));
+        let value = match self {
+            LabelUse::JmpRel32 => pc_rel + addend - 4,
+            LabelUse::PCRel32 => pc_rel + addend,
+        };
+        // The range checks above only consider the label distance, not the
+        // addend already present in the buffer, so check that the final
+        // value actually fits rather than silently wrapping.
+        let value = i32::try_from(value).unwrap_or_else(|_| {
+            panic!(
+                "{self:?} displacement out of range: use_offset={use_offset:#x} \
+                 label_offset={label_offset:#x} addend={addend:#x}"
+            )
+        });
+        buffer.copy_from_slice(&value.to_le_bytes()[..]);
     }
 
     fn supports_veneer(self) -> bool {

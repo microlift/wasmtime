@@ -57,6 +57,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::fmt::Debug;
+use core::marker::PhantomData;
 use core::num::NonZeroU8;
 use cranelift_control::ControlPlane;
 use cranelift_entity::PrimaryMap;
@@ -283,6 +284,8 @@ pub mod abi;
 pub use abi::*;
 pub mod buffer;
 pub use buffer::*;
+pub mod buffers;
+pub use buffers::*;
 pub mod helpers;
 pub use helpers::*;
 pub mod valueregs;
@@ -564,7 +567,7 @@ pub trait MachInstEmit: MachInst {
     type Info;
 
     /// Emit the instruction.
-    fn emit(&self, code: &mut MachBuffer<Self>, info: &Self::Info, state: &mut Self::State);
+    fn emit(&self, code: &mut MachBuffers<Self>, info: &Self::Info, state: &mut Self::State);
 
     /// Pretty-print the instruction.
     fn pretty_print_inst(&self, state: &mut Self::State) -> String;
@@ -576,9 +579,12 @@ pub trait MachInstEmitState<I: VCodeInst>: Default + Clone + Debug {
     /// Create a new emission state given the ABI object.
     fn new(abi: &Callee<I::ABIMachineSpec>, ctrl_plane: ControlPlane) -> Self;
 
-    /// Update the emission state before emitting an instruction that is a
-    /// safepoint.
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>);
+    /// The helper that tracks user stack maps for safepoint instructions.
+    ///
+    /// The emission loop uses this to provide each safepoint instruction's
+    /// stack map before emitting it and to check afterwards that it was
+    /// consumed.
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<I>;
 
     /// The emission state holds ownership of a control plane, so it doesn't
     /// have to be passed around explicitly too much. `ctrl_plane_mut` may
@@ -596,6 +602,132 @@ pub trait MachInstEmitState<I: VCodeInst>: Default + Clone + Debug {
 
     /// The [`FrameLayout`] for the function currently being compiled.
     fn frame_layout(&self) -> &FrameLayout;
+
+    /// The slot holding the offset at which post-call debug tags for
+    /// the call instruction currently being emitted should be placed.
+    ///
+    /// This is the call's return address, which may precede the end
+    /// of the emitted instruction: e.g., a call may be followed by
+    /// stack-pointer adjustments, loads of stack-carried return
+    /// values, or (for a `try_call`) a jump to the continuation
+    /// block.
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset>;
+}
+
+/// Tracks the user stack maps of safepoint instructions as they are emitted.
+///
+/// Each backend's emit state holds one of these. The VCode emission loop
+/// provides each safepoint instruction's stack map (if any) via
+/// [`StackMapEmitter::pre_safepoint`], the backend's emission code for that
+/// instruction then [takes](StackMapEmitter::take) it and
+/// [records](StackMapEmitter::push) it at the appropriate code offset, and
+/// finally the emission loop checks that it was
+/// [consumed](StackMapEmitter::assert_consumed).
+///
+/// Stack maps are keyed by code offset, so no two may be recorded at the same
+/// offset. This helper remembers where the last stack map was recorded and
+/// inserts padding when a new safepoint would otherwise collide with it (e.g.,
+/// a potentially-faulting load placed directly at the return address of a
+/// preceding call).
+pub struct StackMapEmitter<I: VCodeInst> {
+    /// The user stack map for the upcoming safepoint instruction, as provided
+    /// to `pre_safepoint()`.
+    pending: Option<ir::UserStackMap>,
+
+    /// The code offset at which the most recent user stack map was recorded,
+    /// if any.
+    last_offset: Option<CodeOffset>,
+
+    _phantom: PhantomData<fn() -> I>,
+}
+
+impl<I: VCodeInst> Default for StackMapEmitter<I> {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            last_offset: None,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<I: VCodeInst> Clone for StackMapEmitter<I> {
+    fn clone(&self) -> Self {
+        Self {
+            pending: self.pending.clone(),
+            last_offset: self.last_offset,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<I: VCodeInst> fmt::Debug for StackMapEmitter<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StackMapEmitter")
+            .field("pending", &self.pending)
+            .field("last_offset", &self.last_offset)
+            .finish()
+    }
+}
+
+impl<I: VCodeInst> StackMapEmitter<I> {
+    /// Set the user stack map for the upcoming safepoint instruction.
+    ///
+    /// Called by the emission loop before emitting every safepoint
+    /// instruction.
+    pub fn pre_safepoint(&mut self, stack_map: Option<ir::UserStackMap>) {
+        self.pending = stack_map;
+    }
+
+    /// Take the user stack map for the safepoint instruction being emitted,
+    /// if any.
+    ///
+    /// If a stack map was already recorded at the current offset (e.g., at
+    /// the return address of an immediately-preceding call), a NOP is emitted
+    /// so that this safepoint's stack map lands at a distinct offset.
+    ///
+    /// For a safepoint whose stack map is recorded at the start of the
+    /// instruction (e.g., a potentially-faulting load), call this before
+    /// emitting any of the instruction's code. For a call, whose stack map is
+    /// recorded at the return address, call this after emitting the call
+    /// instruction itself, so that no padding is ever inserted.
+    pub fn take(&mut self, sink: &mut MachBuffer<I>) -> Option<ir::UserStackMap> {
+        let stack_map = self.pending.take()?;
+        if self.last_offset == Some(sink.cur_offset()) {
+            sink.put_data(&I::gen_nop_units()[0]);
+        }
+        Some(stack_map)
+    }
+
+    /// Discard the user stack map for the safepoint instruction being
+    /// emitted, if any, for safepoints that do not record one.
+    pub fn discard(&mut self) {
+        self.pending = None;
+    }
+
+    /// Record `stack_map` at code offset `offset` in `sink`.
+    pub fn push(
+        &mut self,
+        sink: &mut MachBuffer<I>,
+        frame_layout: &FrameLayout,
+        offset: CodeOffset,
+        stack_map: ir::UserStackMap,
+    ) {
+        sink.push_user_stack_map(frame_layout, offset, stack_map);
+        self.last_offset = Some(offset);
+    }
+
+    /// Assert (in debug builds) that the stack map provided to
+    /// `pre_safepoint()`, if any, has been consumed.
+    ///
+    /// Called by the emission loop after emitting every safepoint
+    /// instruction.
+    pub fn assert_consumed(&self) {
+        debug_assert!(
+            self.pending.is_none(),
+            "safepoint instruction did not consume its user stack map"
+        );
+    }
 }
 
 /// The result of a `MachBackend::compile_function()` call. Contains machine
@@ -605,6 +737,9 @@ pub trait MachInstEmitState<I: VCodeInst>: Default + Clone + Debug {
 pub struct CompiledCode {
     /// Machine code.
     pub buffer: MachBufferFinalized,
+    /// The constants of the function, if the `separate_constant_pool` setting is
+    /// on and the function has any.
+    pub constants: Option<MachConstantsFinalized>,
     /// Disassembly, if requested.
     pub vcode: Option<String>,
     /// Debug info: value labels to registers/stackslots at code offsets.
@@ -663,6 +798,7 @@ impl CompiledCode {
         let mut buf = String::new();
 
         let relocs = self.buffer.relocs();
+        let constant_refs = self.constants.as_ref().map_or(&[][..], |c| &c.refs[..]);
         let traps = self.buffer.traps();
         let mut patchables = self.buffer.patchable_call_sites().peekable();
 
@@ -707,6 +843,14 @@ impl CompiledCode {
                         reloc.kind,
                         reloc.target.display(params),
                         reloc.addend,
+                    )?;
+                }
+
+                for r in constant_refs.iter().filter(|r| contains(r.offset as u64)) {
+                    write!(
+                        buf,
+                        " ; reloc_constant {} constant{} {}",
+                        r.kind, r.constant, r.addend,
                     )?;
                 }
 
@@ -759,11 +903,41 @@ impl CompiledCode {
                     )?;
                 }
 
+                for r in constant_refs.iter().filter(|r| contains(r.offset as u64)) {
+                    write!(
+                        buf,
+                        " ; reloc_constant {} constant{} {}",
+                        r.kind, r.constant, r.addend,
+                    )?;
+                }
+
                 if let Some(trap) = traps.iter().find(|trap| contains(trap.offset as u64)) {
                     write!(buf, " ; trap: {}", trap.code)?;
                 }
 
                 writeln!(buf)?;
+            }
+        }
+
+        // Print the separate constants, each under its own label.
+        if let Some(constants) = &self.constants {
+            let data = constants.buffer.data();
+            let ends = constants.offsets[1..]
+                .iter()
+                .copied()
+                .chain([data.len() as u32]);
+            for (n, (&start, end)) in constants.offsets.iter().zip(ends).enumerate() {
+                writeln!(buf, "constant{n}: ; offset 0x{start:x}")?;
+                for chunk in data[start as usize..end as usize].chunks(8) {
+                    write!(buf, "  .byte ")?;
+                    for (i, byte) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            write!(buf, ", ")?;
+                        }
+                        write!(buf, "{byte:#04x}")?;
+                    }
+                    writeln!(buf)?;
+                }
             }
         }
 
@@ -856,6 +1030,16 @@ pub trait TextSectionBuilder {
     /// will return `false`. Otherwise this function will return `true` and this
     /// relocation will be resolved in the final bytes returned by `finish`.
     fn resolve_reloc(&mut self, offset: u64, reloc: Reloc, addend: Addend, target: usize) -> bool;
+
+    /// Emits any pending veneers at the current end of the text section.
+    ///
+    /// Veneers for calls which can't reach their target are otherwise placed
+    /// lazily, either when a later `append` gets near a call's deadline or in
+    /// `finish`. A caller that wants nothing but the data it appends to end up
+    /// at the end of the text section, for example data placed after all the
+    /// functions, should call this first so that veneers for the preceding
+    /// functions land before that data rather than after it.
+    fn emit_pending_veneers(&mut self, ctrl_plane: &mut ControlPlane);
 
     /// A debug-only option which is used to for
     fn force_veneers(&mut self);

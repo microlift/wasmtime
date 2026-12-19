@@ -199,16 +199,17 @@
 //!   all longer-range fixups to later.
 
 use crate::binemit::{Addend, CodeOffset, Reloc};
+use crate::ir;
 use crate::ir::function::FunctionParameters;
 use crate::ir::{
     DebugTag, ExceptionTag, ExternalName, MaybeRelSourceLoc, RelSourceLoc, SourceLoc, TrapCode,
 };
 use crate::isa::unwind::UnwindInst;
 use crate::machinst::{
-    BlockIndex, MachInstLabelUse, TextSectionBuilder, VCodeConstant, VCodeConstants, VCodeInst,
+    BlockIndex, FrameLayout, MachInstLabelUse, TextSectionBuilder, VCodeConstant, VCodeConstants,
+    VCodeInst,
 };
 use crate::trace;
-use crate::{MachInstEmitState, ir};
 use crate::{VCodeConstantData, timing};
 use alloc::boxed::Box;
 use alloc::collections::BinaryHeap;
@@ -591,7 +592,7 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// Current offset from start of buffer.
     pub fn cur_offset(&self) -> CodeOffset {
-        self.data.len() as CodeOffset
+        CodeOffset::try_from(self.data.len()).expect("code offset exceeds 4 GiB")
     }
 
     /// Add a byte.
@@ -1767,13 +1768,13 @@ impl<I: VCodeInst> MachBuffer<I> {
         target: &T,
         addend: Addend,
     ) {
-        self.add_reloc_at_offset(self.data.len() as CodeOffset, kind, target, addend);
+        self.add_reloc_at_offset(self.cur_offset(), kind, target, addend);
     }
 
     /// Add a trap record at the current offset.
     pub fn add_trap(&mut self, code: TrapCode) {
         self.inner.traps.push(MachTrap {
-            offset: self.inner.data.len() as CodeOffset,
+            offset: self.cur_offset(),
             code,
         });
     }
@@ -1796,7 +1797,7 @@ impl<I: VCodeInst> MachBuffer<I> {
         let exception_handler_range = start..end;
 
         self.inner.call_sites.push(MachCallSite {
-            ret_addr: self.inner.data.len() as CodeOffset,
+            ret_addr: self.cur_offset(),
             frame_offset,
             exception_handler_range,
         });
@@ -1858,11 +1859,11 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// Stack maps must be pushed in strictly increasing `pc` order.
     pub fn push_user_stack_map(
         &mut self,
-        emit_state: &I::State,
+        frame_layout: &FrameLayout,
         pc: CodeOffset,
         mut stack_map: ir::UserStackMap,
     ) {
-        let span = emit_state.frame_layout().active_size();
+        let span = frame_layout.active_size();
         trace!("Adding user stack map @ {pc:#x} spanning {span} bytes: {stack_map:?}");
 
         debug_assert!(
@@ -1874,7 +1875,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             pc,
         );
 
-        stack_map.finalize(emit_state.frame_layout().sp_to_sized_stack_slots());
+        stack_map.finalize(frame_layout.sp_to_sized_stack_slots());
         self.user_stack_maps.push((pc, span, stack_map));
     }
 
@@ -1897,12 +1898,31 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// Push a debug tag associated with the current buffer offset.
     pub fn push_debug_tags(&mut self, pos: MachDebugTagPos, tags: &[DebugTag]) {
-        trace!("debug tags at offset {}: {tags:?}", self.cur_offset());
+        self.push_debug_tags_at(self.cur_offset(), pos, tags);
+    }
+
+    /// Push debug tags associated with the given offset, which must
+    /// be at or before the current offset and at or after the offset
+    /// of any previously-pushed debug tags.
+    pub fn push_debug_tags_at(
+        &mut self,
+        offset: CodeOffset,
+        pos: MachDebugTagPos,
+        tags: &[DebugTag],
+    ) {
+        trace!("debug tags at offset {offset}: {tags:?}");
+        debug_assert!(offset <= self.cur_offset());
+        debug_assert!(
+            self.inner
+                .debug_tags
+                .last()
+                .map_or(true, |last| last.offset <= offset)
+        );
         let start = u32::try_from(self.debug_tag_pool.len()).unwrap();
         self.debug_tag_pool.extend(tags.iter().cloned());
         let end = u32::try_from(self.debug_tag_pool.len()).unwrap();
         self.inner.debug_tags.push(MachDebugTags {
-            offset: self.cur_offset(),
+            offset,
             pos,
             range: start..end,
         });
@@ -1953,7 +1973,7 @@ impl MachBufferFinalized {
 
     /// Get the total required size for the code.
     pub fn total_size(&self) -> CodeOffset {
-        self.data.len() as CodeOffset
+        CodeOffset::try_from(self.data.len()).expect("code offset exceeds 4 GiB")
     }
 
     /// Return the code in this mach buffer as a hex string for testing purposes.
@@ -2436,7 +2456,7 @@ pub(crate) struct MachDebugTags {
 /// address after the call. If the stack is walked and interpreted
 /// with debug tags upon a trap of the following instruction, it will
 /// be the PC of that instruction -- which is the same PC! Thus to
-/// disambiguate which tags we want, we attach a "pre/post" flag to
+/// disambiguate which tags we want, we attach a "pre/post-call" flag to
 /// every group of tags at an offset; and when we look up tags, we
 /// look them up for an offset and "position" at that offset.
 ///
@@ -2445,7 +2465,7 @@ pub(crate) struct MachDebugTags {
 ///
 /// ```plain
 /// 0: call ...
-///                          4, post: <tag1, tag2>
+///                          4, post-call: <tag1, tag2>
 ///                          4, pre: <tag3, tag4>
 /// 4: trapping_store ...
 /// ```
@@ -2455,11 +2475,14 @@ pub(crate) struct MachDebugTags {
     derive(serde_derive::Serialize, serde_derive::Deserialize)
 )]
 pub enum MachDebugTagPos {
-    /// Tags attached after the instruction that ends at this offset.
+    /// Tags attached to a call whose return address is this offset.
     ///
     /// This is used to attach tags to a call, because the PC we see
-    /// when walking the stack is the *return point*.
-    Post,
+    /// when walking the stack is the *return point*. Note that the
+    /// return address need not be the end of the call instruction as
+    /// emitted: e.g., a `try_call` is followed by a jump to its
+    /// continuation block.
+    PostCall,
     /// Tags attached before the instruction that starts at this offset.
     ///
     /// This is used to attach tags to every other kind of
@@ -2474,8 +2497,9 @@ pub struct MachBufferDebugTagList<'a> {
     /// Offset at which this tag applies.
     pub offset: CodeOffset,
 
-    /// Position at this offset ("post", attaching to prior
-    /// instruction, or "pre", attaching to next instruction).
+    /// Position at this offset ("post-call", attaching to the call
+    /// whose return address this is, or "pre", attaching to next
+    /// instruction).
     pub pos: MachDebugTagPos,
 
     /// The underlying tags.
@@ -2553,6 +2577,11 @@ impl<I: VCodeInst> TextSectionBuilder for MachTextSectionBuilder<I> {
         }
     }
 
+    fn emit_pending_veneers(&mut self, ctrl_plane: &mut ControlPlane) {
+        self.buf
+            .emit_island_maybe_forced(self.force_veneers, 0, ctrl_plane);
+    }
+
     fn force_veneers(&mut self) {
         self.force_veneers = ForceVeneers::Yes;
     }
@@ -2584,7 +2613,7 @@ mod test {
     use crate::isa::aarch64;
     use crate::isa::aarch64::inst::{BranchTarget, CondBrKind, EmitInfo, Inst};
     use crate::isa::aarch64::inst::{OperandSize, xreg};
-    use crate::machinst::{MachInst, MachInstEmit, MachInstEmitState};
+    use crate::machinst::{MachBuffers, MachInst, MachInstEmit, MachInstEmitState};
     use crate::settings;
 
     fn label(n: u32) -> MachLabel {
@@ -2610,7 +2639,7 @@ mod test {
         buf.reserve_labels_for_blocks(2);
         buf.bind_label(label(0), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(1) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
         assert_eq!(0, buf.total_size());
@@ -2631,15 +2660,15 @@ mod test {
             taken: target(1),
             not_taken: target(2),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(3) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(3) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
 
@@ -2662,17 +2691,17 @@ mod test {
             taken: target(1),
             not_taken: target(2),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Udf {
             trap_code: TrapCode::STACK_OVERFLOW,
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
 
@@ -2684,9 +2713,9 @@ mod test {
             kind: CondBrKind::NotZero(xreg(0), OperandSize::Size64),
             trap_code: TrapCode::STACK_OVERFLOW,
         };
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
         let inst = Inst::Nop4;
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
 
         let buf2 = buf2.finish(&constants, state.ctrl_plane_mut());
 
@@ -2708,7 +2737,7 @@ mod test {
             taken: target(2),
             not_taken: target(3),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         while buf.cur_offset() < 2000000 {
@@ -2716,16 +2745,16 @@ mod test {
                 buf.emit_island(0, state.ctrl_plane_mut());
             }
             let inst = Inst::Nop4;
-            inst.emit(&mut buf, &info, &mut state);
+            inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
         }
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
 
@@ -2755,7 +2784,7 @@ mod test {
             // go directly to the target.
             not_taken: BranchTarget::ResolvedOffset(2000000 + 4 - 4),
         };
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
 
         let buf2 = buf2.finish(&constants, state.ctrl_plane_mut());
 
@@ -2773,16 +2802,16 @@ mod test {
 
         buf.bind_label(label(0), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         while buf.cur_offset() < 2000000 {
             let inst = Inst::Nop4;
-            inst.emit(&mut buf, &info, &mut state);
+            inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
         }
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
@@ -2791,7 +2820,7 @@ mod test {
             taken: target(0),
             not_taken: target(1),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
 
@@ -2804,11 +2833,11 @@ mod test {
             taken: BranchTarget::ResolvedOffset(8),
             not_taken: BranchTarget::ResolvedOffset(4 - (2000000 + 4)),
         };
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
         let inst = Inst::Jump {
             dest: BranchTarget::ResolvedOffset(-(2000000 + 8)),
         };
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
 
         let buf2 = buf2.finish(&constants, state.ctrl_plane_mut());
 
@@ -2863,38 +2892,38 @@ mod test {
             taken: target(1),
             not_taken: target(2),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(3) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
         let inst = Inst::Jump { dest: target(0) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(4) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(4), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(5) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(5), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(7) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(6), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(7), state.ctrl_plane_mut());
         let inst = Inst::Ret {};
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
 
@@ -2936,23 +2965,23 @@ mod test {
 
         buf.bind_label(label(0), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(1) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(2) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(3) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(4) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(4), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(1) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
 
@@ -3047,7 +3076,7 @@ mod test {
         let lookahead = Inst::worst_case_size() + Inst::worst_case_island_growth();
         if buf.island_needed(lookahead) {
             let jump_around = buf.get_label();
-            Inst::gen_jump(jump_around).emit(buf, &emit_info(), state);
+            Inst::gen_jump(jump_around).emit(&mut MachBuffers::text_only(buf), &emit_info(), state);
             buf.emit_island(0, state.ctrl_plane_mut());
             buf.bind_label(jump_around, state.ctrl_plane_mut());
         }
@@ -3122,7 +3151,7 @@ mod test {
                 taken: target(1),
                 not_taken: target(0),
             };
-            inst.emit(buf, &emit_info(), state);
+            inst.emit(&mut MachBuffers::text_only(buf), &emit_info(), state);
         });
 
         for &handle in &handles {
@@ -3159,7 +3188,11 @@ mod test {
 
         let before = buf.cur_offset();
         let jump_around = buf.get_label();
-        Inst::gen_jump(jump_around).emit(&mut buf, &emit_info(), &mut state);
+        Inst::gen_jump(jump_around).emit(
+            &mut MachBuffers::text_only(&mut buf),
+            &emit_info(),
+            &mut state,
+        );
         buf.emit_island(0, state.ctrl_plane_mut());
         buf.bind_label(jump_around, state.ctrl_plane_mut());
         let after = buf.cur_offset();

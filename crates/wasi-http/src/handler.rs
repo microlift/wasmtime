@@ -29,7 +29,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 use std::time::Instant;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use wasmtime::component::{Accessor, Resource, TaskGroupId, TypedFuncCallConcurrent};
 #[cfg(feature = "p2")]
 use wasmtime::error::Context as _;
@@ -78,10 +78,18 @@ pub enum Proxy {
     P3(p3::bindings::Service),
 }
 
+const QUEUE_CAPACITY: usize = 32;
+
 /// Async MPMC channel where each item is delivered to at most one consumer.
+///
+/// The size of the internal queue is bounded to avoid high memory consumption
+/// situations, and this is managed with a tokio Semaphore at this time. Each
+/// item in the `queue` below carries its own permit which is restored to the
+/// semaphore upon drop.
 struct Queue<T> {
-    queue: Mutex<VecDeque<T>>,
+    queue: Mutex<VecDeque<(T, OwnedSemaphorePermit)>>,
     notify_push: Notify,
+    capacity: Arc<Semaphore>,
 }
 
 impl<T> Default for Queue<T> {
@@ -89,6 +97,7 @@ impl<T> Default for Queue<T> {
         Self {
             queue: Default::default(),
             notify_push: Default::default(),
+            capacity: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
         }
     }
 }
@@ -99,7 +108,8 @@ impl<T> Queue<T> {
     }
 
     fn try_pop(&self) -> Option<T> {
-        self.queue.lock().unwrap().pop_front()
+        let (item, _permit) = self.queue.lock().unwrap().pop_front()?;
+        Some(item)
     }
 
     async fn pop(&self) -> T {
@@ -394,7 +404,7 @@ where
                     // In this case, the worker was spawned to handle any queued
                     // requests.  Since we can't handle those requests, we send
                     // them all an instantiation error.
-                    for (request_data, request, tx) in mem::take(
+                    for ((request_data, request, tx), _permit) in mem::take(
                         self.handler
                             .0
                             .request_queue
@@ -544,13 +554,13 @@ where
             // `poll_fn` closure.
             let mut futures = pin!(futures);
             let handler = self.handler.clone();
-            let mut incoming_requests = pin!(futures::stream::unfold(
-                &handler.0.request_queue,
-                |queue| async move {
+            let new_incoming_requests = || {
+                futures::stream::unfold(&handler.0.request_queue, |queue| async move {
                     let pair = queue.pop().await;
                     Some((pair, queue))
-                }
-            ));
+                })
+            };
+            let mut incoming_requests = pin!(new_incoming_requests());
             let func = match proxy {
                 #[cfg(feature = "p3")]
                 Proxy::P3(guest) => *guest.wasi_http_handler().func_handle().func(),
@@ -636,11 +646,17 @@ where
                     // deduction above, then try to accept a new task. If that's
                     // successful then push it into `futures` and turn this loop
                     // again to see where we're at next time around.
-                    if self.available
-                        && let Poll::Ready(Some(req)) = incoming_requests.as_mut().poll_next(cx)
-                    {
-                        accept_request(req, &mut futures, &mut start_times, &mut reuse_count);
-                        continue;
+                    //
+                    // Otherwise though make sure that we cancel any pending
+                    // attempt to get a new request because were we to receive
+                    // it we'd not be ready to actually process it.
+                    if self.available {
+                        if let Poll::Ready(Some(req)) = incoming_requests.as_mut().poll_next(cx) {
+                            accept_request(req, &mut futures, &mut start_times, &mut reuse_count);
+                            continue;
+                        }
+                    } else {
+                        incoming_requests.set(new_incoming_requests());
                     }
 
                     // If, at this point, we still have some requests that are
@@ -898,6 +914,11 @@ where
         data: <S::WorkerState as WorkerState>::RequestData,
         request: Request,
     ) -> Result<Response, wasmtime::Error> {
+        // Reject an invalid request target before queuing the request to avoid
+        // going too much further. This is then redone once it hits a worker,
+        // but it's a pretty minor amount of work.
+        get_request_target(&request)?;
+
         let (tx, rx) = oneshot::channel();
         let req = (data, request, tx);
         if self.0.worker_count.load(Relaxed) == 0 {
@@ -907,8 +928,15 @@ where
             // about 15%.
             self.start_worker(Some(req));
         } else {
+            let permit = self
+                .0
+                .request_queue
+                .capacity
+                .clone()
+                .acquire_owned()
+                .await?;
             let mut queue = self.0.request_queue.queue.lock().unwrap();
-            queue.push_back(req);
+            queue.push_back((req, permit));
 
             // Start a new worker to handle the request if the last worker just
             // went unavailable.  See also `Worker::set_available` for what
@@ -929,7 +957,7 @@ where
             // instantiation error, we'll give the request back to the caller in
             // an `Err(_)`, allowing the application to decide what to do next.
             if self.0.worker_count.load(Relaxed) == 0 {
-                let req = queue.pop_back().unwrap();
+                let (req, _permit) = queue.pop_back().unwrap();
                 drop(queue);
                 self.start_worker(Some(req));
             } else {

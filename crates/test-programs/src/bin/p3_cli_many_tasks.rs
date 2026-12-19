@@ -1,17 +1,11 @@
-use test_programs::p3::wasi as wasip3;
-
-#[link(wasm_import_module = "wasi:clocks/monotonic-clock@0.3.0")]
+#[link(wasm_import_module = "wasi:clocks/monotonic-clock@0.3.2")]
 unsafe extern "C" {
     #[link_name = "[async-lower]wait-for"]
     fn wait_for(dur: u64) -> u32;
 }
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         // Execute it once to ensure we get type information pulled in.
         wasip3::clocks::monotonic_clock::wait_for(0).await;
 
@@ -24,9 +18,5 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
         }
 
         panic!("should have trapped before now");
-    }
-}
-
-fn main() {
-    unreachable!();
+    })
 }

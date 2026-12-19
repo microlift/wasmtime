@@ -4,14 +4,14 @@ use test_programs::async_::{
     BLOCKED, EVENT_NONE, EVENT_STREAM_READ, thread_yield, waitable_join, waitable_set_drop,
     waitable_set_new, waitable_set_poll,
 };
-use test_programs::p3::wasi::sockets::types::{
+use test_programs::sockets::supports_ipv6;
+use wasip3::sockets::types::{
     IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress, TcpSocket,
 };
-use test_programs::p3::wit_stream;
-use test_programs::sockets::supports_ipv6;
+use wasip3::wit_stream;
 use wit_bindgen::StreamResult;
 
-#[link(wasm_import_module = "wasi:http/types@0.3.0")]
+#[link(wasm_import_module = "wasi:http/types@0.3.2")]
 unsafe extern "C" {
     #[link_name = "[async-lower][stream-read-0][static]request.new"]
     fn stream_read(_: u32, _: *mut u8, _: usize) -> u32;
@@ -88,12 +88,8 @@ async fn test_tcp_busy_poll(family: IpAddressFamily, address: IpSocketAddress) {
     }
 }
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         test_tcp_busy_poll(
             IpAddressFamily::Ipv4,
             IpSocketAddress::Ipv4(Ipv4SocketAddress {
@@ -116,8 +112,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
             .await;
         }
 
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

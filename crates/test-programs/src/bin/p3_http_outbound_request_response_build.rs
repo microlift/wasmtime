@@ -1,12 +1,8 @@
-use test_programs::p3::wasi::http::types::{Fields, Headers, Method, Request, Response, Scheme};
-use test_programs::p3::{wit_future, wit_stream};
+use wasip3::http::types::{Fields, Headers, Method, Request, Response, Scheme};
+use wasip3::{wit_future, wit_stream};
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         println!("Called _start");
         {
             let headers = Headers::from_list(&[(
@@ -92,8 +88,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
         }
 
         println!("Done");
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

@@ -229,3 +229,26 @@ pub unsafe extern "C" fn wasmtime_module_deserialize_file(
         *out = Box::into_raw(Box::new(wasmtime_module_t { module }));
     })
 }
+
+#[cfg(windows)]
+#[expect(non_camel_case_types, reason = "matching C")]
+pub type wasmtime_open_file_t = std::os::windows::io::RawHandle;
+#[cfg(not(windows))]
+#[expect(non_camel_case_types, reason = "matching C")]
+pub type wasmtime_open_file_t = std::os::fd::RawFd;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasmtime_module_deserialize_open_file(
+    engine: &wasm_engine_t,
+    file: wasmtime_open_file_t,
+    out: &mut *mut wasmtime_module_t,
+) -> Option<Box<wasmtime_error_t>> {
+    #[cfg(windows)]
+    let file = unsafe { std::os::windows::io::FromRawHandle::from_raw_handle(file) };
+    #[cfg(not(windows))]
+    let file = unsafe { std::os::fd::FromRawFd::from_raw_fd(file) };
+    let result = unsafe { Module::deserialize_open_file(&engine.engine, file) };
+    handle_result(result, |module| {
+        *out = Box::into_raw(Box::new(wasmtime_module_t { module }));
+    })
+}

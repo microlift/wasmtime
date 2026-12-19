@@ -23,21 +23,36 @@
 
 use crate::prelude::*;
 use crate::runtime::store::StoreOpaque;
-use crate::runtime::vm::stack_switching::VMStackChain;
 use crate::runtime::vm::{
-    Unwind, VMStoreContext,
+    Unwind, VMCommonStackInformation, VMContRef, VMStoreContext, VmPtr,
     traphandlers::{CallThreadState, tls},
 };
 #[cfg(all(feature = "gc", feature = "stack-switching"))]
-use crate::vm::{VMContRef, stack_switching::VMStackState};
+use crate::vm::VMStackState;
 use core::ops::ControlFlow;
 use wasmtime_unwinder::Frame;
 #[cfg(feature = "debug")]
 use wasmtime_unwinder::FrameCursor;
 
+enum StackChainKind {
+    Attached,
+    #[cfg(all(feature = "gc", feature = "stack-switching"))]
+    Detached,
+}
+
 /// A WebAssembly stack trace.
 #[derive(Debug)]
 pub struct Backtrace(TryVec<Frame>);
+
+/// Error returned from a stack walk when some of the store's activations are
+/// not on the current thread's stack, so not all of the store's Wasm frames
+/// could be walked.
+///
+/// This happens when Wasm is reentered on another thread, for example through
+/// a `Caller` lent to another thread, and that thread or the original one then
+/// walks the stack.
+#[derive(Debug)]
+pub struct ActivationsOnOtherThread;
 
 /// One activation: information sufficient to trace an activation on a
 /// frame as long as that frame remains alive.
@@ -48,6 +63,32 @@ pub(crate) struct Activation {
 }
 
 impl Activation {
+    /// An activation that exited Wasm at `exit_pc` from the trampoline with
+    /// frame pointer `exit_trampoline_fp`, and entered Wasm through the
+    /// trampoline with frame pointer `entry_trampoline_fp`.
+    ///
+    /// # Safety
+    ///
+    /// The frame pointers must be those of a suspended activation whose stack
+    /// is intact.
+    #[cfg(all(feature = "debug", feature = "rr"))]
+    pub(crate) unsafe fn from_exit(
+        exit_pc: usize,
+        exit_trampoline_fp: usize,
+        entry_trampoline_fp: usize,
+    ) -> Activation {
+        Activation {
+            exit_pc,
+            // SAFETY: per this function's contract.
+            exit_fp: unsafe {
+                crate::runtime::vm::VMStoreContext::wasm_exit_fp_from_trampoline_fp(
+                    exit_trampoline_fp,
+                )
+            },
+            entry_trampoline_fp,
+        }
+    }
+
     /// Create a frame cursor starting at the exit frame of this activation.
     ///
     /// # Safety
@@ -73,11 +114,8 @@ impl Backtrace {
     pub fn new(store: &StoreOpaque) -> Backtrace {
         let vm_store_context = store.vm_store_context();
         let unwind = store.unwinder();
-        tls::with(|state| match state {
-            Some(state) => unsafe {
-                Self::new_with_trap_state(vm_store_context, unwind, state, None)
-            },
-            None => Backtrace(TryVec::new()),
+        tls::with(|state| unsafe {
+            Self::new_with_trap_state(vm_store_context, unwind, state, None)
         })
     }
 
@@ -86,10 +124,13 @@ impl Backtrace {
     /// If Wasm hit a trap, and we calling this from the trap handler, then the
     /// Wasm exit trampoline didn't run, and we use the provided PC and FP
     /// instead of looking them up in `VMStoreContext`.
+    ///
+    /// If some of the store's activations are on another thread's stack, then
+    /// this only contains the frames on the current thread's stack.
     pub(crate) unsafe fn new_with_trap_state(
         vm_store_context: *const VMStoreContext,
         unwind: &dyn Unwind,
-        state: &CallThreadState,
+        state: Option<&CallThreadState>,
         trap_pc_and_fp: Option<(usize, usize)>,
     ) -> Backtrace {
         let mut frames = TryVec::new();
@@ -105,32 +146,35 @@ impl Backtrace {
                 },
             )
         };
-        unsafe {
-            Self::trace_with_trap_state(vm_store_context, state, trap_pc_and_fp, f);
-        }
+        let _: Result<(), ActivationsOnOtherThread> =
+            unsafe { Self::trace_with_trap_state(vm_store_context, state, trap_pc_and_fp, f) };
         Backtrace(frames)
     }
 
     /// Walk the current Wasm stack, calling `f` for each frame we walk.
+    ///
+    /// Returns `Err(ActivationsOnOtherThread)` if some of the store's
+    /// activations are on another thread's stack, in which case only the
+    /// frames on the current thread's stack were visited.
     #[cfg(feature = "gc")]
-    pub fn trace(store: &StoreOpaque, mut f: impl FnMut(Frame) -> ControlFlow<()>) {
+    pub fn trace(
+        store: &StoreOpaque,
+        mut f: impl FnMut(Frame) -> ControlFlow<()>,
+    ) -> Result<(), ActivationsOnOtherThread> {
         let vm_store_context = store.vm_store_context();
         let unwind = store.unwinder();
-        tls::with(|state| match state {
-            Some(state) => unsafe {
-                let f = |activation: Activation| {
-                    wasmtime_unwinder::visit_frames(
-                        unwind,
-                        activation.exit_pc,
-                        activation.exit_fp,
-                        activation.entry_trampoline_fp,
-                        &mut f,
-                    )
-                };
-                Self::trace_with_trap_state(vm_store_context, state, None, f)
-            },
-            None => {}
-        });
+        tls::with(|state| unsafe {
+            let f = |activation: Activation| {
+                wasmtime_unwinder::visit_frames(
+                    unwind,
+                    activation.exit_pc,
+                    activation.exit_fp,
+                    activation.entry_trampoline_fp,
+                    &mut f,
+                )
+            };
+            Self::trace_with_trap_state(vm_store_context, state, None, f)
+        })
     }
 
     // Walk the stack of the given continuation, which must be suspended, and
@@ -150,18 +194,23 @@ impl Backtrace {
 
         let unwind = store.unwinder();
 
-        let pc = continuation.stack.control_context_instruction_pointer();
-        let fp = continuation.stack.control_context_frame_pointer();
+        // Suspending a chain saves the head's control context in the
+        // terminal continuation. The head still supplies its own entry FP.
+        let last_ancestor = continuation
+            .last_ancestor
+            .expect("a suspended continuation must have a last ancestor");
+        let saved_stack = unsafe { last_ancestor.as_non_null().as_ref() }.fiber_stack();
+        let pc = saved_stack.control_context_instruction_pointer();
+        let fp = saved_stack.control_context_frame_pointer();
         let trampoline_fp = continuation
             .common_stack_information
             .limits
             .last_wasm_entry_fp;
 
         unsafe {
-            let stack_chain = VMStackChain::Continuation(continuation.into());
-
             if let ControlFlow::Break(()) = Self::trace_through_continuations(
-                stack_chain,
+                VmPtr::from(continuation).cast(),
+                StackChainKind::Detached,
                 pc,
                 fp,
                 trampoline_fp,
@@ -201,12 +250,17 @@ impl Backtrace {
     /// associated with store A), but not that with store B. In
     /// essence, activations from another store might as well be some
     /// other opaque host code; we don't know anything about it.
+    ///
+    /// Returns `Err(ActivationsOnOtherThread)` if some of the store's
+    /// activations are not on the current thread's stack. In that case, `f` has
+    /// only been called on the activations on the current thread's stack and
+    /// the walk is incomplete.
     pub(crate) unsafe fn trace_with_trap_state(
         vm_store_context: *const VMStoreContext,
-        state: &CallThreadState,
+        state: Option<&CallThreadState>,
         trap_pc_and_fp: Option<(usize, usize)>,
         mut f: impl FnMut(Activation) -> ControlFlow<()>,
-    ) {
+    ) -> Result<(), ActivationsOnOtherThread> {
         log::trace!("====== Capturing Backtrace ======");
 
         let (last_wasm_exit_pc, last_wasm_exit_fp) = match trap_pc_and_fp {
@@ -214,9 +268,12 @@ impl Backtrace {
             // trampoline did not get a chance to save the last Wasm PC and FP,
             // and we need to use the plumbed-through values instead.
             Some((pc, fp)) => {
+                // Since we trapped while running Wasm, it must be the case that
+                // there is a `CallThreadState` and that it is for the current
+                // `VMStoreContext`.
                 assert!(core::ptr::eq(
                     vm_store_context,
-                    state.vm_store_context.get().as_ptr()
+                    state.unwrap().vm_store_context.get().as_ptr()
                 ));
                 (pc, fp)
             }
@@ -229,162 +286,153 @@ impl Backtrace {
             },
         };
 
-        let stack_chain = unsafe { (*(*vm_store_context).stack_chain.get()).clone() };
-
-        // The first value in `activations` is for the most recently running
-        // wasm. We thus provide the stack chain of `first_wasm_state` to
-        // traverse the potential continuation stacks. For the subsequent
-        // activations, we unconditionally use `None` as the corresponding stack
-        // chain. This is justified because only the most recent execution of
-        // wasm may execute off the initial stack (see comments in
-        // `wasmtime::invoke_wasm_and_catch_traps` for details).
+        // Each set of registers below belongs to one of this store's
+        // activations, newest first. The first set comes from the store and
+        // belongs to its most recent activation, and each subsequent set is
+        // saved in the `CallThreadState` of the activation after it.
         //
-        // An activation with a zero PC entered no Wasm (e.g. `Func::call` of a
-        // host function) and is skipped, but older activations may still hold
-        // Wasm frames.
-        let activations =
-            core::iter::once((stack_chain, last_wasm_exit_pc, last_wasm_exit_fp, unsafe {
-                *(*vm_store_context).last_wasm_entry_fp.get()
-            }))
-            .chain(
-                state
-                    .iter()
-                    .filter(|state| {
-                        core::ptr::eq(vm_store_context, state.vm_store_context.get().as_ptr())
-                    })
-                    .map(|state| unsafe {
-                        (
-                            state.old_stack_chain(),
-                            state.old_last_wasm_exit_pc(),
-                            state.old_last_wasm_exit_fp(),
-                            state.old_last_wasm_entry_fp(),
-                        )
-                    }),
+        // The current thread holds the store, so its activations for this
+        // store are the store's most recent ones, and the n-th of them in this
+        // thread's TLS list owns the n-th set of registers. Once the list runs
+        // out, the next registers belong to an activation that is on another
+        // thread's stack, unless we've seen all of the store's activations
+        // (in which case they're from before the oldest one entered Wasm).
+        let (mut activation, activation_count) = unsafe {
+            (
+                (
+                    *(*vm_store_context).stack_chain.get(),
+                    last_wasm_exit_pc,
+                    last_wasm_exit_fp,
+                    *(*vm_store_context).last_wasm_entry_fp.get(),
+                ),
+                *(*vm_store_context).activation_count.get(),
             )
-            .filter(|(chain, pc, fp, sp)| {
-                if *pc == 0 {
-                    debug_assert_eq!(*fp, 0);
-                    debug_assert_eq!(*sp, 0);
-                } else {
-                    debug_assert_ne!(chain.clone(), VMStackChain::Absent)
-                }
-                *pc != 0
-            });
+        };
+        let mut states = state
+            .into_iter()
+            .flat_map(|state| state.iter())
+            .filter(|state| core::ptr::eq(vm_store_context, state.vm_store_context.get().as_ptr()));
+        let mut seen = 0;
 
-        for (chain, exit_pc, exit_fp, entry_trampoline_fp) in activations {
-            let res = unsafe {
-                Self::trace_through_continuations(
-                    chain,
-                    exit_pc,
-                    exit_fp,
-                    entry_trampoline_fp,
-                    &mut f,
+        loop {
+            let state = states.next();
+            if state.is_none() && seen != activation_count {
+                log::trace!(
+                    "====== Backtrace incomplete: store has activations on another thread ======"
+                );
+                return Err(ActivationsOnOtherThread);
+            }
+
+            // An activation with a zero PC entered no Wasm (e.g. `Func::call`
+            // of a host function) and is skipped, but older activations may
+            // still hold Wasm frames.
+            //
+            // Only the most recent activation may execute off the initial
+            // stack (see comments in `wasmtime::invoke_wasm_and_catch_traps`
+            // for details), so only its chain may contain continuations.
+            let (chain, exit_pc, exit_fp, entry_trampoline_fp) = activation;
+            if exit_pc == 0 {
+                debug_assert_eq!(exit_fp, 0);
+                debug_assert_eq!(entry_trampoline_fp, 0);
+            } else {
+                let res = unsafe {
+                    Self::trace_through_continuations(
+                        chain.expect("Wasm activation must have a stack chain"),
+                        StackChainKind::Attached,
+                        exit_pc,
+                        exit_fp,
+                        entry_trampoline_fp,
+                        &mut f,
+                    )
+                };
+                if let ControlFlow::Break(()) = res {
+                    log::trace!("====== Done Capturing Backtrace (closure break) ======");
+                    return Ok(());
+                }
+            }
+
+            let Some(state) = state else {
+                break;
+            };
+            seen += 1;
+            activation = unsafe {
+                (
+                    state.old_stack_chain(),
+                    state.old_last_wasm_exit_pc(),
+                    state.old_last_wasm_exit_fp(),
+                    state.old_last_wasm_entry_fp(),
                 )
             };
-            if let ControlFlow::Break(()) = res {
-                log::trace!("====== Done Capturing Backtrace (closure break) ======");
-                return;
-            }
         }
 
         log::trace!("====== Done Capturing Backtrace (reached end of activations) ======");
+        Ok(())
     }
 
-    /// Traces through a sequence of stacks, creating a backtrace for each one,
-    /// beginning at the given `pc` and `fp`.
-    ///
-    /// If `chain` is `InitialStack`, we are tracing through the initial stack,
-    /// and this function behaves like `trace_through_wasm`.
-    /// Otherwise, we can interpret `chain` as a linked list of stacks, which
-    /// ends with the initial stack. We then trace through each of these stacks
-    /// individually, up to (and including) the initial stack.
+    /// Construct a backtrace by way of tracing through a sequence of
+    /// stacks.
     unsafe fn trace_through_continuations(
-        chain: VMStackChain,
+        mut current: VmPtr<VMCommonStackInformation>,
+        kind: StackChainKind,
         exit_pc: usize,
         exit_fp: usize,
         entry_trampoline_fp: usize,
         mut f: impl FnMut(Activation) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        use crate::runtime::vm::VMStackLimits;
-
-        // Handle the stack that is currently running (which may be a
-        // continuation or the initial stack).
         f(Activation {
             exit_pc,
             exit_fp,
             entry_trampoline_fp,
         })?;
 
-        // Note that the rest of this function has no effect if `chain` is
-        // `Some(VMStackChain::InitialStack(_))` (i.e., there is only one stack to
-        // trace through: the initial stack)
-
-        assert_ne!(chain, VMStackChain::Absent);
-
-        // Iterate through the continuation chain without collecting into Vecs,
-        // avoiding allocation. The stack_limits iterator starts one ahead of
-        // continuations (we skip the first entry, which belongs to the
-        // currently running stack already handled above). Each continuation's
-        // control context describes how to resume in its parent stack, so we
-        // pair continuations[i] with stack_limits[i + 1].
-        let mut stack_limits_iter = unsafe { chain.clone().into_stack_limits_iter() };
-        // Skip the first stack limits (current running stack, handled above).
-        let _current: Option<core::ptr::NonNull<VMStackLimits>> = stack_limits_iter.next();
-
-        let mut continuations_iter = unsafe { chain.into_continuation_iter() }.peekable();
-
-        while let Some(continuation_ptr) = continuations_iter.next() {
-            let continuation = unsafe { continuation_ptr.as_ref() };
-            let Some(parent_limits_ptr) = stack_limits_iter.next() else {
-                // A detached suspended continuation chain ends in `Absent`,
-                // unlike a running chain which ends in an initial stack. The
-                // currently suspended stack was already traced above, and the
-                // last continuation has no parent stack left to trace.
-                debug_assert_eq!(continuation.parent_chain, VMStackChain::Absent);
-                break;
-            };
-            let parent_limits = unsafe { parent_limits_ptr.as_ref() };
-
-            // The parent of `continuation` if present and not the last in the chain.
-            let parent_continuation = continuations_iter.peek().map(|c| unsafe { c.as_ref() });
+        // The current node has already been visited. A child continuation's
+        // saved control context tells us where to resume in its parent stack.
+        while let Some(parent) = unsafe { (*current.as_ptr()).parent } {
+            // Only continuations have a parent link.
+            let continuation = unsafe { current.cast::<VMContRef>().as_non_null().as_ref() };
+            let parent_info = unsafe { parent.as_non_null().as_ref() };
+            let parent_limits = &parent_info.limits;
 
             let fiber_stack = continuation.fiber_stack();
             let resume_pc = fiber_stack.control_context_instruction_pointer();
             let resume_fp = fiber_stack.control_context_frame_pointer();
 
-            // If the parent is indeed a continuation, we know the
-            // boundaries of its stack and can perform some extra debugging
-            // checks.
-            let parent_stack_range = parent_continuation.and_then(|p| p.fiber_stack().range());
-            parent_stack_range.inspect(|parent_stack_range| {
-                debug_assert!(parent_stack_range.contains(&resume_fp));
-                debug_assert!(parent_stack_range.contains(&parent_limits.last_wasm_entry_fp));
-                debug_assert!(parent_stack_range.contains(&parent_limits.stack_limit));
-            });
+            // A terminal parent is an entry stack in an attached chain and a
+            // continuation in a detached chain.
+            if cfg!(debug_assertions)
+                && (!matches!(kind, StackChainKind::Attached) || parent_info.parent.is_some())
+            {
+                let parent = unsafe { parent.cast::<VMContRef>().as_non_null().as_ref() };
+                if let Some(range) = parent.fiber_stack().range() {
+                    debug_assert!(range.contains(&resume_fp));
+                    debug_assert!(range.contains(&parent_limits.last_wasm_entry_fp));
+                    debug_assert!(range.contains(&parent_limits.stack_limit));
+                }
+            }
 
             f(Activation {
                 exit_pc: resume_pc,
                 exit_fp: resume_fp,
                 entry_trampoline_fp: parent_limits.last_wasm_entry_fp,
             })?;
+            current = parent;
         }
         ControlFlow::Continue(())
     }
 
     /// Capture all Activations reachable from the current point
     /// within a hostcall.
+    ///
+    /// This will not include activations that are on other threads.
     #[cfg(feature = "debug")]
     pub(crate) fn activations(store: &StoreOpaque) -> Vec<Activation> {
         let mut activations = vec![];
         let vm_store_context = store.vm_store_context();
-        tls::with(|state| match state {
-            Some(state) => unsafe {
-                Self::trace_with_trap_state(vm_store_context, state, None, |act| {
-                    activations.push(act);
-                    ControlFlow::Continue(())
-                });
-            },
-            None => {}
+        tls::with(|state| unsafe {
+            let _ = Self::trace_with_trap_state(vm_store_context, state, None, |act| {
+                activations.push(act);
+                ControlFlow::Continue(())
+            });
         });
         activations
     }

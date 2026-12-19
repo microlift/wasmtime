@@ -86,7 +86,7 @@ macro_rules! foreach_builtin_function {
             // Intern a `funcref` into the GC heap, returning its
             // `FuncRefTableId`.
             //
-            // This libcall may not GC.
+            // This libcall may not GC. It may trap on allocation failure.
             #[cfg(feature = "gc")]
             intern_func_ref_for_gc_heap(
                 vmctx: vmctx,
@@ -119,7 +119,6 @@ macro_rules! foreach_builtin_function {
 
             // Returns whether `actual_engine_type` is a subtype of
             // `expected_engine_type`.
-            #[cfg(feature = "gc")]
             is_subtype(
                 vmctx: vmctx,
                 actual_engine_type: u32,
@@ -149,6 +148,20 @@ macro_rules! foreach_builtin_function {
             // Raises an unconditional trap where the trap information must have
             // been previously filled in.
             raise(vmctx: vmctx);
+
+            // Raises a stack-overflow trap.
+            //
+            // This is used when signals-based-traps are disabled: the
+            // stack-limit check in the prologue of each compiled wasm function
+            // tail-calls this builtin's trampoline if the stack limit has been
+            // exceeded. That happens before the wasm function has set up its
+            // frame, with all of its arguments still in place, which works
+            // because every wasm function's signature starts with the same
+            // `vmctx` parameter as this builtin's. The trampoline must never
+            // return to the wasm function's caller, which would be expecting
+            // a different signature's results; this always "fails" and so the
+            // trampoline always raises the trap.
+            stack_overflow(vmctx: vmctx) -> bool;
 
             // Creates a new continuation from a funcref.
             #[cfg(feature = "stack-switching")]
@@ -204,6 +217,25 @@ macro_rules! foreach_builtin_function {
             // Handles a bulk write (`memory.{fill,copy,init}`) of `len` bytes
             // to a linear memory, before it, if any of the bytes are watched.
             memory_watch_range(vmctx: vmctx, memory: u32, addr: u64, len: u64) -> bool;
+            // During replay only, notes a write of `len` bytes to a linear
+            // memory, before it, if any of the bytes are in pages that have
+            // not been written since the last checkpoint. The replay
+            // trampolines of `memory_watch_store` and `memory_watch_range`
+            // call this after those builtins.
+            rr_replay_memory_write(vmctx: vmctx, memory: u32, addr: u64, len: u64) -> bool;
+            // Records a call to `func` (a `VMFuncRef`) with the arguments in
+            // `values`, where `kind` is a `RrCallKind`. Returns the call's
+            // 32-bit ID for `rr_leave`, zero-extended, which is `u32::MAX` if
+            // the call is not recorded; or `u64::MAX` if recording failed.
+            rr_enter(vmctx: vmctx, func: pointer, values: pointer, kind: u8) -> u64;
+            // Records the return of call `call` from `rr_enter`, with the
+            // results in `values` if `succeeded`, or otherwise the error
+            // that is being raised.
+            rr_leave(vmctx: vmctx, call: u32, values: pointer, kind: u8, succeeded: u8) -> bool;
+            // During replay with guest debugging, asks the running activation
+            // to stop at the debug event that raising the pending error is,
+            // before it is raised.
+            rr_raise_event(vmctx: vmctx);
         }
     };
 }
@@ -416,10 +448,15 @@ impl BuiltinFunctionIndex {
 
             // Failure here indicates GC heap corruption.
             (@get get_interned_func_ref pointer) => (TrapSentinel::NegativeOne);
+            // Interning a `funcref` can fail due to allocation failure; the
+            // result is otherwise a zero-extended `u32`.
+            (@get intern_func_ref_for_gc_heap u64) => (TrapSentinel::NegativeOne);
+
+            // Call IDs are 32-bit, so a 64-bit -1 indicates a failed recording.
+            (@get rr_enter u64) => (TrapSentinel::NegativeOne);
 
             // These libcalls can't trap
             (@get table_get_lazy_init_func_ref pointer) => (return None);
-            (@get intern_func_ref_for_gc_heap u64) => (return None);
             (@get intern_contref_for_gc_heap u64) => (return None);
             (@get is_subtype u32) => (return None);
             (@get ceil_f32 f32) => (return None);
@@ -451,5 +488,60 @@ impl BuiltinFunctionIndex {
         }
 
         foreach_builtin_function!(trap_sentinel)
+    }
+}
+
+/// The kind of a call across the host/Wasm boundary that the `rr_enter` and
+/// `rr_leave` builtins record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RrCallKind {
+    /// The host calls a Wasm function.
+    HostToWasm = 0,
+    /// Wasm calls a host function.
+    WasmToHost = 1,
+}
+
+impl RrCallKind {
+    /// Decodes the representation that compiled code passes to builtins.
+    pub fn from_u8(kind: u8) -> Option<Self> {
+        match kind {
+            0 => Some(Self::HostToWasm),
+            1 => Some(Self::WasmToHost),
+            _ => None,
+        }
+    }
+}
+
+/// Why a replay activation yielded, in `VMReplayControl::reason`.
+///
+/// The discriminants start at 1 because the replay driver clears `reason` to
+/// 0 before each resumption, so that a yield that fails to set it is detected
+/// as invalid rather than mistaken for one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RrYield {
+    /// It called a host function.
+    HostCall = 1,
+    /// Its entry function returned.
+    Returned = 2,
+    /// Its entry function trapped.
+    Trapped = 3,
+    /// It stopped where a builtin requested it to, such as at a breakpoint or
+    /// at an epoch check to let replay yield to the async executor. It
+    /// continues from there when resumed.
+    Stopped = 4,
+}
+
+impl RrYield {
+    /// Returns the variant with the given discriminant, if any.
+    pub fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::HostCall),
+            2 => Some(Self::Returned),
+            3 => Some(Self::Trapped),
+            4 => Some(Self::Stopped),
+            _ => None,
+        }
     }
 }

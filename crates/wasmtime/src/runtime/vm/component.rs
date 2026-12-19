@@ -15,13 +15,13 @@ use crate::runtime::vm::instance::{InstanceLayout, OwnedInstance, OwnedVMContext
 use crate::runtime::vm::vmcontext::VMFunctionBody;
 use crate::runtime::vm::vmcontext::VMLazyThread;
 use crate::runtime::vm::{
-    HostResult, SendSyncPtr, UncaughtException, VMArrayCallFunction, VMFuncRef, VMGlobalDefinition,
+    CallKind, HostResult, SendSyncPtr, VMArrayCallFunction, VMFuncRef, VMGlobalDefinition,
     VMHandleTable, VMMemoryDefinition, VMOpaqueContext, VMResourceIndex, VMScope, VMStore,
     VMStoreContext, VMStoreRawPtr, VMTableImport, VMTransmitLocalState, VMTypedResource,
     VMWasmCallFunction, ValRaw, VmPtr, VmSafe, catch_unwind_and_record_trap,
 };
-use crate::store::InstanceId;
-use crate::{Func, Result, bail, vm};
+use crate::store::{InstanceId, StoreOpaque};
+use crate::{Func, Memory, Result, bail, vm};
 use alloc::alloc::Layout;
 use alloc::sync::Arc;
 use core::mem;
@@ -174,7 +174,10 @@ impl VMScope {
     }
 
     /// A concurrent host-task scope.
-    #[cfg_attr(not(feature = "component-model-async"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "component-model-async"),
+        expect(dead_code, reason = "only used with component-model-async")
+    )]
     pub(crate) fn host_id(id: u32) -> VMScope {
         VMScope {
             kind: Self::KIND_HOST_ID,
@@ -405,6 +408,12 @@ pub struct ComponentInstance {
     /// `Store` that this component belongs to.
     instances: TryPrimaryMap<RuntimeInstanceIndex, InstanceId>,
 
+    /// The `Memory` handle of each runtime memory, once it is initialized.
+    ///
+    /// Runtime memories are those of canonical options, which validation
+    /// requires to be non-shared, so each has a handle.
+    memories: TryPrimaryMap<RuntimeMemoryIndex, Option<Memory>>,
+
     /// Storage for the type information about resources within this component
     /// instance.
     resource_types: Arc<TryPrimaryMap<ResourceIndex, ResourceType>>,
@@ -516,6 +525,11 @@ impl ComponentInstance {
     /// mutable reference at this time to the instance from `vmctx`. Note that
     /// it must be also safe to borrow the store mutably, meaning it can't
     /// already be in use elsewhere.
+    ///
+    /// Additionally this can only be invoked in a situation where it's suitable
+    /// to suspend a fiber computation (e.g. on a fiber and only `Send` local
+    /// variables) because async hooks like limiters and call hooks may be
+    /// invoked.
     #[inline]
     pub unsafe fn enter_host_from_wasm<R>(
         vmctx: NonNull<VMComponentContext>,
@@ -537,7 +551,12 @@ impl ComponentInstance {
         let store = unsafe { &mut *reference.store.0.as_ptr() };
 
         let instance = Instance::from_wasmtime(store, reference.id);
-        catch_unwind_and_record_trap(store, UncaughtException::Trap, |store| f(store, instance))
+
+        // SAFETY: the safety requirement of `catch_unwind_and_record_trap` is
+        // part of our own function's safety contract.
+        unsafe {
+            catch_unwind_and_record_trap(store, CallKind::Component, |store| f(store, instance))
+        }
     }
 
     /// Returns the `InstanceId` associated with the `vmctx` provided.
@@ -608,11 +627,18 @@ impl ComponentInstance {
                 .unwrap(),
         )?;
 
+        let num_memories = component.env_component().num_runtime_memories;
+        let mut memories = TryPrimaryMap::with_capacity(num_memories.try_into().unwrap())?;
+        for _ in 0..num_memories {
+            memories.push(None)?;
+        }
+
         let mut ret = OwnedInstance::new(ComponentInstance {
             id,
             offsets,
             instance_states,
             instances,
+            memories,
             component: component.clone(),
             resource_types,
             imports: imports.clone(),
@@ -664,6 +690,12 @@ impl ComponentInstance {
         }
     }
 
+    /// Returns the `Memory` handle for the runtime memory `idx`, or `None` if
+    /// it has not been initialized during instantiation yet.
+    pub fn runtime_memory_handle(&self, idx: RuntimeMemoryIndex) -> Option<Memory> {
+        self.memories[idx]
+    }
+
     /// Returns the runtime table definition and associated instance `VMContext`
     /// corresponding to the index of the table provided.
     ///
@@ -699,6 +731,7 @@ impl ComponentInstance {
                 instance.get_defined_table_with_lazy_init(registry, table.index, [func_idx]);
             let func = table
                 .get_func(func_idx)?
+                .expect("table element should have been initialized")
                 .map(|funcref| Func::from_vm_func_ref(store.id(), funcref));
             Ok(func)
         }
@@ -798,11 +831,13 @@ impl ComponentInstance {
     /// Note that it should be a property of the component model that the `ptr`
     /// here is never needed prior to it being configured here in the instance.
     pub fn set_runtime_memory(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         idx: RuntimeMemoryIndex,
         ptr: NonNull<VMMemoryDefinition>,
+        memory: Option<Memory>,
     ) {
         unsafe {
+            self.as_mut().get_unchecked_mut().memories[idx] = memory;
             let offset = self.offsets.memories().at(idx);
             let storage = self.vmctx_plus_offset_mut::<VmPtr<VMMemoryDefinition>>(offset);
             debug_assert!((*storage).as_ptr() as usize == INVALID_PTR);
@@ -1169,7 +1204,7 @@ impl ComponentInstance {
 
     /// As `instance_states`, plus the vmctx entries through which compiled
     /// code reads each instance's handle table.
-    pub fn instance_states_and_published(
+    fn instance_states_and_published(
         mut self: Pin<&mut Self>,
     ) -> (
         &mut TryPrimaryMap<RuntimeComponentInstanceIndex, InstanceState>,
@@ -1372,10 +1407,11 @@ impl InstanceFlags {
     }
 
     #[inline]
-    pub unsafe fn set_may_leave(&mut self, val: bool) {
+    pub unsafe fn set_may_leave(&mut self, store: &mut StoreOpaque, val: bool) {
         unsafe {
             self.as_raw().as_mut().set_i32(val as i32);
         }
+        store.rr_flags_written(self.as_raw());
     }
 
     #[inline]

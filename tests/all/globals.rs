@@ -149,7 +149,7 @@ fn i31ref_global_new() -> Result<()> {
 
     for mutability in [Mutability::Const, Mutability::Var] {
         for val in [
-            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap())),
+            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap()).to_rooted(&mut store)?),
             None,
         ] {
             Global::new(
@@ -173,7 +173,7 @@ fn i31ref_global_get() -> Result<()> {
 
     for mutability in [Mutability::Const, Mutability::Var] {
         for val in [
-            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap())),
+            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap()).to_rooted(&mut store)?),
             None,
         ] {
             let val = Val::from(val);
@@ -185,12 +185,12 @@ fn i31ref_global_get() -> Result<()> {
 
             let got = global.get(&mut store);
 
-            let val = val
-                .anyref()
-                .and_then(|a| a.and_then(|a| a.as_i31(&store).unwrap()));
-            let got = got
-                .anyref()
-                .and_then(|a| a.and_then(|a| a.as_i31(&store).unwrap()));
+            let val = val.anyref().and_then(|a| {
+                a.and_then(|a| a.to_unrooted(&store).unwrap().as_i31(&store).unwrap())
+            });
+            let got = got.anyref().and_then(|a| {
+                a.and_then(|a| a.to_unrooted(&store).unwrap().as_i31(&store).unwrap())
+            });
 
             assert_eq!(val, got);
         }
@@ -208,11 +208,11 @@ fn i31ref_global_set() -> Result<()> {
     let mut store = Store::new(&engine, ());
 
     for init in [
-        Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap())),
+        Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap()).to_rooted(&mut store)?),
         None,
     ] {
         for new_val in [
-            Some(AnyRef::from_i31(&mut store, I31::new_u32(36).unwrap())),
+            Some(AnyRef::from_i31(&mut store, I31::new_u32(36).unwrap()).to_rooted(&mut store)?),
             None,
         ] {
             let global = Global::new(
@@ -225,12 +225,12 @@ fn i31ref_global_set() -> Result<()> {
             global.set(&mut store, new_val)?;
             let got = global.get(&mut store);
 
-            let new_val = new_val
-                .anyref()
-                .and_then(|a| a.and_then(|a| a.as_i31(&store).unwrap()));
-            let got = got
-                .anyref()
-                .and_then(|a| a.and_then(|a| a.as_i31(&store).unwrap()));
+            let new_val = new_val.anyref().and_then(|a| {
+                a.and_then(|a| a.to_unrooted(&store).unwrap().as_i31(&store).unwrap())
+            });
+            let got = got.anyref().and_then(|a| {
+                a.and_then(|a| a.to_unrooted(&store).unwrap().as_i31(&store).unwrap())
+            });
 
             assert_eq!(new_val, got);
         }
@@ -249,7 +249,7 @@ fn i31ref_global_ty() -> Result<()> {
 
     for mutability in [Mutability::Const, Mutability::Var] {
         for val in [
-            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap())),
+            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap()).to_rooted(&mut store)?),
             None,
         ] {
             let expected_ty = GlobalType::new(ValType::I31REF, mutability);
@@ -273,7 +273,7 @@ fn i31ref_as_anyref_global_new() -> Result<()> {
 
     for mutability in [Mutability::Const, Mutability::Var] {
         for val in [
-            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap())),
+            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap()).to_rooted(&mut store)?),
             None,
         ] {
             Global::new(
@@ -297,7 +297,7 @@ fn i31ref_as_anyref_global_get() -> Result<()> {
 
     for mutability in [Mutability::Const, Mutability::Var] {
         for val in [
-            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap())),
+            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap()).to_rooted(&mut store)?),
             None,
         ] {
             let val = Val::from(val);
@@ -309,12 +309,12 @@ fn i31ref_as_anyref_global_get() -> Result<()> {
 
             let got = global.get(&mut store);
 
-            let val = val
-                .anyref()
-                .and_then(|a| a.and_then(|a| a.as_i31(&store).unwrap()));
-            let got = got
-                .anyref()
-                .and_then(|a| a.and_then(|a| a.as_i31(&store).unwrap()));
+            let val = val.anyref().and_then(|a| {
+                a.and_then(|a| a.to_unrooted(&store).unwrap().as_i31(&store).unwrap())
+            });
+            let got = got.anyref().and_then(|a| {
+                a.and_then(|a| a.to_unrooted(&store).unwrap().as_i31(&store).unwrap())
+            });
 
             assert_eq!(val, got);
         }
@@ -332,11 +332,11 @@ fn i31ref_as_anyref_global_set() -> Result<()> {
     let mut store = Store::new(&engine, ());
 
     for init in [
-        Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap())),
+        Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap()).to_rooted(&mut store)?),
         None,
     ] {
         for new_val in [
-            Some(AnyRef::from_i31(&mut store, I31::new_u32(36).unwrap())),
+            Some(AnyRef::from_i31(&mut store, I31::new_u32(36).unwrap()).to_rooted(&mut store)?),
             None,
         ] {
             let global = Global::new(
@@ -349,12 +349,12 @@ fn i31ref_as_anyref_global_set() -> Result<()> {
             global.set(&mut store, new_val)?;
             let got = global.get(&mut store);
 
-            let new_val = new_val
-                .anyref()
-                .and_then(|a| a.and_then(|a| a.as_i31(&store).unwrap()));
-            let got = got
-                .anyref()
-                .and_then(|a| a.and_then(|a| a.as_i31(&store).unwrap()));
+            let new_val = new_val.anyref().and_then(|a| {
+                a.and_then(|a| a.to_unrooted(&store).unwrap().as_i31(&store).unwrap())
+            });
+            let got = got.anyref().and_then(|a| {
+                a.and_then(|a| a.to_unrooted(&store).unwrap().as_i31(&store).unwrap())
+            });
 
             assert_eq!(new_val, got);
         }
@@ -373,7 +373,7 @@ fn i31ref_as_anyref_global_ty() -> Result<()> {
 
     for mutability in [Mutability::Const, Mutability::Var] {
         for val in [
-            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap())),
+            Some(AnyRef::from_i31(&mut store, I31::new_u32(42).unwrap()).to_rooted(&mut store)?),
             None,
         ] {
             let expected_ty = GlobalType::new(ValType::ANYREF, mutability);

@@ -9,8 +9,8 @@ fn array_new_empty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::I8),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let array = ArrayRef::new(&mut store, &pre, &Val::I32(0), 0)?;
     assert_eq!(array.len(&store)?, 0);
     Ok(())
@@ -22,8 +22,8 @@ fn array_new_with_elems() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let array = ArrayRef::new(&mut store, &pre, &Val::I32(99), 3)?;
     assert_eq!(array.len(&store)?, 3);
     for i in 0..3 {
@@ -38,13 +38,13 @@ fn array_new_unrooted_initial_elem() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     // Passing an unrooted `anyref` to `StructRef::new` results in an error.
     let anyref = {
         let mut scope = RootScope::new(&mut store);
-        AnyRef::from_i31(&mut scope, I31::new_i32(1234).unwrap())
+        AnyRef::from_i31(&mut scope, I31::new_i32(1234).unwrap()).to_rooted(&mut scope)?
     };
 
     assert!(ArrayRef::new(&mut store, &pre, &anyref.into(), 3).is_err());
@@ -60,12 +60,15 @@ fn array_new_cross_store_initial_elem() {
     let array_ty = ArrayType::new(
         store1.engine(),
         FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
-    );
-    let pre = ArrayRefPre::new(&mut store1, array_ty);
+    )
+    .unwrap();
+    let pre = ArrayRefPre::new(&mut store1, array_ty).unwrap();
 
     // Passing an `anyref` from a different store to `ArrayRef::new` results in
     // a panic.
-    let anyref = AnyRef::from_i31(&mut store2, I31::new_i32(1234).unwrap());
+    let anyref = AnyRef::from_i31(&mut store2, I31::new_i32(1234).unwrap())
+        .to_rooted(&mut store2)
+        .unwrap();
     ArrayRef::new(&mut store1, &pre, &anyref.into(), 3).unwrap();
 }
 
@@ -79,8 +82,9 @@ fn array_new_cross_store_pre() {
     let array_ty = ArrayType::new(
         &engine,
         FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
-    );
-    let pre = ArrayRefPre::new(&mut store2, array_ty);
+    )
+    .unwrap();
+    let pre = ArrayRefPre::new(&mut store2, array_ty).unwrap();
 
     ArrayRef::new(&mut store1, &pre, &Val::I32(0), 3).unwrap();
 }
@@ -91,8 +95,8 @@ fn array_new_fixed_empty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let array = ArrayRef::new_fixed(&mut store, &pre, &[])?;
     assert_eq!(array.len(&store)?, 0);
     Ok(())
@@ -104,8 +108,8 @@ fn array_new_fixed_with_elems() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let array = ArrayRef::new_fixed(
         &mut store,
         &pre,
@@ -124,13 +128,13 @@ fn array_new_fixed_unrooted_initial_elem() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     // Passing an unrooted `anyref` to `StructRef::new` results in an error.
     let anyref = {
         let mut scope = RootScope::new(&mut store);
-        AnyRef::from_i31(&mut scope, I31::new_i32(1234).unwrap())
+        AnyRef::from_i31(&mut scope, I31::new_i32(1234).unwrap()).to_rooted(&mut scope)?
     };
 
     assert!(ArrayRef::new_fixed(&mut store, &pre, &[anyref.into()]).is_err());
@@ -146,12 +150,15 @@ fn array_new_fixed_cross_store_initial_elem() {
     let array_ty = ArrayType::new(
         store1.engine(),
         FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
-    );
-    let pre = ArrayRefPre::new(&mut store1, array_ty);
+    )
+    .unwrap();
+    let pre = ArrayRefPre::new(&mut store1, array_ty).unwrap();
 
     // Passing an `anyref` from a different store to `ArrayRef::new_fixed`
     // results in a panic.
-    let anyref = AnyRef::from_i31(&mut store2, I31::new_i32(1234).unwrap());
+    let anyref = AnyRef::from_i31(&mut store2, I31::new_i32(1234).unwrap())
+        .to_rooted(&mut store2)
+        .unwrap();
     ArrayRef::new_fixed(&mut store1, &pre, &[anyref.into()]).unwrap();
 }
 
@@ -165,8 +172,9 @@ fn array_new_fixed_cross_store_pre() {
     let array_ty = ArrayType::new(
         &engine,
         FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
-    );
-    let pre = ArrayRefPre::new(&mut store2, array_ty);
+    )
+    .unwrap();
+    let pre = ArrayRefPre::new(&mut store2, array_ty).unwrap();
 
     ArrayRef::new_fixed(&mut store1, &pre, &[Val::I32(0)]).unwrap();
 }
@@ -178,16 +186,16 @@ fn anyref_as_array() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::ValType(ValType::I32)),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let a0 = ArrayRef::new_fixed(&mut store, &pre, &[])?;
 
     let anyref: Rooted<AnyRef> = a0.into();
     assert!(anyref.is_array(&store)?);
-    let a1 = anyref.as_array(&store)?.unwrap();
+    let a1 = anyref.as_array(&store)?.unwrap().to_rooted(&mut store)?;
     assert!(Rooted::ref_eq(&store, &a0, &a1)?);
 
-    let anyref = AnyRef::from_i31(&mut store, I31::new_i32(42).unwrap());
+    let anyref = AnyRef::from_i31(&mut store, I31::new_i32(42).unwrap()).to_rooted(&mut store)?;
     assert!(!anyref.is_array(&store)?);
     assert!(anyref.as_array(&store)?.is_none());
 
@@ -201,8 +209,8 @@ fn array_len_empty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(&mut store, &pre, &[])?;
     assert_eq!(array.len(&store)?, 0);
@@ -217,8 +225,8 @@ fn array_len_non_empty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(
         &mut store,
@@ -237,8 +245,8 @@ fn array_get_in_bounds() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(
         &mut store,
@@ -260,8 +268,8 @@ fn array_get_out_of_bounds() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(
         &mut store,
@@ -282,8 +290,8 @@ fn array_get_on_unrooted() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = {
         let mut scope = RootScope::new(&mut store);
@@ -303,8 +311,9 @@ fn array_get_wrong_store() {
     let array_ty = ArrayType::new(
         store1.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store1, array_ty);
+    )
+    .unwrap();
+    let pre = ArrayRefPre::new(&mut store1, array_ty).unwrap();
 
     let array = ArrayRef::new_fixed(&mut store1, &pre, &[Val::I32(11)]).unwrap();
 
@@ -319,8 +328,8 @@ fn array_set_in_bounds() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Var, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(11)])?;
 
@@ -338,8 +347,8 @@ fn array_set_out_of_bounds() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Var, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(11)])?;
 
@@ -356,8 +365,8 @@ fn array_set_on_unrooted() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Var, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = {
         let mut scope = RootScope::new(&mut store);
@@ -375,14 +384,14 @@ fn array_set_given_unrooted() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Var, ValType::ANYREF.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(&mut store, &pre, &[Val::AnyRef(None)])?;
 
     let anyref = {
         let mut scope = RootScope::new(&mut store);
-        AnyRef::from_i31(&mut scope, I31::new_i32(1234).unwrap())
+        AnyRef::from_i31(&mut scope, I31::new_i32(1234).unwrap()).to_rooted(&mut scope)?
     };
 
     assert!(array.set(&mut store, 0, anyref.into()).is_err());
@@ -398,12 +407,15 @@ fn array_set_cross_store_value() {
     let array_ty = ArrayType::new(
         store1.engine(),
         FieldType::new(Mutability::Var, ValType::ANYREF.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store1, array_ty);
+    )
+    .unwrap();
+    let pre = ArrayRefPre::new(&mut store1, array_ty).unwrap();
 
     let array = ArrayRef::new_fixed(&mut store1, &pre, &[Val::AnyRef(None)]).unwrap();
 
-    let anyref = AnyRef::from_i31(&mut store2, I31::new_i32(1234).unwrap());
+    let anyref = AnyRef::from_i31(&mut store2, I31::new_i32(1234).unwrap())
+        .to_rooted(&mut store2)
+        .unwrap();
 
     // Should panic.
     let _ = array.set(&mut store1, 0, anyref.into());
@@ -416,8 +428,8 @@ fn array_set_immutable_elems() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(
         &mut store,
@@ -439,8 +451,8 @@ fn array_set_wrong_field_type() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Var, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
 
     let array = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(11)])?;
 
@@ -454,8 +466,8 @@ fn array_ty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(11)])?;
     assert!(ArrayType::eq(&array_ty, &a.ty(&store)?));
     Ok(())
@@ -467,8 +479,8 @@ fn array_ty_unrooted() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let a = {
         let mut scope = RootScope::new(&mut store);
         ArrayRef::new_fixed(&mut scope, &pre, &[Val::I32(11)])?
@@ -483,8 +495,8 @@ fn array_elems_empty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let array = ArrayRef::new_fixed(&mut store, &pre, &[])?;
     let mut elems = array.elems(&mut store)?;
     assert_eq!(elems.len(), 0);
@@ -498,8 +510,8 @@ fn array_elems_non_empty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let array = ArrayRef::new_fixed(
         &mut store,
         &pre,
@@ -520,8 +532,8 @@ fn array_elems_unrooted() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let array = {
         let mut scope = RootScope::new(&mut store);
         ArrayRef::new_fixed(&mut scope, &pre, &[Val::I32(11)])?
@@ -551,14 +563,14 @@ fn passing_arrays_through_wasm_with_untyped_calls() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::I8),
-    );
+    )?;
 
     let ref_ty = RefType::new(false, HeapType::ConcreteArray(array_ty.clone()));
     let func_ty = FuncType::new(store.engine(), [ref_ty.clone().into()], [ref_ty.into()]);
 
     let func = Func::new(&mut store, func_ty, |mut caller, args, results| {
         let a = args[0].unwrap_any_ref().unwrap();
-        let a = a.unwrap_array(&mut caller)?;
+        let a = a.to_rooted(&mut caller)?.unwrap_array(&mut caller)?;
         assert_eq!(a.len(&mut caller)?, 1);
         assert_eq!(a.get(&mut caller, 0)?.unwrap_i32(), 42);
         results[0] = args[0];
@@ -568,14 +580,17 @@ fn passing_arrays_through_wasm_with_untyped_calls() -> Result<()> {
     let instance = Instance::new(&mut store, &module, &[func.into()])?;
     let run = instance.get_func(&mut store, "run").unwrap();
 
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(42)])?;
 
     let mut results = vec![Val::null_any_ref()];
     run.call(&mut store, &[a.into()], &mut results)?;
 
     let a2 = results[0].unwrap_any_ref().unwrap();
-    let a2 = a2.unwrap_array(&mut store)?;
+    let a2 = a2
+        .to_rooted(&mut store)?
+        .unwrap_array(&mut store)?
+        .to_rooted(&mut store)?;
     assert_eq!(a2.len(&mut store)?, 1);
     assert_eq!(a2.get(&mut store, 0)?.unwrap_i32(), 42);
     assert!(Rooted::ref_eq(&store, &a, &a2)?);
@@ -604,7 +619,7 @@ fn passing_arrays_through_wasm_with_typed_calls() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::I8),
-    );
+    )?;
 
     let func = Func::wrap(
         &mut store,
@@ -618,7 +633,7 @@ fn passing_arrays_through_wasm_with_typed_calls() -> Result<()> {
     let instance = Instance::new(&mut store, &module, &[func.into()])?;
     let run = instance.get_typed_func::<Rooted<ArrayRef>, Rooted<ArrayRef>>(&mut store, "run")?;
 
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(42)])?;
 
     let a2 = run.call(&mut store, a)?;
@@ -654,15 +669,18 @@ fn host_sets_array_global() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::I8),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a0 = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(42)])?;
     g.set(&mut store, a0.into())?;
 
     // Get the global from the host.
     let val = g.get(&mut store);
     let anyref = val.unwrap_anyref().expect("non-null");
-    let a1 = anyref.unwrap_array(&store)?;
+    let a1 = anyref
+        .to_rooted(&mut store)?
+        .unwrap_array(&store)?
+        .to_rooted(&mut store)?;
     assert_eq!(a1.len(&store)?, 1);
     assert_eq!(a1.get(&mut store, 0)?.unwrap_i32(), 42);
     assert!(Rooted::ref_eq(&store, &a0, &a1)?);
@@ -702,8 +720,8 @@ fn wasm_sets_array_global() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::I8),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a0 = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(42)])?;
 
     let instance = Instance::new(&mut store, &module, &[])?;
@@ -714,7 +732,10 @@ fn wasm_sets_array_global() -> Result<()> {
     let g = instance.get_global(&mut store, "g").unwrap();
     let val = g.get(&mut store);
     let anyref = val.unwrap_anyref().expect("non-null");
-    let a1 = anyref.unwrap_array(&store)?;
+    let a1 = anyref
+        .to_rooted(&mut store)?
+        .unwrap_array(&store)?
+        .to_rooted(&mut store)?;
     assert_eq!(a1.len(&store)?, 1);
     assert_eq!(a1.get(&mut store, 0)?.unwrap_i32(), 42);
     assert!(Rooted::ref_eq(&store, &a0, &a1)?);
@@ -754,15 +775,18 @@ fn host_sets_array_in_table() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::I8),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a0 = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(42)])?;
     t.set(&mut store, 0, a0.into())?;
 
     // Get the global from the host.
     let val = t.get(&mut store, 0).expect("in bounds");
     let anyref = val.unwrap_any().expect("non-null");
-    let a1 = anyref.unwrap_array(&store)?;
+    let a1 = anyref
+        .to_rooted(&mut store)?
+        .unwrap_array(&store)?
+        .to_rooted(&mut store)?;
     assert_eq!(a1.len(&store)?, 1);
     assert_eq!(a1.get(&mut store, 0)?.unwrap_i32(), 42);
     assert!(Rooted::ref_eq(&store, &a0, &a1)?);
@@ -804,8 +828,8 @@ fn wasm_sets_array_in_table() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::I8),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a0 = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(42)])?;
 
     let instance = Instance::new(&mut store, &module, &[])?;
@@ -816,7 +840,10 @@ fn wasm_sets_array_in_table() -> Result<()> {
     let t = instance.get_table(&mut store, "t").unwrap();
     let val = t.get(&mut store, 0).expect("in bounds");
     let anyref = val.unwrap_any().expect("non-null");
-    let a1 = anyref.unwrap_array(&store)?;
+    let a1 = anyref
+        .to_rooted(&mut store)?
+        .unwrap_array(&store)?
+        .to_rooted(&mut store)?;
     assert_eq!(a1.len(&mut store)?, 1);
     assert_eq!(a1.get(&mut store, 0)?.unwrap_i32(), 42);
     assert!(Rooted::ref_eq(&store, &a0, &a1)?);
@@ -849,7 +876,7 @@ fn instantiate_with_array_global() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, StorageType::I8),
-    );
+    )?;
     let global_ty = GlobalType::new(
         ValType::Ref(RefType::new(
             true,
@@ -866,14 +893,17 @@ fn instantiate_with_array_global() -> Result<()> {
     assert!(val.unwrap_anyref().is_none());
 
     // Instantiate with a non-null-ref global.
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let a0 = ArrayRef::new_fixed(&mut store, &pre, &[Val::I32(42)])?;
     let g = Global::new(&mut store, global_ty, a0.into())?;
     let instance = Instance::new(&mut store, &module, &[g.into()])?;
     let g = instance.get_global(&mut store, "g").expect("export exists");
     let val = g.get(&mut store);
     let anyref = val.unwrap_anyref().expect("non-null");
-    let a1 = anyref.unwrap_array(&store)?;
+    let a1 = anyref
+        .to_rooted(&mut store)?
+        .unwrap_array(&store)?
+        .to_rooted(&mut store)?;
     assert_eq!(a1.len(&mut store)?, 1);
     assert_eq!(a1.get(&mut store, 0)?.unwrap_i32(), 42);
     assert!(Rooted::ref_eq(&store, &a0, &a1)?);
@@ -887,8 +917,8 @@ fn arrayref_to_anyref_rooted() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let a = ArrayRef::new(&mut store, &pre, &Val::I32(0), 2)?;
 
     // Rooted<ArrayRef>::to_anyref upcast
@@ -904,8 +934,8 @@ fn arrayref_to_eqref_rooted() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let a = ArrayRef::new(&mut store, &pre, &Val::I32(0), 2)?;
 
     // Rooted<ArrayRef>::to_eqref upcast
@@ -921,14 +951,14 @@ fn arrayref_owned_to_anyref() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let a = ArrayRef::new(&mut store, &pre, &Val::I32(5), 1)?;
     let owned = a.to_owned_rooted(&mut store)?;
 
     // OwnedRooted<ArrayRef>::to_anyref
     let any_owned: OwnedRooted<AnyRef> = owned.to_anyref();
-    let any = any_owned.to_rooted(&mut store);
+    let any = any_owned.to_rooted(&mut store)?;
     assert!(any.is_array(&store)?);
 
     Ok(())
@@ -940,14 +970,14 @@ fn arrayref_owned_to_eqref() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty);
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty)?;
     let a = ArrayRef::new(&mut store, &pre, &Val::I32(5), 1)?;
     let owned = a.to_owned_rooted(&mut store)?;
 
     // OwnedRooted<ArrayRef>::to_eqref
     let eq_owned: OwnedRooted<EqRef> = owned.to_eqref();
-    let eq = eq_owned.to_rooted(&mut store);
+    let eq = eq_owned.to_rooted(&mut store)?;
     assert!(eq.is_array(&store)?);
 
     Ok(())
@@ -959,8 +989,8 @@ fn arrayref_ty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a = ArrayRef::new(&mut store, &pre, &Val::I32(0), 3)?;
 
     let ty = a.ty(&store)?;
@@ -975,8 +1005,8 @@ fn arrayref_matches_ty() -> Result<()> {
     let array_ty = ArrayType::new(
         store.engine(),
         FieldType::new(Mutability::Const, ValType::I32.into()),
-    );
-    let pre = ArrayRefPre::new(&mut store, array_ty.clone());
+    )?;
+    let pre = ArrayRefPre::new(&mut store, array_ty.clone())?;
     let a = ArrayRef::new(&mut store, &pre, &Val::I32(0), 2)?;
 
     assert!(a.matches_ty(&store, &array_ty)?);
@@ -995,8 +1025,8 @@ fn issue_13034_array_layout_overflow() -> Result<()> {
     ] {
         log::trace!("Testing [{storage}; {len}]");
         let mut store = gc_store()?;
-        let array_ty = ArrayType::new(store.engine(), FieldType::new(Mutability::Const, storage));
-        let pre = ArrayRefPre::new(&mut store, array_ty);
+        let array_ty = ArrayType::new(store.engine(), FieldType::new(Mutability::Const, storage))?;
+        let pre = ArrayRefPre::new(&mut store, array_ty)?;
         let err = ArrayRef::new(&mut store, &pre, &val, len).unwrap_err();
         err.assert_contains("allocation size too large");
     }
@@ -1029,8 +1059,8 @@ fn host_arrayref_has_trace_info_for_gc() -> Result<()> {
 
         // Allocate a host arrayref object in a nested scope and put it into the
         // module that was just allocated.
-        let array_ty = ArrayType::new(&engine, FieldType::new(Mutability::Const, StorageType::I8));
-        let arraypre = ArrayRefPre::new(&mut store, array_ty.clone());
+        let array_ty = ArrayType::new(&engine, FieldType::new(Mutability::Const, StorageType::I8))?;
+        let arraypre = ArrayRefPre::new(&mut store, array_ty.clone())?;
         {
             let mut scope = RootScope::new(&mut store);
             let array = ArrayRef::new(&mut scope, &arraypre, &Val::I32(29), 1)?;
@@ -1064,8 +1094,8 @@ fn array_new_type_mismatch_does_not_leak() -> Result<()> {
         let array_ty = ArrayType::new(
             &engine,
             FieldType::new(Mutability::Var, ValType::I32.into()),
-        );
-        let pre = ArrayRefPre::new(&mut store, array_ty);
+        )?;
+        let pre = ArrayRefPre::new(&mut store, array_ty)?;
         let bad_elems = vec![Val::I64(0); 1000];
 
         for _ in 0..100 {

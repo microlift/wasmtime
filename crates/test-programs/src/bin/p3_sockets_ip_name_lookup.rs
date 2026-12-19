@@ -1,12 +1,9 @@
 use core::pin::pin;
 use futures::future::{Either, select};
-use test_programs::p3::wasi::clocks::monotonic_clock;
-use test_programs::p3::wasi::sockets::ip_name_lookup::{ErrorCode, resolve_addresses};
-use test_programs::p3::wasi::sockets::types::IpAddress;
-
-struct Component;
-
-test_programs::p3::export!(Component);
+use test_programs::p3::sockets::IpAddressExt;
+use wasip3::clocks::monotonic_clock;
+use wasip3::sockets::ip_name_lookup::{ErrorCode, resolve_addresses};
+use wasip3::sockets::types::IpAddress;
 
 /// Resolves `name`, returning `None` if the resolution didn't complete within
 /// enough time.
@@ -39,7 +36,11 @@ async fn assert_resolves(name: &str) -> Option<Vec<IpAddress>> {
 /// `expected` if the resolution didn't time out.
 async fn assert_resolves_to(name: &str, expected: IpAddress) {
     if let Some(addresses) = assert_resolves(name).await {
-        assert_eq!(addresses.first(), Some(&expected), "resolution of `{name}`");
+        assert_eq!(
+            addresses.first().map(|a| a.to_std()),
+            Some(expected.to_std()),
+            "resolution of `{name}`"
+        );
     }
 }
 
@@ -64,8 +65,8 @@ async fn resolve_at_least_one_of(domains: &[&str]) {
     panic!("should have been able to resolve at least one domain");
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         // Valid domains
         assert_resolves("localhost").await;
 
@@ -137,8 +138,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
                 .unwrap_err(),
             ErrorCode::InvalidArgument
         ));
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

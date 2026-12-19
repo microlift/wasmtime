@@ -6,6 +6,22 @@ use std::ops::Deref;
 use std::sync::Arc;
 use wasmtime::Result;
 
+/// The maximum number of distinct field names allowed in a mutable
+/// [`FieldMap`], independent of the configured byte size limit.
+///
+/// `FieldMap` only mutates its [`http::HeaderMap`] with fallible methods, but
+/// the map is later handed off as the headers of a request or response to code
+/// such as `hyper`, which adds fields of its own (e.g. `transfer-encoding`,
+/// `content-length`, `connection`, `date`) with methods that panic if the map
+/// cannot grow. The internal implementation details of `http::HeaderMap` as
+/// of Nov 2026 make it possible for a map with as few as 6554 entries to
+/// refuse to grow. If or when internals of `http::HeaderMap` or `hyper`
+/// change, this limit might be raised or eliminated.
+///
+/// Limiting guests to 4096 names leaves plenty of headroom below that for
+/// fields added by the host and embedder after the guest is done.
+const MAX_FIELD_NAMES: usize = 4096;
+
 /// A wrapper around [`http::HeaderMap`] which implements `wasi:http` semantics.
 ///
 /// The main differences from [`http::HeaderMap`] and this type are:
@@ -16,7 +32,9 @@ use wasmtime::Result;
 /// * `FieldMap` is either immutable or mutable. Mutations on immutable values
 ///   are rejected with an error. Mutations on mutable values will never panic
 ///   unlike `HeaderMap` and additionally require a limit to be set on the size
-///   of the map.
+///   of the map. Mutable maps are also limited to 4096 distinct field names,
+///   regardless of the size limit, to leave room for fields the host adds
+///   later on.
 ///
 /// Overall the intention is that this is a slim wrapper around
 /// [`http::HeaderMap`] with slightly different ownership, panic, and error
@@ -76,16 +94,9 @@ impl FieldMap {
     }
 
     /// Calculate the content size of a `HeaderMap`. This is a sum of the size
-    /// of all of the keys and all of the values.
+    /// of all of the fields, see `field_size`.
     fn content_size(map: &HeaderMap) -> usize {
-        let mut sum = 0;
-        for key in map.keys() {
-            sum += header_name_size(key);
-        }
-        for value in map.values() {
-            sum += header_value_size(value);
-        }
-        sum
+        map.iter().map(|(key, value)| field_size(key, value)).sum()
     }
 
     /// Sets the header `key` to the `values` list provided.
@@ -116,20 +127,22 @@ impl FieldMap {
             .map(|v| parse_header_value(&key, v))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let key_size = header_name_size(&key);
-        let prev_values_size: usize = map.get_all(&key).iter().map(header_value_size).sum();
-        let mut new_size = *size - prev_values_size;
-        new_size += values.iter().map(header_value_size).sum::<usize>();
+        let prev_size = map
+            .get_all(&key)
+            .iter()
+            .map(|v| field_size(&key, v))
+            .sum::<usize>();
+        let new_size =
+            *size - prev_size + values.iter().map(|v| field_size(&key, v)).sum::<usize>();
 
         let mut values = values.into_iter();
         let Some(first) = values.next() else {
-            if map.remove(&key).is_some() {
-                *size = new_size - key_size;
-            }
+            map.remove(&key);
+            *size = new_size;
             return Ok(());
         };
-        if !map.contains_key(&key) {
-            new_size += key_size;
+        if !map.contains_key(&key) && map.keys_len() >= MAX_FIELD_NAMES {
+            return Err(FieldMapError::TooManyFields);
         }
         if new_size > limit {
             return Err(FieldMapError::TotalSizeTooBig);
@@ -171,10 +184,7 @@ impl FieldMap {
         if values.is_empty() {
             return Ok(Vec::new());
         }
-        let mut removed = header_name_size(&key);
-        for v in values.iter() {
-            removed += header_value_size(v);
-        }
+        let removed: usize = values.iter().map(|v| field_size(&key, v)).sum();
         let _ = map.remove(&key);
         *size -= removed;
         Ok(values)
@@ -215,20 +225,16 @@ impl FieldMap {
     ///
     /// If `key` is already present within the map then `value` is appended to
     /// the list of values it already has.
-    ///  TODO
     pub fn append_raw(
         &mut self,
         key: HeaderName,
         value: HeaderValue,
     ) -> Result<bool, FieldMapError> {
         let (map, limit, size) = self.mutable()?;
-        let key_size = header_name_size(&key);
-        let val_size = header_value_size(&value);
-        let new_size = if !map.contains_key(&key) {
-            *size + key_size + val_size
-        } else {
-            *size + val_size
-        };
+        if !map.contains_key(&key) && map.keys_len() >= MAX_FIELD_NAMES {
+            return Err(FieldMapError::TooManyFields);
+        }
+        let new_size = *size + field_size(&key, &value);
         if new_size > limit {
             return Err(FieldMapError::TotalSizeTooBig);
         }
@@ -247,6 +253,18 @@ impl FieldMap {
     pub fn set_immutable(&mut self) {
         self.limit = Limit::Immutable;
     }
+}
+
+/// Returns the size, in accounting cost, to consider for one `name`/`value`
+/// pair.
+///
+/// A `HeaderMap` stores a name with multiple values only once in memory, but
+/// the name is repeated for each value on the wire and when copied out to the
+/// guest. Go ahead and just count both the header and header value for each
+/// pair to get some rough accounting for both the in-memory and on-wire
+/// representation. It's all pretty lossy anyway...
+fn field_size(name: &HeaderName, value: &HeaderValue) -> usize {
+    header_name_size(name) + header_value_size(value)
 }
 
 /// Returns the size, in accounting cost, to consider for `name`.
@@ -289,8 +307,8 @@ pub enum FieldMapError {
     Immutable,
     /// The map has too many fields and is not allowed to add more.
     ///
-    /// Note that this is currently a limitation inherited from
-    /// [`http::HeaderMap`].
+    /// Mutable maps are limited to 4096 distinct field names, regardless of
+    /// the configured size limit.
     TooManyFields,
     /// The map's total size, of keys and values, is too large.
     TotalSizeTooBig,
@@ -444,6 +462,30 @@ mod tests {
         map.remove_all(hooks, name.clone())?;
         assert_eq!(map.size, 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn name_is_charged_for_each_value() -> Result<(), FieldMapError> {
+        let hooks = default_hooks();
+        let name = "a".repeat(1000);
+
+        let mut map = FieldMap::new_mutable(3000);
+        map.append(hooks, name.clone(), vec![])?;
+        map.append(hooks, name.clone(), vec![])?;
+        assert_eq!(map.size, FieldMap::content_size(&map));
+        assert_eq!(
+            map.append(hooks, name.clone(), vec![]),
+            Err(FieldMapError::TotalSizeTooBig)
+        );
+        assert_eq!(
+            map.set(hooks, name.clone(), vec![vec![]; 3]),
+            Err(FieldMapError::TotalSizeTooBig)
+        );
+        map.set(hooks, name.clone(), vec![vec![]; 2])?;
+        assert_eq!(map.size, FieldMap::content_size(&map));
+        map.remove_all(hooks, name)?;
+        assert_eq!(map.size, 0);
         Ok(())
     }
 

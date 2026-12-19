@@ -5,7 +5,8 @@ use crate::prelude::*;
 use crate::runtime::vm::VMGcRef;
 use crate::{
     ArrayRef, ArrayType, AsContext, AsContextMut, EqRef, GcRefImpl, GcRootIndex, HeapType, I31,
-    OwnedRooted, RefType, Result, Rooted, StructRef, StructType, ValRaw, ValType, WasmTy, bail_bug,
+    OwnedRooted, RefType, Result, Rooted, StructRef, StructType, Unrooted, ValRaw, ValType, WasmTy,
+    bail_bug,
     store::{AutoAssertNoGc, StoreOpaque},
 };
 use core::mem;
@@ -79,7 +80,7 @@ use wasmtime_environ::VMGcKind;
 ///     let mut scope = RootScope::new(&mut store);
 ///
 ///     // Call the function with an `i31`.
-///     let arg = AnyRef::from_i31(&mut scope, I31::wrapping_u32(419));
+///     let arg = AnyRef::from_i31(&scope, I31::wrapping_u32(419)).to_rooted(&mut scope)?;
 ///     let result = increment_if_i31.call(&mut scope, Some(arg))?;
 ///     assert_eq!(result.unwrap().as_i31(&scope)?, Some(I31::wrapping_u32(420)));
 ///
@@ -158,6 +159,10 @@ unsafe impl GcRefImpl for AnyRef {
 impl AnyRef {
     /// Construct an `anyref` from an `i31`.
     ///
+    /// The result is an [`Unrooted`] reference, which, since `i31`s are not
+    /// objects in the GC heap, is always valid. Use [`Unrooted::to_rooted`] or
+    /// [`Unrooted::to_owned_rooted`] if you need a rooted reference.
+    ///
     /// # Example
     ///
     /// ```
@@ -169,18 +174,17 @@ impl AnyRef {
     /// let i31 = I31::wrapping_u32(999);
     ///
     /// // Convert it into an `anyref`.
-    /// let anyref = AnyRef::from_i31(&mut store, i31);
+    /// let anyref = AnyRef::from_i31(&store, i31);
     /// # Ok(())
     /// # }
     /// ```
-    pub fn from_i31(mut store: impl AsContextMut, value: I31) -> Rooted<Self> {
-        let mut store = AutoAssertNoGc::new(store.as_context_mut().0);
-        Self::_from_i31(&mut store, value)
+    pub fn from_i31(store: impl AsContext, value: I31) -> Unrooted<Self> {
+        Self::_from_i31(store.as_context().0, value)
     }
 
-    pub(crate) fn _from_i31(store: &mut AutoAssertNoGc<'_>, value: I31) -> Rooted<Self> {
+    pub(crate) fn _from_i31(store: &StoreOpaque, value: I31) -> Unrooted<Self> {
         let gc_ref = VMGcRef::from_i31(value.runtime_i31());
-        Rooted::new(store, gc_ref)
+        Unrooted::new(store, &gc_ref)
     }
 
     /// Convert an `externref` into an `anyref`.
@@ -238,10 +242,16 @@ impl AnyRef {
         externref: Rooted<ExternRef>,
     ) -> Result<Rooted<Self>> {
         let gc_ref = externref.try_clone_gc_ref(store)?;
-        Ok(Self::from_cloned_gc_ref(store, gc_ref))
+        Ok(Self::from_cloned_gc_ref(store, gc_ref)?)
     }
 
-    /// Creates a new strongly-owned [`AnyRef`] from the raw value provided.
+    /// Creates an unrooted [`AnyRef`] reference from the raw value provided.
+    ///
+    /// The result is an [`Unrooted`](crate::Unrooted) reference, valid only
+    /// until the store's GC heap next changes; use
+    /// [`Unrooted::to_rooted`](crate::Unrooted::to_rooted) or
+    /// [`Unrooted::to_owned_rooted`](crate::Unrooted::to_owned_rooted) to keep
+    /// it alive for longer.
     ///
     /// This is intended to be used in conjunction with [`Func::new_unchecked`],
     /// [`Func::call_unchecked`], and [`ValRaw`] with its `anyref` field.
@@ -272,16 +282,21 @@ impl AnyRef {
     /// [`Store`]: crate::Store
     /// [`TypedFunc`]: crate::TypedFunc
     /// [`ValRaw`]: crate::ValRaw
-    pub fn from_raw(mut store: impl AsContextMut, raw: u32) -> Option<Rooted<Self>> {
-        let mut store = AutoAssertNoGc::new(store.as_context_mut().0);
-        Self::_from_raw(&mut store, raw)
+    pub fn from_raw(store: impl AsContext, raw: u32) -> Option<Unrooted<Self>> {
+        Unrooted::from_raw_u32(store.as_context().0, raw)
     }
 
+    /// Like `from_raw`, but roots the reference in the current LIFO scope.
     // (Not actually memory unsafe since we have indexed GC heaps.)
-    pub(crate) fn _from_raw(store: &mut AutoAssertNoGc, raw: u32) -> Option<Rooted<Self>> {
-        let gc_ref = VMGcRef::from_raw_u32(raw)?;
+    pub(crate) fn from_raw_rooted(
+        store: &mut AutoAssertNoGc,
+        raw: u32,
+    ) -> Result<Option<Rooted<Self>>, OutOfMemory> {
+        let Some(gc_ref) = VMGcRef::from_raw_u32(raw) else {
+            return Ok(None);
+        };
         let gc_ref = store.clone_gc_ref(&gc_ref);
-        Some(Self::from_cloned_gc_ref(store, gc_ref))
+        Ok(Some(Self::from_cloned_gc_ref(store, gc_ref)?))
     }
 
     /// Create a new `Rooted<AnyRef>` from the given GC reference.
@@ -292,7 +307,7 @@ impl AnyRef {
     pub(crate) fn from_cloned_gc_ref(
         store: &mut AutoAssertNoGc<'_>,
         gc_ref: VMGcRef,
-    ) -> Rooted<Self> {
+    ) -> Result<Rooted<Self>, OutOfMemory> {
         debug_assert!(
             gc_ref.is_i31()
                 || store
@@ -349,7 +364,11 @@ impl AnyRef {
     }
 
     pub(crate) fn _ty(&self, store: &StoreOpaque) -> Result<HeapType> {
-        let gc_ref = self.inner.try_gc_ref(store)?;
+        Self::ty_of_(store, self.inner.try_gc_ref(store)?)
+    }
+
+    /// The type of the `anyref` object `gc_ref`.
+    pub(crate) fn ty_of_(store: &StoreOpaque, gc_ref: &VMGcRef) -> Result<HeapType> {
         if gc_ref.is_i31() {
             return Ok(HeapType::I31);
         }
@@ -449,6 +468,11 @@ impl AnyRef {
     ///
     /// If this `anyref` is not an `eqref`, then `None` is returned.
     ///
+    /// The result is an [`Unrooted`] reference, which is valid only until the
+    /// store's GC heap next changes. Use [`Unrooted::to_rooted`] or
+    /// [`Unrooted::to_owned_rooted`] to keep the referenced object alive
+    /// beyond that.
+    ///
     /// # Errors
     ///
     /// Return an error if this reference has been unrooted.
@@ -456,16 +480,13 @@ impl AnyRef {
     /// # Panics
     ///
     /// Panics if this reference is associated with a different store.
-    pub fn as_eqref(&self, mut store: impl AsContextMut) -> Result<Option<Rooted<EqRef>>> {
-        self._as_eqref(store.as_context_mut().0)
+    pub fn as_eqref(&self, store: impl AsContext) -> Result<Option<Unrooted<EqRef>>> {
+        self._as_eqref(store.as_context().0)
     }
 
-    pub(crate) fn _as_eqref(&self, store: &mut StoreOpaque) -> Result<Option<Rooted<EqRef>>> {
+    pub(crate) fn _as_eqref(&self, store: &StoreOpaque) -> Result<Option<Unrooted<EqRef>>> {
         if self._is_eqref(store)? {
-            let gc_ref = self.inner.try_gc_ref(store)?.unchecked_copy();
-            let gc_ref = store.clone_gc_ref(&gc_ref);
-            let mut store = AutoAssertNoGc::new(store);
-            Ok(Some(Rooted::new(&mut store, gc_ref)))
+            Ok(Some(Unrooted::new(store, self.inner.try_gc_ref(store)?)))
         } else {
             Ok(None)
         }
@@ -473,6 +494,11 @@ impl AnyRef {
 
     /// Downcast this `anyref` to an `eqref`, panicking if this `anyref` is not
     /// an `eqref`.
+    ///
+    /// The result is an [`Unrooted`] reference, which is valid only until the
+    /// store's GC heap next changes. Use [`Unrooted::to_rooted`] or
+    /// [`Unrooted::to_owned_rooted`] to keep the referenced object alive
+    /// beyond that.
     ///
     /// # Errors
     ///
@@ -482,11 +508,11 @@ impl AnyRef {
     ///
     /// Panics if this reference is associated with a different store, or if
     /// this `anyref` is not an `eqref`.
-    pub fn unwrap_eqref(&self, mut store: impl AsContextMut) -> Result<Rooted<EqRef>> {
-        self._unwrap_eqref(store.as_context_mut().0)
+    pub fn unwrap_eqref(&self, store: impl AsContext) -> Result<Unrooted<EqRef>> {
+        self._unwrap_eqref(store.as_context().0)
     }
 
-    pub(crate) fn _unwrap_eqref(&self, store: &mut StoreOpaque) -> Result<Rooted<EqRef>> {
+    pub(crate) fn _unwrap_eqref(&self, store: &StoreOpaque) -> Result<Unrooted<EqRef>> {
         Ok(self
             ._as_eqref(store)?
             .expect("AnyRef::unwrap_eqref on non-eqref"))
@@ -577,6 +603,11 @@ impl AnyRef {
     ///
     /// If this `anyref` is not a `structref`, then `None` is returned.
     ///
+    /// The result is an [`Unrooted`] reference, which is valid only until the
+    /// store's GC heap next changes. Use [`Unrooted::to_rooted`] or
+    /// [`Unrooted::to_owned_rooted`] to keep the referenced object alive
+    /// beyond that.
+    ///
     /// # Errors
     ///
     /// Return an error if this reference has been unrooted.
@@ -584,13 +615,13 @@ impl AnyRef {
     /// # Panics
     ///
     /// Panics if this reference is associated with a different store.
-    pub fn as_struct(&self, store: impl AsContext) -> Result<Option<Rooted<StructRef>>> {
+    pub fn as_struct(&self, store: impl AsContext) -> Result<Option<Unrooted<StructRef>>> {
         self._as_struct(store.as_context().0)
     }
 
-    pub(crate) fn _as_struct(&self, store: &StoreOpaque) -> Result<Option<Rooted<StructRef>>> {
+    pub(crate) fn _as_struct(&self, store: &StoreOpaque) -> Result<Option<Unrooted<StructRef>>> {
         if self._is_struct(store)? {
-            Ok(Some(Rooted::from_gc_root_index(self.inner)))
+            Ok(Some(Unrooted::new(store, self.inner.try_gc_ref(store)?)))
         } else {
             Ok(None)
         }
@@ -598,6 +629,11 @@ impl AnyRef {
 
     /// Downcast this `anyref` to a `structref`, panicking if this `anyref` is
     /// not a `structref`.
+    ///
+    /// The result is an [`Unrooted`] reference, which is valid only until the
+    /// store's GC heap next changes. Use [`Unrooted::to_rooted`] or
+    /// [`Unrooted::to_owned_rooted`] to keep the referenced object alive
+    /// beyond that.
     ///
     /// # Errors
     ///
@@ -607,11 +643,11 @@ impl AnyRef {
     ///
     /// Panics if this reference is associated with a different store, or if
     /// this `anyref` is not a `struct`.
-    pub fn unwrap_struct(&self, store: impl AsContext) -> Result<Rooted<StructRef>> {
+    pub fn unwrap_struct(&self, store: impl AsContext) -> Result<Unrooted<StructRef>> {
         self._unwrap_struct(store.as_context().0)
     }
 
-    pub(crate) fn _unwrap_struct(&self, store: &StoreOpaque) -> Result<Rooted<StructRef>> {
+    pub(crate) fn _unwrap_struct(&self, store: &StoreOpaque) -> Result<Unrooted<StructRef>> {
         Ok(self
             ._as_struct(store)?
             .expect("AnyRef::unwrap_struct on non-structref"))
@@ -645,6 +681,11 @@ impl AnyRef {
     ///
     /// If this `anyref` is not an `arrayref`, then `None` is returned.
     ///
+    /// The result is an [`Unrooted`] reference, which is valid only until the
+    /// store's GC heap next changes. Use [`Unrooted::to_rooted`] or
+    /// [`Unrooted::to_owned_rooted`] to keep the referenced object alive
+    /// beyond that.
+    ///
     /// # Errors
     ///
     /// Return an error if this reference has been unrooted.
@@ -652,13 +693,13 @@ impl AnyRef {
     /// # Panics
     ///
     /// Panics if this reference is associated with a different store.
-    pub fn as_array(&self, store: impl AsContext) -> Result<Option<Rooted<ArrayRef>>> {
+    pub fn as_array(&self, store: impl AsContext) -> Result<Option<Unrooted<ArrayRef>>> {
         self._as_array(store.as_context().0)
     }
 
-    pub(crate) fn _as_array(&self, store: &StoreOpaque) -> Result<Option<Rooted<ArrayRef>>> {
+    pub(crate) fn _as_array(&self, store: &StoreOpaque) -> Result<Option<Unrooted<ArrayRef>>> {
         if self._is_array(store)? {
-            Ok(Some(Rooted::from_gc_root_index(self.inner)))
+            Ok(Some(Unrooted::new(store, self.inner.try_gc_ref(store)?)))
         } else {
             Ok(None)
         }
@@ -666,6 +707,11 @@ impl AnyRef {
 
     /// Downcast this `anyref` to an `arrayref`, panicking if this `anyref` is
     /// not an `arrayref`.
+    ///
+    /// The result is an [`Unrooted`] reference, which is valid only until the
+    /// store's GC heap next changes. Use [`Unrooted::to_rooted`] or
+    /// [`Unrooted::to_owned_rooted`] to keep the referenced object alive
+    /// beyond that.
     ///
     /// # Errors
     ///
@@ -675,11 +721,11 @@ impl AnyRef {
     ///
     /// Panics if this reference is associated with a different store, or if
     /// this `anyref` is not an `array`.
-    pub fn unwrap_array(&self, store: impl AsContext) -> Result<Rooted<ArrayRef>> {
+    pub fn unwrap_array(&self, store: impl AsContext) -> Result<Unrooted<ArrayRef>> {
         self._unwrap_array(store.as_context().0)
     }
 
-    pub(crate) fn _unwrap_array(&self, store: &StoreOpaque) -> Result<Rooted<ArrayRef>> {
+    pub(crate) fn _unwrap_array(&self, store: &StoreOpaque) -> Result<Unrooted<ArrayRef>> {
         Ok(self
             ._as_array(store)?
             .expect("AnyRef::unwrap_array on non-arrayref"))
@@ -711,7 +757,7 @@ unsafe impl WasmTy for Rooted<AnyRef> {
         self.wasm_ty_store(store, ptr, ValRaw::anyref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         Self::wasm_ty_load(store, ptr.get_anyref(), AnyRef::from_cloned_gc_ref)
     }
 }
@@ -755,7 +801,7 @@ unsafe impl WasmTy for Option<Rooted<AnyRef>> {
         <Rooted<AnyRef>>::wasm_ty_option_store(self, store, ptr, ValRaw::anyref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         <Rooted<AnyRef>>::wasm_ty_option_load(store, ptr.get_anyref(), AnyRef::from_cloned_gc_ref)
     }
 }
@@ -785,7 +831,7 @@ unsafe impl WasmTy for OwnedRooted<AnyRef> {
         self.wasm_ty_store(store, ptr, ValRaw::anyref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         Self::wasm_ty_load(store, ptr.get_anyref(), AnyRef::from_cloned_gc_ref)
     }
 }
@@ -830,7 +876,7 @@ unsafe impl WasmTy for Option<OwnedRooted<AnyRef>> {
         <OwnedRooted<AnyRef>>::wasm_ty_option_store(self, store, ptr, ValRaw::anyref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         <OwnedRooted<AnyRef>>::wasm_ty_option_load(
             store,
             ptr.get_anyref(),

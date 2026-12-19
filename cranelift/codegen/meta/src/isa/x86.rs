@@ -59,6 +59,12 @@ pub(crate) fn define() -> TargetIsa {
         "AVX-VNNI: CPUID.07H.01H:EAX.AVX_VNNI[bit 4]",
         false,
     );
+    settings.add_bool(
+        "has_avx_vnni_int8",
+        "Has support for AVX-VNNI-INT8.",
+        "AVX-VNNI-INT8: CPUID.07H.01H:EDX.AVX_VNNI_INT8[bit 4]",
+        false,
+    );
     let has_avx512bitalg = settings.add_bool(
         "has_avx512bitalg",
         "Has support for AVX512BITALG.",
@@ -89,10 +95,22 @@ pub(crate) fn define() -> TargetIsa {
         "AVX512F: CPUID.07H:EBX.AVX512F[bit 16]",
         false,
     );
+    settings.add_bool(
+        "has_avx512bw",
+        "Has support for AVX512BW.",
+        "AVX512BW: CPUID.07H:EBX.AVX512BW[bit 30]",
+        false,
+    );
     let has_avx512vnni = settings.add_bool(
         "has_avx512vnni",
         "Has support for AVX512VNNI.",
         "AVX512VNNI: CPUID.07H:ECX.AVX512_VNNI[bit 11]",
+        false,
+    );
+    settings.add_bool(
+        "has_gfni",
+        "Has support for GFNI.",
+        "GFNI: CPUID.07H:ECX.GFNI[bit 8]",
         false,
     );
     // Registered so `target x86_64 has_apx` parses; not yet referenced by any
@@ -451,7 +469,7 @@ pub(crate) fn define() -> TargetIsa {
     let x86_64_v3 = settings.add_preset(
         "x86-64-v3",
         "Generic x86-64 (V3) microarchitecture.",
-        preset!(x86_64_v2 && has_bmi1 && has_bmi2 && has_fma && has_lzcnt && has_avx2),
+        preset!(x86_64_v2 && has_bmi1 && has_bmi2 && has_fma && has_lzcnt && has_avx && has_avx2),
     );
     settings.add_preset(
         "x86-64-v4",

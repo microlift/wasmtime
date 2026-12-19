@@ -4,7 +4,7 @@ mod a {
             package a:b;
 
             world foo {
-                import a: wasi:http/types@0.3.0;
+                import a: wasi:http/types@0.3.3;
             }
         "#,
         path: "../wasi-http/src/p3/wit",
@@ -18,7 +18,7 @@ mod b {
             package a:b;
 
             world bar {
-                import b: wasi:http/types@0.3.0;
+                import b: wasi:http/types@0.3.3;
             }
         "#,
         path: "../wasi-http/src/p3/wit",
@@ -26,12 +26,8 @@ mod b {
     });
 }
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         let a = a::a::Fields::new();
         assert!(a.append("a", b"0").is_err());
         assert!(a.append("b", b"0").is_ok());
@@ -40,11 +36,10 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
         assert!(b.append("a", b"0").is_ok());
         assert!(b.append("b", b"0").is_err());
 
-        let c = test_programs::p3::wasi::http::types::Fields::new();
+        let c = wasip3::http::types::Fields::new();
         assert!(c.append("a", b"0").is_ok());
         assert!(c.append("b", b"0").is_ok());
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

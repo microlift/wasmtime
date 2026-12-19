@@ -4,6 +4,7 @@
 //! in order to get doc comments with example code that shows the use of `I31`
 //! with typed functions and such, we need to wrap it in a newtype.
 
+use crate::bail_bug;
 use crate::prelude::*;
 use crate::runtime::vm::{VMGcRef, ValRaw};
 use crate::{
@@ -58,13 +59,13 @@ use core::mem::MaybeUninit;
 /// // pack our `I31` argument into an `AnyRef` that is packed into a `Val`, and
 /// // then we need to do the opposite unpacking to extract the result.
 /// let i31 = I31::wrapping_u32(0x1234);
-/// let anyref = AnyRef::from_i31(&mut store, i31);
-/// let val = Val::AnyRef(Some(anyref));
+/// let anyref = AnyRef::from_i31(&store, i31);
+/// let val = Val::from(anyref);
 /// let mut results = [Val::null_any_ref()];
 /// inc_i31.call(&mut store, &[val], &mut results)?;
 /// let nullable_anyref = results[0].unwrap_anyref();
-/// let anyref = nullable_anyref.unwrap();
-/// let i31 = anyref.unwrap_i31(&store)?;
+/// let anyref = nullable_anyref.unwrap().unwrap_unrooted();
+/// let i31 = anyref.as_i31(&store)?.unwrap();
 /// assert_eq!(i31.get_u32(), 0x1235);
 ///
 /// // Alternatively, we can use the typed function API to make this all a lot
@@ -249,10 +250,12 @@ unsafe impl WasmTy for I31 {
         Ok(())
     }
 
-    unsafe fn load(_store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(_store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         let raw = ptr.get_anyref();
-        let gc_ref = VMGcRef::from_raw_u32(raw).expect("non-null");
-        gc_ref.unwrap_i31().into()
+        let Some(val) = VMGcRef::from_raw_u32(raw).and_then(|gc_ref| gc_ref.as_i31()) else {
+            bail_bug!("invalid `i31ref`");
+        };
+        Ok(val.into())
     }
 }
 
@@ -295,9 +298,11 @@ unsafe impl WasmTy for Option<I31> {
         }
     }
 
-    unsafe fn load(_store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(_store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         let raw = ptr.get_anyref();
-        let gc_ref = VMGcRef::from_raw_u32(raw)?;
-        Some(I31(gc_ref.unwrap_i31()))
+        let Some(val) = VMGcRef::from_raw_u32(raw).and_then(|gc_ref| gc_ref.as_i31()) else {
+            return Ok(None);
+        };
+        Ok(Some(I31(val)))
     }
 }

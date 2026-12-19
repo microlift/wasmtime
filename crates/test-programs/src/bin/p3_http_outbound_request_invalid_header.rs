@@ -1,12 +1,8 @@
-use test_programs::p3::wasi::http::types::{HeaderError, Headers, Request};
-use test_programs::p3::wit_future;
+use wasip3::http::types::{HeaderError, Headers, Request};
+use wasip3::wit_future;
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         let hdrs = Headers::new();
         assert!(matches!(
             hdrs.append("malformed header name", b"ok value".as_ref()),
@@ -116,8 +112,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
             hdrs.delete("Content-Length"),
             Err(HeaderError::Immutable),
         ));
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

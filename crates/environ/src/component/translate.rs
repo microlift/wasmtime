@@ -6,7 +6,7 @@ use crate::{
     DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, EngineOrModuleTypeIndex,
     EntityIndex, FactInlineIntrinsic, FuncKey, ImportPositions, KnownEntity, KnownGlobal,
     ModuleEnvironment, ModuleInternedTypeIndex, ModuleTranslation, ModuleTypesBuilder, PrimaryMap,
-    ScopeVec, TagIndex, Tunables, TypeConvert, WasmHeapType, WasmResult, WasmValType,
+    RrConfig, ScopeVec, TagIndex, Tunables, TypeConvert, WasmHeapType, WasmResult, WasmValType,
 };
 use core::str::FromStr;
 use cranelift_entity::{EntityRef, SecondaryMap};
@@ -547,8 +547,30 @@ impl<'a, 'data> Translator<'a, 'data> {
             component.finish(self.types.types_mut_for_inlining(), self.result.types_ref())?;
 
         self.analyze_imports(&translation);
+        self.mark_component_internal_modules(&translation);
 
         Ok((translation, self.static_modules))
+    }
+
+    /// Mark every module that this component does not export as
+    /// `Module::component_internal`.
+    ///
+    /// `analyze_same_vmctx_imports` and `analyze_imports` specialize such
+    /// modules to the instantiations that the component itself performs, on
+    /// the basis that nothing else can instantiate them. Exports are not the
+    /// only way for a module to reach the host, though: backtraces and core
+    /// dumps, for example, hand out the module of every frame. Recording which
+    /// modules were compiled under that assumption lets the runtime uphold it
+    /// by refusing to instantiate them on the host's behalf.
+    fn mark_component_internal_modules(&mut self, translation: &ComponentTranslation) {
+        for module in self.static_modules.values_mut() {
+            module.module.component_internal = true;
+        }
+        for item in translation.component.export_items.values() {
+            if let Export::ModuleStatic { index, .. } = item {
+                self.static_modules[*index].module.component_internal = false;
+            }
+        }
     }
 
     /// Record everything we statically know about each module's imports.
@@ -557,6 +579,8 @@ impl<'a, 'data> Translator<'a, 'data> {
     /// `ModuleTranslation::known_imported_globals` for how we can optimize
     /// lowering based on this information.
     fn analyze_imports(&mut self, translation: &ComponentTranslation) {
+        let recording = self.tunables.rr == Some(RrConfig::Recording);
+
         // First, abstract interpret the initializers to create a map from each
         // static module to its abstract set of instantiations.
         let mut instantiations = SecondaryMap::<StaticModuleIndex, AbstractInstantiations>::new();
@@ -698,6 +722,18 @@ impl<'a, 'data> Translator<'a, 'data> {
                             // here so `FuncEnvironment` recognizes them. All
                             // other trampolines remain indirect calls.
                             CoreDef::Trampoline(index) => match translation.trampolines[*index] {
+                                Trampoline::LowerImport { .. } => {
+                                    // Uncaught exceptions become traps at component boundaries
+                                    self.static_modules[module]
+                                        .imported_funcs_never_throw
+                                        .insert(imported_func);
+
+                                    continue;
+                                }
+                                // When recording, calls to intrinsics must go
+                                // through their trampolines, which record them,
+                                // so none are lowered inline.
+                                _ if recording => continue,
                                 Trampoline::EnterSyncCall => {
                                     FactInlineIntrinsic::EnterSyncCall.into()
                                 }
@@ -721,7 +757,9 @@ impl<'a, 'data> Translator<'a, 'data> {
 
                             // This import is a compile-time builtin intrinsic,
                             // we should inline its implementation during
-                            // function translation.
+                            // function translation, except when recording, as
+                            // with trampolines above.
+                            CoreDef::UnsafeIntrinsic(_) if recording => continue,
                             CoreDef::UnsafeIntrinsic(i) => {
                                 FuncKey::UnsafeIntrinsic(Abi::Wasm, *i).into()
                             }
@@ -882,6 +920,11 @@ impl<'a, 'data> Translator<'a, 'data> {
                     match ty? {
                         wasmparser::ComponentType::Resource { rep, dtor } => {
                             let rep = self.types.convert_valtype(rep)?;
+                            // FIXME(#4311): needs more support elsewhere for
+                            // memory64 to avoid panicking throughout Wasmtime.
+                            if rep != WasmValType::I32 {
+                                bail!("resources represented by `{rep}` are not supported yet");
+                            }
                             let id = types
                                 .component_any_type_at(component_type_index)
                                 .unwrap_resource();

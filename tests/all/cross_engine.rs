@@ -231,9 +231,7 @@ fn add_breakpoint_rejects_foreign_module() -> Result<()> {
     let foreign = Module::new(&b, r#"(module (func (export "f") (param f64)))"#)?;
 
     store
-        .edit_breakpoints()
-        .unwrap()
-        .add_breakpoint(&foreign, ModulePC::new(0))
+        .edit_breakpoints(|edit| edit.add_breakpoint(&foreign, ModulePC::new(0)))
         .unwrap_err()
         .assert_contains("cross-`Engine`");
 
@@ -250,9 +248,7 @@ fn remove_breakpoint_rejects_foreign_module() -> Result<()> {
     let foreign = Module::new(&b, r#"(module (func (export "f") (param f64)))"#)?;
 
     store
-        .edit_breakpoints()
-        .unwrap()
-        .remove_breakpoint(&foreign, ModulePC::new(0))
+        .edit_breakpoints(|edit| edit.remove_breakpoint(&foreign, ModulePC::new(0)))
         .unwrap_err()
         .assert_contains("cross-`Engine`");
 
@@ -428,7 +424,7 @@ fn struct_ref_pre_rejects_foreign_type() {
     )
     .unwrap();
 
-    let _ = StructRefPre::new(&mut store, foreign_ty);
+    let _ = StructRefPre::new(&mut store, foreign_ty).unwrap();
 }
 
 #[test]
@@ -439,9 +435,10 @@ fn array_ref_pre_rejects_foreign_type() {
     let foreign_ty = ArrayType::new(
         &b,
         FieldType::new(Mutability::Const, StorageType::ValType(ValType::I32)),
-    );
+    )
+    .unwrap();
 
-    let _ = ArrayRefPre::new(&mut store, foreign_ty);
+    let _ = ArrayRefPre::new(&mut store, foreign_ty).unwrap();
 }
 
 #[test]
@@ -454,7 +451,7 @@ fn exn_ref_pre_rejects_foreign_type() {
     let mut store = Store::new(&a, ());
     let foreign_ty = ExnType::new(&b, [ValType::I32]).unwrap();
 
-    let _ = ExnRefPre::new(&mut store, foreign_ty);
+    let _ = ExnRefPre::new(&mut store, foreign_ty).unwrap();
 }
 
 #[test]

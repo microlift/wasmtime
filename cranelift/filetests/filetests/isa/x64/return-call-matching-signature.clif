@@ -1,0 +1,123 @@
+test compile precise-output
+set preserve_frame_pointers
+target x86_64
+
+;; Calling conventions other than `tail` can `return_call` to a function with an
+;; identical signature: the incoming argument area is rewritten in place.
+
+function %direct(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 system_v {
+    fn0 = colocated %direct(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 system_v
+
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64):
+    return_call fn0(v1, v2, v3, v4, v5, v6, v7, v8, v0, v9)
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+;   sub rsp, 0x10
+;   mov qword ptr [rsp], rbx
+; block0:
+;   mov rbx, r9
+;   mov r9, qword ptr [rbp+<offset:0>-0x20]
+;   mov r10, qword ptr [rbp+<offset:0>-0x18]
+;   mov r11, qword ptr [rbp+<offset:0>-0x10]
+;   mov rax, qword ptr [rbp+<offset:0>-0x8]
+;   mov qword ptr [rbp+<offset:0>-0x20], r10
+;   mov qword ptr [rbp+<offset:0>-0x18], r11
+;   mov qword ptr [rbp+<offset:0>-0x10], rdi
+;   mov qword ptr [rbp+<offset:0>-0x8], rax
+;   mov rdi, rsi
+;   mov rsi, rdx
+;   mov rdx, rcx
+;   mov rcx, r8
+;   mov r8, rbx
+;   return_call_known TestCase(%direct) (32) tmp=r11 rdi=rdi rsi=rsi rdx=rdx rcx=rcx r8=r8 r9=r9
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x10, %rsp
+;   movq %rbx, (%rsp)
+; block1: ; offset 0xc
+;   movq %r9, %rbx
+;   movq 0x10(%rbp), %r9
+;   movq 0x18(%rbp), %r10
+;   movq 0x20(%rbp), %r11
+;   movq 0x28(%rbp), %rax
+;   movq %r10, 0x10(%rbp)
+;   movq %r11, 0x18(%rbp)
+;   movq %rdi, 0x20(%rbp)
+;   movq %rax, 0x28(%rbp)
+;   movq %rsi, %rdi
+;   movq %rdx, %rsi
+;   movq %rcx, %rdx
+;   movq %r8, %rcx
+;   movq %rbx, %r8
+;   movq (%rsp), %rbx
+;   movq %rbp, %rsp
+;   popq %rbp
+;   jmp 0x4b ; reloc_external CallPCRel4 %direct -4
+
+function %indirect(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 system_v {
+    sig0 = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 system_v
+
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64):
+    v10 = load.i64 v9
+    return_call_indirect sig0, v10(v1, v2, v3, v4, v5, v6, v7, v8, v0, v9)
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+;   sub rsp, 0x10
+;   mov qword ptr [rsp], rbx
+;   mov qword ptr [rsp+0x8], r12
+; block0:
+;   mov rbx, r9
+;   mov r9, qword ptr [rbp+<offset:0>-0x20]
+;   mov r12, qword ptr [rbp+<offset:0>-0x18]
+;   mov r11, qword ptr [rbp+<offset:0>-0x10]
+;   mov rax, qword ptr [rbp+<offset:0>-0x8]
+;   mov r10, qword ptr [rax]
+;   mov qword ptr [rbp+<offset:0>-0x20], r12
+;   mov qword ptr [rbp+<offset:0>-0x18], r11
+;   mov qword ptr [rbp+<offset:0>-0x10], rdi
+;   mov qword ptr [rbp+<offset:0>-0x8], rax
+;   mov rdi, rsi
+;   mov rsi, rdx
+;   mov rdx, rcx
+;   mov rcx, r8
+;   mov r8, rbx
+;   return_call_unknown r10 (32) tmp=r11 rdi=rdi rsi=rsi rdx=rdx rcx=rcx r8=r8 r9=r9
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x10, %rsp
+;   movq %rbx, (%rsp)
+;   movq %r12, 8(%rsp)
+; block1: ; offset 0x11
+;   movq %r9, %rbx
+;   movq 0x10(%rbp), %r9
+;   movq 0x18(%rbp), %r12
+;   movq 0x20(%rbp), %r11
+;   movq 0x28(%rbp), %rax
+;   movq (%rax), %r10 ; trap: heap_oob
+;   movq %r12, 0x10(%rbp)
+;   movq %r11, 0x18(%rbp)
+;   movq %rdi, 0x20(%rbp)
+;   movq %rax, 0x28(%rbp)
+;   movq %rsi, %rdi
+;   movq %rdx, %rsi
+;   movq %rcx, %rdx
+;   movq %r8, %rcx
+;   movq %rbx, %r8
+;   movq (%rsp), %rbx
+;   movq 8(%rsp), %r12
+;   movq %rbp, %rsp
+;   popq %rbp
+;   jmpq *%r10
+

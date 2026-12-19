@@ -187,13 +187,19 @@ impl MmapFiberStack {
 
         unsafe {
             // Add in one page for a guard page and then ask for some memory.
-            let mmap_len = size + page_size;
+            let mmap_len = size
+                .checked_add(page_size)
+                .ok_or_else(|| OutOfMemory::new(usize::MAX))?;
             let mmap = rustix::mm::mmap_anonymous(
                 ptr::null_mut(),
                 mmap_len,
                 rustix::mm::ProtFlags::empty(),
                 rustix::mm::MapFlags::PRIVATE,
             )?;
+            let stack = MmapFiberStack {
+                mapping_base: mmap.cast(),
+                mapping_len: mmap_len,
+            };
 
             rustix::mm::mprotect(
                 mmap.byte_add(page_size),
@@ -201,10 +207,7 @@ impl MmapFiberStack {
                 rustix::mm::MprotectFlags::READ | rustix::mm::MprotectFlags::WRITE,
             )?;
 
-            Ok(MmapFiberStack {
-                mapping_base: mmap.cast(),
-                mapping_len: mmap_len,
-            })
+            Ok(stack)
         }
     }
 }

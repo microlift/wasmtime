@@ -6,12 +6,13 @@ use std::iter;
 use std::mem;
 use std::ops::DerefMut;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 use wasmtime::Result;
 use wasmtime::component::{TaskGroupHook, TaskGroupId};
-use wasmtime::{Config, Engine, Store, StoreContextMut, Trap, component::*};
+use wasmtime::{AsContextMut, Config, Engine, Store, StoreContextMut, Trap, component::*};
 use wasmtime_component_util::REALLOC_AND_FREE;
 
 #[tokio::test(flavor = "current_thread")]
@@ -65,6 +66,8 @@ async fn run_concurrent_yields_during_high_priority_work() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 #[cfg_attr(miri, ignore)]
 async fn guest_cancellation_loop_does_not_starve_tokio() -> Result<()> {
+    _ = env_logger::try_init();
+
     let mut config = Config::new();
     config.wasm_component_model_async(true);
     config.wasm_component_model_more_async_builtins(true);
@@ -99,7 +102,7 @@ async fn guest_cancellation_loop_does_not_starve_tokio() -> Result<()> {
 
             (func $start-pending
               (global.set $pending-handle (call $start (call $pending)))
-              (if (i32.ne (call $cancel (global.get $pending-handle)) (i32.const -1))
+              (if (i32.ne (call $cancel (global.get $pending-handle)) (i32.const 4)) ;; RETURN_CANCELLED
                 (then unreachable))
               (call $join (global.get $pending-handle) (global.get $set)))
 
@@ -652,10 +655,6 @@ async fn require_concurrency_support() -> Result<()> {
         root.func_new_concurrent("f2", |_, _, _, _| { todo!() })
             .is_err()
     );
-    assert!(
-        root.resource_concurrent("f3", ResourceType::host::<u32>(), |_, _| { todo!() })
-            .is_err()
-    );
 
     Ok(())
 }
@@ -672,16 +671,9 @@ async fn async_cancel_host_task_does_not_leak() -> Result<()> {
     test_cancel_host_task(HostTaskCancelMode::Async).await
 }
 
-#[tokio::test]
-#[cfg_attr(miri, ignore)]
-async fn async_cancel_host_task_drop_before_completion_traps() -> Result<()> {
-    test_cancel_host_task(HostTaskCancelMode::DropDuringAsyncCancel).await
-}
-
 enum HostTaskCancelMode {
     Sync,
     Async,
-    DropDuringAsyncCancel,
 }
 
 async fn test_cancel_host_task(mode: HostTaskCancelMode) -> Result<()> {
@@ -693,19 +685,7 @@ async fn test_cancel_host_task(mode: HostTaskCancelMode) -> Result<()> {
 
     let mut store = Store::new(&engine, ());
     let async_cancel = !matches!(mode, HostTaskCancelMode::Sync);
-    let drop_early = matches!(mode, HostTaskCancelMode::DropDuringAsyncCancel);
     let cancel_option = if async_cancel { "async" } else { "" };
-    let expected_cancel_status = if async_cancel { -1 } else { 4 };
-    let early_drop = if drop_early {
-        r#"
-                    ;; Cancellation returned BLOCKED, so dropping must trap.
-                    (call $drop (local.get $task))
-                    ;; Stop here if the drop was incorrectly accepted.
-                    unreachable
-        "#
-    } else {
-        ""
-    };
     let component = Component::new(
         &engine,
         format!(
@@ -743,18 +723,6 @@ async fn test_cancel_host_task(mode: HostTaskCancelMode) -> Result<()> {
 
                     ;; Request cancellation and check its status.
                     (local.set $status (call $cancel (local.get $task)))
-                    (if (i32.ne (local.get $status) (i32.const {expected_cancel_status}))
-                        (then unreachable))
-                    {early_drop}
-                    (if (i32.eq (local.get $status) (i32.const -1))
-                        (then
-                            (local.set $set (call $new-set))
-                            (call $join (local.get $task) (local.get $set))
-                            (if (i32.ne (call $wait (local.get $set) (i32.const 0)) (i32.const 1))
-                                (then unreachable))
-                            (if (i32.ne (i32.load (i32.const 0)) (local.get $task))
-                                (then unreachable))
-                            (local.set $status (i32.load (i32.const 4)))))
                     (if (i32.ne (local.get $status) (i32.const 4)) ;; RETURN_CANCELLED
                         (then unreachable))
 
@@ -813,14 +781,9 @@ async fn test_cancel_host_task(mode: HostTaskCancelMode) -> Result<()> {
         .await
         .and_then(std::convert::identity);
 
-    if drop_early {
-        let err = result.unwrap_err();
-        assert_eq!(err.downcast::<Trap>()?, Trap::SubtaskDropNotResolved);
-    } else {
-        result?;
-        // The host task was cancelled, nothing should remain.
-        store.assert_concurrent_state_empty();
-    }
+    result?;
+    // The host task was cancelled, nothing should remain.
+    store.assert_concurrent_state_empty();
 
     Ok(())
 }
@@ -1904,10 +1867,7 @@ async fn event_loop_after_realloc_trap_during_host_stream_write() -> Result<()> 
     );
 
     let result = store.run_concurrent(async |_| yield_times(5).await).await;
-    assert_eq!(
-        result.unwrap_err().downcast::<Trap>()?,
-        Trap::CannotEnterComponent,
-    );
+    assert!(result.is_err());
 
     Ok(())
 }
@@ -2020,6 +1980,8 @@ impl<T: Send> wasmtime::CallHookHandler<T> for BlockingCallHookHandler {
 // hook abandons that call partway through, so the store must be poisoned
 // rather than left with a stale current guest task.
 async fn drop_run_concurrent_blocked_in_call_hook(which: BlockingCallHook) -> Result<()> {
+    _ = env_logger::try_init();
+
     let mut config = Config::new();
     config.wasm_component_model_async(true);
     let engine = Engine::new(&config)?;
@@ -2031,10 +1993,14 @@ async fn drop_run_concurrent_blocked_in_call_hook(which: BlockingCallHook) -> Re
     let instance = linker.instantiate_async(&mut store, &component).await?;
     let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
 
-    *block.lock().unwrap() = Some(which);
-    let future = Box::pin(store.run_concurrent(async |a| run.call_concurrent(a, ()).await));
-    assert!(PollOnce::new(future).await.is_err());
-    *block.lock().unwrap() = None;
+    {
+        *block.lock().unwrap() = Some(which);
+        let mut future = pin!(store.run_concurrent(async |a| run.call_concurrent(a, ()).await));
+        for _ in 0..10 {
+            assert!(PollOnce::new(&mut future).await.is_err());
+        }
+        *block.lock().unwrap() = None;
+    }
 
     let err = store
         .run_concurrent(async |a| run.call_concurrent(a, ()).await)
@@ -2492,6 +2458,24 @@ async fn lower_stream_payload_type_mismatch() -> wasmtime::Result<()> {
         instance.get_typed_func::<(StreamReader<StreamAny>,), ()>(&mut store, "take-stream-u32")?;
     let (stream,) = new.call_async(&mut store, ()).await?;
     assert!(take.call_async(&mut store, (stream,)).await.is_err());
+
+    // The same through a typed reader re-typed via `StreamAny`, whose
+    // `StreamReader<StreamAny>` type doesn't match the items it was created
+    // with.
+    let (mut store, instance) = instantiate().await?;
+    let echo = instance
+        .get_typed_func::<(StreamReader<StreamReader<String>>,), (StreamReader<StreamAny>,)>(
+            &mut store,
+            "echo-stream",
+        )?;
+    let take =
+        instance.get_typed_func::<(StreamReader<StreamAny>,), ()>(&mut store, "take-stream-u32")?;
+    let inner = StreamReader::new(&mut store, vec!["hello".to_string()])?;
+    let outer = StreamReader::new(&mut store, vec![inner])?;
+    let (outer,) = echo.call_async(&mut store, (outer,)).await?;
+    let outer = StreamAny::try_from_stream_reader(&mut store, outer)?
+        .try_into_stream_reader::<StreamAny>()?;
+    assert!(take.call_async(&mut store, (outer,)).await.is_err());
 
     // A matching payload type is still accepted.
     let (mut store, instance) = instantiate().await?;
@@ -2960,6 +2944,40 @@ async fn retry_cancelled_future_write_to_host() -> Result<()> {
             } else {
                 Poll::Pending
             }
+        }
+    }
+}
+
+/// `FutureReader::pipe` accepts a consumer which is not `Unpin`.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn pipe_future_to_non_unpin_consumer() -> Result<()> {
+    let engine = super::async_engine();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut store = Store::new(&engine, Some(tx));
+    let reader = FutureReader::new(&mut store, async { wasmtime::error::Ok(42_u32) })?;
+    reader.pipe(&mut store, NotUnpin(std::marker::PhantomPinned))?;
+    let value = store.run_concurrent(async |_| rx.await).await??;
+    assert_eq!(value, 42);
+    return Ok(());
+
+    struct NotUnpin(std::marker::PhantomPinned);
+
+    impl FutureConsumer<Option<tokio::sync::oneshot::Sender<u32>>> for NotUnpin {
+        type Item = u32;
+
+        fn poll_consume(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut store: StoreContextMut<Option<tokio::sync::oneshot::Sender<u32>>>,
+            mut source: Source<'_, u32>,
+            _finish: bool,
+        ) -> Poll<Result<()>> {
+            let mut value = None;
+            source.read(&mut store, &mut value)?;
+            let tx = store.data_mut().take().unwrap();
+            _ = tx.send(value.unwrap());
+            Poll::Ready(Ok(()))
         }
     }
 }
@@ -3492,7 +3510,7 @@ async fn yield_callback_after_dropped_event_loop() -> Result<()> {
     (func (export "run") (result i32) (i32.const 1 (; YIELD ;)))
     (func (export "run-cb") (param i32 i32 i32) (result i32)
       (global.set $n (i32.add (global.get $n) (i32.const 1)))
-      (if (i32.ge_u (global.get $n) (i32.const 3))
+      (if (i32.ge_u (global.get $n) (i32.const 20))
         (then
           (call $task.return)
           (return (i32.const 0 (; EXIT ;)))))
@@ -3516,10 +3534,14 @@ async fn yield_callback_after_dropped_event_loop() -> Result<()> {
 
     // Drop the call when the event loop yields before calling the callback
     // again, then check that the next event loop finishes the task.
-    let future = run.call_async(&mut store, ());
-    assert!(PollOnce::new(Box::pin(future)).await.is_err());
+    {
+        let mut future = pin!(run.call_async(&mut store, ()));
+        for _ in 0..10 {
+            assert!(PollOnce::new(&mut future).await.is_err());
+        }
+    }
     store
-        .run_concurrent(async |_| yield_times(10).await)
+        .run_concurrent(async |_| yield_times(30).await)
         .await?;
     store.assert_concurrent_state_empty();
     Ok(())
@@ -3896,4 +3918,595 @@ async fn cancel_stream_read_completed_by_host() -> Result<()> {
             }
         }
     }
+}
+
+static RETURN_THEN_YIELD_THEN_EXIT: &str = r#"
+(component
+  (core module $m
+    (import "" "task.return" (func $task.return))
+    (func (export "run") (result i32)
+      (call $task.return)
+      (i32.const 1 (; YIELD ;))
+    )
+    (func (export "cb") (param i32 i32 i32) (result i32)
+      (i32.const 0 (; EXIT ;))
+    )
+  )
+  (core func $task.return (canon task.return))
+  (core instance $i (instantiate $m
+    (with "" (instance
+      (export "task.return" (func $task.return))
+    ))
+  ))
+  (func (export "run") async(canon lift (core func $i "run") async (callback (core func $i "cb"))))
+)
+"#;
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn poll_ready_for_concurrent_call() -> Result<()> {
+    _ = env_logger::try_init();
+
+    let engine = Engine::new(&Config::new())?;
+    let component = Component::new(&engine, RETURN_THEN_YIELD_THEN_EXIT)?;
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine)
+        .instantiate_async(&mut store, &component)
+        .await?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    store
+        .run_concurrent(async move |accessor| {
+            future::poll_fn(|cx| {
+                assert!(
+                    accessor
+                        .poll_ready_for_concurrent_call(*run.func(), cx)
+                        .is_ready()
+                );
+                Poll::Ready(())
+            })
+            .await;
+
+            let mut call = pin!(run.call_concurrent(accessor, ()));
+
+            enum State {
+                Start,
+                Polled,
+                Finish,
+            }
+
+            let mut state = State::Start;
+
+            future::poll_fn(move |cx| match state {
+                State::Start => {
+                    state = State::Polled;
+                    assert!(call.as_mut().poll(cx).is_pending());
+                    Poll::Pending
+                }
+
+                State::Polled => {
+                    state = State::Finish;
+                    // Instance should not be considered ready for another call
+                    // while work is queued (in this case, the call to the guest
+                    // callback function).
+                    //
+                    // See also
+                    // crates/misc/component-async-tests/tests/scenario/backpressure.rs,
+                    // which tests that
+                    // `Accessor::poll_ready_for_concurrent_call` waits for
+                    // backpressure to clear before returning `Poll::Ready(())`.
+                    assert!(
+                        accessor
+                            .poll_ready_for_concurrent_call(*run.func(), cx)
+                            .is_pending()
+                    );
+                    Poll::Pending
+                }
+
+                State::Finish => call.as_mut().poll(cx),
+            })
+            .await
+        })
+        .await??;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn avoid_yield_starvation() -> Result<()> {
+    _ = env_logger::try_init();
+
+    let engine = Engine::new(&Config::new())?;
+    let component = Component::new(&engine, RETURN_THEN_YIELD_THEN_EXIT)?;
+    let mut store = Store::new(&engine, ());
+    let call_count = 32;
+    store.set_max_concurrent_state_table_capacity(call_count - 1);
+    let instance = Linker::new(&engine)
+        .instantiate_async(&mut store, &component)
+        .await?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    store
+        .run_concurrent(async move |accessor| {
+            // Previously, this would hit the table capacity limit set above as
+            // new calls preempted existing, yielding tasks and thereby kept
+            // them alive longer than they ought to be.
+            for _ in 0..call_count {
+                run.call_concurrent(accessor, ()).await?;
+            }
+            Ok::<_, wasmtime::Error>(())
+        })
+        .await??;
+
+    Ok(())
+}
+
+/// A `StreamProducer` which returns `StreamResult::Dropped` must not be polled
+/// again, even if a guest reads its buffered items over several reads. Once
+/// the buffer is drained the guest should see `DROPPED`.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn stream_producer_not_polled_after_dropped() -> Result<()> {
+    let mut config = Config::new();
+    config.wasm_component_model_async(true);
+    let engine = Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (core module $libc (memory (export "mem") 1))
+  (core instance $libc (instantiate $libc))
+  (core module $m
+    (import "" "stream.read" (func $stream.read (param i32 i32 i32) (result i32)))
+    (global $r (mut i32) (i32.const 0))
+    (func (export "start") (param i32) (global.set $r (local.get 0)))
+    (func (export "read") (result i32)
+      (call $stream.read (global.get $r) (i32.const 100) (i32.const 1))))
+  (type $s (stream u8))
+  (core func $stream.read (canon stream.read $s async (memory (core memory $libc "mem"))))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "stream.read" (func $stream.read))))))
+  (func (export "start") (param "s" (stream u8)) (canon lift (core func $i "start")))
+  (func (export "read") (result u32) (canon lift (core func $i "read")))
+)
+        "#,
+    )?;
+
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine)
+        .instantiate_async(&mut store, &component)
+        .await?;
+    let start = instance.get_typed_func::<(StreamReader<u8>,), ()>(&mut store, "start")?;
+    let read = instance.get_typed_func::<(), (u32,)>(&mut store, "read")?;
+
+    let reader = StreamReader::new(&mut store, Producer { polled: false })?;
+    start.call_async(&mut store, (reader,)).await?;
+
+    // COMPLETED(1)
+    assert_eq!(read.call_async(&mut store, ()).await?, (0x10,));
+    assert_eq!(read.call_async(&mut store, ()).await?, (0x10,));
+    // DROPPED(1)
+    assert_eq!(read.call_async(&mut store, ()).await?, (0x11,));
+
+    return Ok(());
+
+    /// Produces 3 items along with `Dropped` the first time it's polled.
+    struct Producer {
+        polled: bool,
+    }
+
+    impl StreamProducer<()> for Producer {
+        type Item = u8;
+        type Buffer = VecBuffer<u8>;
+
+        fn poll_produce<'a>(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _store: StoreContextMut<'a, ()>,
+            mut destination: Destination<'a, u8, VecBuffer<u8>>,
+            _finish: bool,
+        ) -> Poll<Result<StreamResult>> {
+            assert!(!self.polled, "producer polled after returning `Dropped`");
+            self.polled = true;
+            destination.set_buffer(vec![1, 2, 3].into());
+            Poll::Ready(Ok(StreamResult::Dropped))
+        }
+    }
+}
+
+/// A `StreamConsumer` which returns `StreamResult::Dropped` must not be polled
+/// again, even if the host producer piped into it has more buffered items.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn stream_consumer_not_polled_after_dropped() -> Result<()> {
+    let mut config = Config::new();
+    config.wasm_component_model_async(true);
+    let engine = Engine::new(&config)?;
+    let mut store = Store::new(&engine, ());
+
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let reader = StreamReader::new(&mut store, Producer)?;
+    reader.pipe(
+        &mut store,
+        Consumer {
+            got: got.clone(),
+            polled: false,
+        },
+    )?;
+    store
+        .run_concurrent(async |_| yield_times(10).await)
+        .await?;
+    assert_eq!(*got.lock().unwrap(), [1]);
+
+    return Ok(());
+
+    /// Produces 3 items every time it's polled.
+    struct Producer;
+
+    impl StreamProducer<()> for Producer {
+        type Item = u8;
+        type Buffer = VecBuffer<u8>;
+
+        fn poll_produce<'a>(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _store: StoreContextMut<'a, ()>,
+            mut destination: Destination<'a, u8, VecBuffer<u8>>,
+            _finish: bool,
+        ) -> Poll<Result<StreamResult>> {
+            destination.set_buffer(vec![1, 2, 3].into());
+            Poll::Ready(Ok(StreamResult::Completed))
+        }
+    }
+
+    /// Consumes a single item and returns `Dropped` the first time it's
+    /// polled.
+    struct Consumer {
+        got: Arc<Mutex<Vec<u8>>>,
+        polled: bool,
+    }
+
+    impl StreamConsumer<()> for Consumer {
+        type Item = u8;
+
+        fn poll_consume(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut store: StoreContextMut<()>,
+            mut source: Source<'_, u8>,
+            _finish: bool,
+        ) -> Poll<Result<StreamResult>> {
+            assert!(!self.polled, "consumer polled after returning `Dropped`");
+            self.polled = true;
+            let mut item = None;
+            source.read(&mut store, &mut item)?;
+            Extend::extend(&mut *self.got.lock().unwrap(), item);
+            Poll::Ready(Ok(StreamResult::Dropped))
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn nested_event_loop_in_sync_host_function() -> Result<()> {
+    let engine = Engine::default();
+    let component = Component::new(
+        &engine,
+        r#"
+            (component
+                (import "f" (func $f))
+                (core func $f (canon lower (func $f)))
+                (core module $m
+                    (import "" "f" (func $f))
+                    (func (export "run") (call $f)))
+                (core instance $i (instantiate $m (with "" (instance (export "f" (func $f))))))
+                (func (export "run") (canon lift (core func $i "run"))))
+        "#,
+    )?;
+    let start = Component::new(
+        &engine,
+        r#"
+            (component
+                (core module $m (func $start) (start $start))
+                (core instance (instantiate $m)))
+        "#,
+    )?;
+
+    let mut linker = Linker::new(&engine);
+    linker.root().func_wrap("f", move |mut store, ()| {
+        let linker = Linker::new(store.engine());
+        let instantiate = pin!(linker.instantiate_async(&mut store, &start));
+        match instantiate.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result.map(drop),
+            Poll::Pending => panic!("instantiation should complete in one poll"),
+        }
+    })?;
+
+    let mut store = Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &component)?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    run.call(&mut store, ())?;
+    run.call(&mut store, ())?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn no_guest_calls_while_store_drops() -> Result<()> {
+    struct Guard<'a> {
+        accessor: &'a Accessor<()>,
+        f: TypedFunc<(), ()>,
+    }
+
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.accessor.with(|mut store| {
+                let err = self.f.call(&mut store, ()).unwrap_err();
+                assert_eq!(err.downcast_ref(), Some(&Trap::CannotEnterComponent));
+
+                {
+                    let run = pin!(store.as_context_mut().run_concurrent(async |_| ()));
+                    let Poll::Ready(result) = run.poll(&mut Context::from_waker(Waker::noop()))
+                    else {
+                        panic!("run_concurrent should not be pending");
+                    };
+                    let err = result.unwrap_err();
+                    assert_eq!(err.downcast_ref(), Some(&Trap::CannotEnterComponent));
+                }
+
+                let call = pin!(self.f.call_async(&mut store, ()));
+                let Poll::Ready(result) = call.poll(&mut Context::from_waker(Waker::noop())) else {
+                    panic!("call_async should not be pending");
+                };
+                let err = result.unwrap_err();
+                assert_eq!(err.downcast_ref(), Some(&Trap::CannotEnterComponent));
+            });
+        }
+    }
+
+    let engine = Engine::default();
+    let component = Component::new(
+        &engine,
+        r#"
+            (component
+                (core module $m (func (export "f")))
+                (core instance $i (instantiate $m))
+                (func (export "f") (canon lift (core func $i "f"))))
+        "#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+    let f = instance.get_typed_func::<(), ()>(&mut store, "f")?;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    store.spawn(async move |accessor| {
+        let _guard = Guard { accessor, f };
+        _ = tx.send(());
+        std::future::pending().await
+    })?;
+    store.run_concurrent(async |_| rx.await).await??;
+    drop(store);
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn poll_ready_for_concurrent_call_no_busy_wait() -> Result<()> {
+    static POLLS: AtomicUsize = AtomicUsize::new(0);
+
+    let engine = Engine::default();
+    let component = Component::new(
+        &engine,
+        r#"
+            (component
+                (core func $bp-inc (canon backpressure.inc))
+                (func (export "bp-on") (canon lift (core func $bp-inc)))
+            )
+        "#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine)
+        .instantiate_async(&mut store, &component)
+        .await?;
+    let bp_on = instance.get_typed_func::<(), ()>(&mut store, "bp-on")?;
+    bp_on.call_async(&mut store, ()).await?;
+
+    // Wait for the instance to accept a concurrent call. Backpressure stays on,
+    // so this should stay pending without being polled again.
+    let func = *bp_on.func();
+    let wait = store.run_concurrent(async |accessor| {
+        future::poll_fn(|cx| {
+            POLLS.fetch_add(1, Ordering::Relaxed);
+            accessor.poll_ready_for_concurrent_call(func, cx)
+        })
+        .await
+    });
+    let _ = tokio::time::timeout(Duration::from_millis(10), wait).await;
+    let count = POLLS.load(Ordering::Relaxed);
+    assert!(count <= 10, "{count} > 10");
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn unknown_async_import_with_async_dtor() -> Result<()> {
+    let engine = Engine::default();
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (import "r" (type $r (sub resource)))
+  (import "new" (func $new (result (own $r))))
+  (import "unknown" (func $unknown async (param "r" (own $r))))
+  (core func $new (canon lower (func $new)))
+  (core func $unknown (canon lower (func $unknown)))
+  (core module $m
+    (import "" "new" (func $new (result i32)))
+    (import "" "unknown" (func $unknown (param i32)))
+    (func (export "run") (call $unknown (call $new))))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "new" (func $new))
+    (export "unknown" (func $unknown))))))
+  (func (export "run") async (canon lift (core func $i "run")))
+)
+        "#,
+    )?;
+
+    let mut inner = Store::new(&engine, ());
+    let mut linker = Linker::<()>::new(&engine);
+    let mut root = linker.root();
+    root.resource_async("r", ResourceType::host::<u32>(), |_, _| {
+        Box::new(async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Ok(())
+        })
+    })?;
+    root.func_wrap("new", |_: StoreContextMut<'_, ()>, (): ()| {
+        Ok((Resource::<u32>::new_own(0),))
+    })?;
+    linker.define_unknown_imports_as_default_values(&mut inner, &component)?;
+    let instance = linker.instantiate_async(&mut inner, &component).await?;
+    let run = instance.get_typed_func::<(), ()>(&mut inner, "run")?;
+
+    // Make the call from within another store's `run_concurrent`, whose
+    // accessor must keep working while the call is in progress.
+    let mut outer = Store::new(&engine, ());
+    let done = AtomicBool::new(false);
+    outer
+        .run_concurrent(async |accessor| {
+            let call = async {
+                run.call_async(&mut inner, ()).await?;
+                done.store(true, Ordering::Relaxed);
+                wasmtime::error::Ok(())
+            };
+            let use_accessor = async {
+                while !done.load(Ordering::Relaxed) {
+                    accessor.with(|_| {});
+                    tokio::task::yield_now().await;
+                }
+            };
+            futures::future::join(call, use_accessor).await.0
+        })
+        .await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn no_fiber_resume_after_host_task_swallows_trap() -> Result<()> {
+    let engine = Engine::default();
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (import "spawn" (func $spawn))
+  (component $Boom
+    (core module $m (func (export "boom") unreachable))
+    (core instance $i (instantiate $m))
+    (func (export "boom") (canon lift (core func $i "boom"))))
+  (component $Run
+    (import "spawn" (func $spawn))
+    (core func $spawn (canon lower (func $spawn)))
+    (core func $thread.yield (canon thread.yield))
+    (core module $m
+      (import "" "spawn" (func $spawn))
+      (import "" "thread.yield" (func $thread.yield (result i32)))
+      (func (export "run")
+        (call $spawn)
+        (drop (call $thread.yield))
+        unreachable))
+    (core instance $i (instantiate $m (with "" (instance
+      (export "spawn" (func $spawn))
+      (export "thread.yield" (func $thread.yield))))))
+    (func (export "run") async (canon lift (core func $i "run"))))
+  (instance $b (instantiate $Boom))
+  (instance $r (instantiate $Run (with "spawn" (func $spawn))))
+  (export "boom" (func $b "boom"))
+  (export "run" (func $r "run")))
+"#,
+    )?;
+
+    let mut linker = Linker::<Option<TypedFunc<(), ()>>>::new(&engine);
+    linker.root().func_wrap(
+        "spawn",
+        |store: StoreContextMut<'_, Option<TypedFunc<(), ()>>>, (): ()| {
+            store.spawn(async |accessor: &Accessor<Option<TypedFunc<(), ()>>>| {
+                accessor.with(|mut access| {
+                    let boom = access.get().unwrap();
+                    assert!(boom.call(&mut access, ()).is_err());
+                });
+                Ok(())
+            })?;
+            Ok(())
+        },
+    )?;
+    let mut store = Store::new(&engine, None);
+    let instance = linker.instantiate_async(&mut store, &component).await?;
+    *store.data_mut() = Some(instance.get_typed_func::<(), ()>(&mut store, "boom")?);
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    let err = run.call_async(&mut store, ()).await.unwrap_err();
+    assert_eq!(err.downcast::<Trap>()?, Trap::CannotEnterComponent);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn no_guest_code_after_inline_producer_swallows_trap() -> Result<()> {
+    type Data = Option<TypedFunc<(), ()>>;
+
+    struct Producer;
+
+    impl StreamProducer<Data> for Producer {
+        type Item = u8;
+        type Buffer = Option<u8>;
+
+        fn poll_produce<'a>(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut store: StoreContextMut<'a, Data>,
+            _destination: Destination<'a, Self::Item, Self::Buffer>,
+            _finish: bool,
+        ) -> Poll<Result<StreamResult>> {
+            let boom = store.data().unwrap();
+            assert!(boom.call(&mut store, ()).is_err());
+            Poll::Ready(Ok(StreamResult::Dropped))
+        }
+    }
+
+    let engine = Engine::default();
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (component $Boom
+    (core module $m (func (export "boom") unreachable))
+    (core instance $i (instantiate $m))
+    (func (export "boom") (canon lift (core func $i "boom"))))
+  (component $Read
+    (type $s (stream u8))
+    (core module $libc (memory (export "mem") 1))
+    (core instance $libc (instantiate $libc))
+    (core func $stream.read (canon stream.read $s async (memory (core memory $libc "mem"))))
+    (core module $m
+      (import "" "stream.read" (func $stream.read (param i32 i32 i32) (result i32)))
+      (func (export "read") (param i32)
+        (drop (call $stream.read (local.get 0) (i32.const 0) (i32.const 1)))
+        unreachable))
+    (core instance $i (instantiate $m (with "" (instance
+      (export "stream.read" (func $stream.read))))))
+    (func (export "read") (param "s" $s) (canon lift (core func $i "read"))))
+  (instance $b (instantiate $Boom))
+  (instance $r (instantiate $Read))
+  (export "boom" (func $b "boom"))
+  (export "read" (func $r "read")))
+"#,
+    )?;
+
+    let mut store = Store::new(&engine, None);
+    let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+    *store.data_mut() = Some(instance.get_typed_func::<(), ()>(&mut store, "boom")?);
+    let read = instance.get_typed_func::<(StreamReader<u8>,), ()>(&mut store, "read")?;
+    let reader = StreamReader::new(&mut store, Producer)?;
+    let err = read.call(&mut store, (reader,)).unwrap_err();
+    assert_eq!(err.downcast::<Trap>()?, Trap::CannotEnterComponent);
+    Ok(())
 }

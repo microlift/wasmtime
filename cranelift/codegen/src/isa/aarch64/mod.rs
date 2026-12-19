@@ -98,6 +98,7 @@ impl TargetIsa for AArch64Backend {
 
         Ok(CompiledCodeStencil(CompiledCode {
             buffer,
+            constants: emit_result.constants,
             vcode: emit_result.disasm,
             value_labels_ranges,
             bb_starts: emit_result.bb_offsets,
@@ -155,6 +156,7 @@ impl TargetIsa for AArch64Backend {
             UnwindInfoKind::Windows => Some(UnwindInfo::WindowsArm64(
                 crate::isa::unwind::winarm64::create_unwind_info_from_insts(
                     &result.buffer.unwind_info[..],
+                    result.buffer.data().len(),
                 )?,
             )),
             _ => None,

@@ -548,7 +548,8 @@ impl CompiledFunctionsTable {
         match kind {
             FuncKeyKind::DefinedWasmFunction
             | FuncKeyKind::WasmToArrayTrampoline
-            | FuncKeyKind::PulleyHostCall => true,
+            | FuncKeyKind::PulleyHostCall
+            | FuncKeyKind::ReplayTrampoline => true,
 
             FuncKeyKind::ArrayToWasmTrampoline
             | FuncKeyKind::WasmToBuiltinTrampoline
@@ -573,7 +574,8 @@ impl CompiledFunctionsTable {
             | FuncKeyKind::WasmToBuiltinTrampoline
             | FuncKeyKind::PatchableToBuiltinTrampoline
             | FuncKeyKind::PulleyHostCall
-            | FuncKeyKind::ModuleStartup => false,
+            | FuncKeyKind::ModuleStartup
+            | FuncKeyKind::ReplayTrampoline => false,
             #[cfg(feature = "component-model")]
             FuncKeyKind::ComponentTrampoline
             | FuncKeyKind::ResourceDropTrampoline
@@ -634,6 +636,10 @@ pub struct Metadata {
     /// Dwarf sections and the offsets at which they're stored in the
     /// ELF_WASMTIME_DWARF
     pub dwarf: TryVec<(u8, Range<u64>)>,
+
+    /// Whether Wasmtime generated this module itself, such as a component's
+    /// adapter module.
+    pub generated: bool,
 }
 
 /// Value of a configured setting for a [`Compiler`](crate::Compiler)

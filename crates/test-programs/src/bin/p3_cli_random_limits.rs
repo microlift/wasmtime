@@ -1,11 +1,7 @@
-use test_programs::p3::wasi::random;
+use wasip3::random;
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         let args = std::env::args().collect::<Vec<_>>();
         let args = args.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         match &args[1..] {
@@ -19,8 +15,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
                 panic!("unexpected args: {other:?}");
             }
         }
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

@@ -1,26 +1,6 @@
-use test_programs::p3::wasi;
-use test_programs::p3::wasi::filesystem::types::{
+use wasip3::filesystem::types::{
     Descriptor, DescriptorFlags, DescriptorType, DirectoryEntry, OpenFlags, PathFlags,
 };
-
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        let preopens = wasi::filesystem::preopens::get_directories();
-        let (dir, _) = &preopens[0];
-
-        test_readdir(dir).await;
-        test_readdir_lots(dir).await;
-        Ok(())
-    }
-}
-
-fn main() {
-    unreachable!()
-}
 
 async fn read_dir(dir: &Descriptor) -> Vec<DirectoryEntry> {
     let (dirs, result) = dir.read_directory();
@@ -92,4 +72,16 @@ async fn test_readdir_lots(dir: &Descriptor) {
             .await
             .expect("removing a file");
     }
+}
+
+fn main() {
+    wit_bindgen::block_on(async {
+        let preopens = wasip3::filesystem::preopens::get_directories();
+        let (dir, _) = &preopens[0];
+
+        test_readdir(dir).await;
+        test_readdir_lots(dir).await;
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }

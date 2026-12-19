@@ -30,7 +30,7 @@ pub use crate::runtime::code_memory::CustomCodeMemory;
 pub use wasmtime_cache::{Cache, CacheConfig};
 #[cfg(all(feature = "incremental-cache", feature = "cranelift"))]
 pub use wasmtime_environ::CacheStore;
-pub use wasmtime_environ::Inlining;
+pub use wasmtime_environ::{Inlining, RrConfig};
 
 pub(crate) const DEFAULT_WASM_BACKTRACE_MAX_FRAMES: NonZeroUsize = NonZeroUsize::new(20).unwrap();
 
@@ -84,7 +84,12 @@ impl From<PoolingAllocationConfig> for InstanceAllocationStrategy {
 #[derive(Clone)]
 /// Configure the strategy used for versioning in serializing and deserializing [`crate::Module`].
 pub enum ModuleVersionStrategy {
-    /// Use the wasmtime crate's Cargo package version.
+    /// Use the wasmtime crate's full Cargo package version, including the
+    /// major, minor, and patch components (e.g. `"50.0.1"`).
+    ///
+    /// This means that, by default, modules serialized by one release of
+    /// Wasmtime can only be deserialized by exactly the same release of
+    /// Wasmtime, including patch releases.
     WasmtimeVersion,
     /// Use a custom version string. Must be at most 255 bytes.
     Custom(String),
@@ -112,25 +117,11 @@ impl ModuleVersionStrategy {
     /// Get the string-encoding version of the module.
     pub fn as_str(&self) -> &str {
         match &self {
-            Self::WasmtimeVersion => env!("CARGO_PKG_VERSION_MAJOR"),
+            Self::WasmtimeVersion => env!("CARGO_PKG_VERSION"),
             Self::Custom(c) => c,
             Self::None => "",
         }
     }
-}
-
-/// Configuration for record/replay
-#[derive(Clone)]
-#[non_exhaustive]
-pub enum RRConfig {
-    #[cfg(feature = "rr")]
-    /// Recording on store is enabled
-    Recording,
-    #[cfg(feature = "rr")]
-    /// Replaying on store is enabled
-    Replaying,
-    /// No record/replay is enabled
-    None,
 }
 
 /// Global configuration options used to create an [`Engine`]
@@ -196,7 +187,6 @@ pub struct Config {
     pub(crate) detect_host_feature: Option<fn(&str) -> Option<bool>>,
     pub(crate) x86_float_abi_ok: Option<bool>,
     pub(crate) shared_memory: bool,
-    pub(crate) rr_config: RRConfig,
 }
 
 /// User-provided configuration for the compiler.
@@ -316,7 +306,6 @@ impl Config {
             detect_host_feature: None,
             x86_float_abi_ok: None,
             shared_memory: false,
-            rr_config: RRConfig::None,
         };
         ret.wasm_backtrace_details(WasmBacktraceDetails::Environment);
         ret
@@ -498,8 +487,15 @@ impl Config {
     /// provided by [`crate::Caller::debug_exit_frames`] or
     /// [`crate::Store::debug_exit_frames`].
     ///
-    /// ***Note*** Enabling this option is not compatible with the
+    /// ***Note***: Enabling this option is not compatible with the
     /// Winch compiler.
+    ///
+    /// ***Note***: This option is not tier 1 at this time meaning that the
+    /// Wasmtime project does not issue security advisories for bugs in the
+    /// implementation of this option. Production embedders should not feed
+    /// untrusted modules into Wasmtime when enabling this option at this time.
+    /// If you find any issues/crashes with this option please file an issue on
+    /// Wasmtime as it's something we'd like to fix.
     #[cfg(feature = "debug")]
     pub fn guest_debug(&mut self, enable: bool) -> &mut Self {
         self.tunables.debug_guest = Some(enable);
@@ -515,6 +511,9 @@ impl Config {
     /// `wasm_backtrace(true)` will leave `wasm_backtrace_max_frames` unchanged
     /// if the value is `Some` and will otherwise restore the default `Some`
     /// value.
+    ///
+    /// ***Note:*** Wasm backtraces are not yet OOM-safe; see
+    /// [`Config::wasm_backtrace_max_frames`] for details.
     ///
     /// [`WasmBacktrace`]: crate::WasmBacktrace
     #[deprecated = "use `wasm_backtrace_max_frames` instead"]
@@ -592,6 +591,13 @@ impl Config {
     ///
     /// The default value is 20.
     ///
+    /// ***Note:*** Capturing and symbolizing Wasm backtraces is not yet
+    /// OOM-safe: when backtraces are enabled, an allocation failure while
+    /// building a backtrace (for example, when a module with a name section
+    /// traps) may abort the process rather than return an
+    /// [`OutOfMemory`](crate::OutOfMemory) error. Set this option to `None` if
+    /// you rely on Wasmtime's OOM handling for Wasm execution.
+    ///
     /// [`WasmBacktrace`]: crate::WasmBacktrace
     pub fn wasm_backtrace_max_frames(&mut self, limit: Option<NonZeroUsize>) -> &mut Self {
         self.wasm_backtrace_max_frames = limit;
@@ -646,6 +652,15 @@ impl Config {
     /// fuel consumption metrics should not reuse a [`Store`] after a trap and
     /// should not rely on the precise value of [`Store::get_fuel`] in the event
     /// of a trap.
+    ///
+    /// Some configuration options make the fuel consumed by instantiation
+    /// depend on the host. When [`Config::memory_init_cow`] is enabled, which
+    /// it is by default, initializing linear memory consumes no fuel where the
+    /// initial image can be mapped copy-on-write (on Linux, or for a module
+    /// loaded from a file on other Unix platforms). Elsewhere the image is
+    /// copied instead, and the copy consumes fuel for the image's full size,
+    /// which is rounded up to the host page size. To consume the same fuel on
+    /// every platform, disable [`Config::memory_init_cow`].
     ///
     /// By default this option is `false`.
     ///
@@ -1127,21 +1142,6 @@ impl Config {
         self
     }
 
-    /// Configures whether the WebAssembly [shared-everything-threads] proposal
-    /// will be enabled for compilation.
-    ///
-    /// This feature gates extended use of the `shared` attribute on items other
-    /// than memories, extra atomic instructions, and new component model
-    /// intrinsics for spawning threads. It depends on the
-    /// [`wasm_threads`][Self::wasm_threads] being enabled.
-    ///
-    /// [shared-everything-threads]:
-    ///     https://github.com/webassembly/shared-everything-threads
-    pub fn wasm_shared_everything_threads(&mut self, enable: bool) -> &mut Self {
-        self.wasm_features(WasmFeatures::SHARED_EVERYTHING_THREADS, enable);
-        self
-    }
-
     /// Configures whether the [WebAssembly reference types proposal][proposal]
     /// will be enabled for compilation.
     ///
@@ -1343,11 +1343,7 @@ impl Config {
     /// Configures whether the WebAssembly memory64 [proposal] will
     /// be enabled for compilation.
     ///
-    /// Note that this the upstream specification is not finalized and Wasmtime
-    /// may also have bugs for this feature since it hasn't been exercised
-    /// much.
-    ///
-    /// This is `false` by default.
+    /// This is `true` by default.
     ///
     /// [proposal]: https://github.com/webassembly/memory64
     pub fn wasm_memory64(&mut self, enable: bool) -> &mut Self {
@@ -1447,11 +1443,8 @@ impl Config {
 
     /// This corresponds to the 🧵 emoji in the component model specification.
     ///
-    /// Please note that Wasmtime's support for this feature is _very_
-    /// incomplete.
-    ///
-    /// [proposal]:
-    ///     https://github.com/WebAssembly/component-model/pull/557
+    /// This has the same default as [`Config::wasm_component_model_async`]
+    /// (generally `true`).
     #[cfg(feature = "component-model-async")]
     pub fn wasm_component_model_threading(&mut self, enable: bool) -> &mut Self {
         self.wasm_features(WasmFeatures::CM_THREADING, enable);
@@ -1491,7 +1484,9 @@ impl Config {
     /// and enables the `map<k, v>` type in WIT and the component binary
     /// format.
     ///
-    /// This is `false` by default.
+    /// The default value for this option is whether the `component-model`
+    /// crate feature of Wasmtime is enabled or not. By default this crate
+    /// feature is enabled.
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model_map(&mut self, enable: bool) -> &mut Self {
         self.wasm_features(WasmFeatures::CM_MAP, enable);
@@ -1525,8 +1520,9 @@ impl Config {
     ///
     /// This corresponds to the 🏷️ emoji in the component model specification.
     ///
-    /// Please note that Wasmtime's support for this feature is a work in
-    /// progress.
+    /// The default value for this option is whether the `component-model`
+    /// crate feature of Wasmtime is enabled or not. By default this crate
+    /// feature is enabled.
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model_implements(&mut self, enable: bool) -> &mut Self {
         self.wasm_features(WasmFeatures::CM_IMPLEMENTS, enable);
@@ -2336,7 +2332,9 @@ impl Config {
     ///
     /// ## Default
     ///
-    /// This value defaults to `true`.
+    /// This value defaults to `true`, except in engines that replay traces
+    /// (see [`Config::rr`]), which require it to be `false` and where it
+    /// defaults to `false`.
     pub fn table_lazy_init(&mut self, table_lazy_init: bool) -> &mut Self {
         self.tunables.table_lazy_init = Some(table_lazy_init);
         self
@@ -2346,7 +2344,9 @@ impl Config {
     /// This effects the behavior of [`crate::Module::serialize()`], as well as
     /// [`crate::Module::deserialize()`] and related functions.
     ///
-    /// The default strategy is to use the wasmtime crate's Cargo package version.
+    /// The default strategy is to use the wasmtime crate's full Cargo package
+    /// version (major, minor, and patch), so artifacts are only compatible
+    /// with the exact same release of Wasmtime.
     pub fn module_version(&mut self, strategy: ModuleVersionStrategy) -> Result<&mut Self> {
         match strategy {
             // This case requires special precondition for assertion in SerializedModule::to_bytes
@@ -2431,6 +2431,10 @@ impl Config {
     ///   the module must have been compiled with this setting enabled as well.
     /// * Windows - there is no support for this feature at this time. Memory
     ///   initialization will always copy bytes.
+    ///
+    /// Because of this, with [`Config::consume_fuel`] enabled the fuel consumed
+    /// by instantiation can differ between platforms while this option is
+    /// enabled. See [`Config::consume_fuel`] for more details.
     ///
     /// By default this option is enabled.
     ///
@@ -2574,7 +2578,6 @@ impl Config {
         // of features we _definitely can't support_ because wasmtime
         // has never heard of them.
         let features_known_to_wasmtime = WasmFeatures::WASM3
-            | WasmFeatures::SHARED_EVERYTHING_THREADS
             | WasmFeatures::COMPONENT_MODEL
             | WasmFeatures::CUSTOM_PAGE_SIZES
             | WasmFeatures::COMPACT_IMPORTS
@@ -2722,14 +2725,22 @@ impl Config {
 
         // Next configure some features further based on compile-time features
         // of the wasmtime crate itself. For example if "gc" is disabled then
-        // `GC_TYPES` are disabled (a wasmparser pseudo-feature) as well as
-        // exceptions, but reference-types is still available (e.g. new
-        // encodings/types/etc).
+        // `GC_TYPES` are disabled (a wasmparser pseudo-feature), but
+        // reference-types is still available (e.g. new encodings/types/etc).
         if !cfg!(feature = "gc") {
-            features.remove(WasmFeatures::GC_TYPES | WasmFeatures::EXCEPTIONS);
+            features.remove(WasmFeatures::GC_TYPES);
         }
         if !cfg!(feature = "threads") {
             features.remove(WasmFeatures::THREADS);
+        }
+
+        // If gc types are disabled then the default for exceptions is the same
+        // since exception-handling generally intrinsically requires GC even if
+        // `exnref` is never mentioned.
+        if !features.contains(WasmFeatures::GC_TYPES)
+            || self.disabled_features.contains(WasmFeatures::GC_TYPES)
+        {
+            features.remove(WasmFeatures::EXCEPTIONS);
         }
 
         // These features aren't included in the base sets above, so explicitly
@@ -2737,11 +2748,11 @@ impl Config {
         // these are pretty much exclusively runtime-related features so there's
         // no differentiation here between compilers.
         features.set(
-            WasmFeatures::COMPONENT_MODEL,
+            WasmFeatures::COMPONENT_MODEL | WasmFeatures::CM_MAP | WasmFeatures::CM_IMPLEMENTS,
             cfg!(feature = "component-model"),
         );
         features.set(
-            WasmFeatures::CM_ASYNC,
+            WasmFeatures::CM_ASYNC | WasmFeatures::CM_THREADING,
             self.tunables
                 .concurrency_support
                 .unwrap_or(cfg!(feature = "component-model-async")),
@@ -2825,17 +2836,34 @@ impl Config {
             bail!("support for GC was disabled at compile time")
         }
 
-        if !cfg!(feature = "gc") && features.contains(WasmFeatures::EXCEPTIONS) {
-            bail!("exceptions support requires garbage collection (GC) to be enabled in the build");
+        if !features.gc_types() && features.contains(WasmFeatures::EXCEPTIONS) {
+            bail!("exceptions support requires garbage collection (GC) support to be enabled");
         }
 
-        match &self.rr_config {
-            #[cfg(feature = "rr")]
-            RRConfig::Recording | RRConfig::Replaying => {
-                self.validate_rr_determinism_conflicts()?;
+        if !cfg!(feature = "threads") && features.threads() {
+            bail!("support for threads was disabled at compile time")
+        }
+
+        if !cfg!(feature = "stack-switching") && features.contains(WasmFeatures::STACK_SWITCHING) {
+            bail!("support for stack switching was disabled at compile time")
+        }
+
+        let rr = self.tunables.rr.flatten();
+        if rr.is_some() {
+            if !cfg!(feature = "rr") {
+                bail!("support for record/replay was disabled at compile time");
             }
-            RRConfig::None => {}
-        };
+            self.validate_rr_determinism_conflicts()?;
+        }
+        // Replay suspends guest code on raw fibers that contain only generated
+        // code; the Pulley interpreter is Rust code.
+        if rr == Some(RrConfig::Replaying) && self.compiler_target().is_pulley() {
+            bail!("replay requires a native compilation target");
+        }
+        // Replay switches stacks in ways that these do not support.
+        if rr == Some(RrConfig::Replaying) && (cfg!(miri) || cfg!(asan)) {
+            bail!("replay is not supported under Miri or AddressSanitizer");
+        }
 
         let mut tunables = Tunables::default_for_target(&self.compiler_target())?;
 
@@ -2850,9 +2878,18 @@ impl Config {
         // is missing this is disabled.
         tunables.concurrency_support = cfg!(feature = "component-model-async");
 
-        #[cfg(feature = "rr")]
-        {
-            tunables.recording = matches!(self.rr_config, RRConfig::Recording);
+        // Record/replay requires deterministic relaxed SIMD by default;
+        // `validate_rr_determinism_conflicts` rejects disabling it.
+        if rr.is_some() {
+            tunables.relaxed_simd_deterministic = true;
+        }
+
+        if rr == Some(RrConfig::Replaying) {
+            // Replay requires tables to be initialized eagerly: a replay's
+            // store is read-only to the embedder, so reading a table must not
+            // have to initialize its elements. Make that the default here;
+            // enabling it explicitly is rejected below.
+            tunables.table_lazy_init = false;
         }
 
         // If no target is explicitly specified then further refine `tunables`
@@ -2905,8 +2942,15 @@ impl Config {
 
         self.tunables.configure(&mut tunables);
 
-        // Debuggers set watchpoints through linear memories' shadows.
+        // Debuggers set watchpoints, and replay tracks the memory written
+        // since each checkpoint, through linear memories' shadows.
         tunables.memory_watchpoints = tunables.debug_guest;
+        if rr == Some(RrConfig::Replaying) {
+            tunables.memory_watchpoints = true;
+            if tunables.table_lazy_init {
+                bail!("replay requires `table_lazy_init` to be disabled");
+            }
+        }
 
         // If no GC heap tunables are explicitly configured, copy the memory
         // tunables' configured values so that GC heaps default to the same
@@ -3247,6 +3291,16 @@ impl Config {
             {
                 bail!("`native_unwind_info` cannot be disabled on Windows");
             }
+        }
+
+        // Record/replay requires that floating-point results not depend on the
+        // host, so that a trace replays the same on another architecture.
+        if tunables.rr.is_some()
+            && !self
+                .compiler_config_mut()
+                .ensure_setting_unset_or_given("enable_nan_canonicalization", "true")
+        {
+            bail!("NaN canonicalization cannot be disabled when determinism is enforced");
         }
 
         // We require frame pointers for correct stack walking, which is safety
@@ -3658,38 +3712,34 @@ impl Config {
     /// Validate if the current configuration has conflicting overrides that prevent
     /// execution determinism. Returns an error if a conflict exists.
     ///
-    /// Note: Keep this in sync with [`Config::enforce_determinism`].
+    /// NaN canonicalization is a compiler setting, so `build_compiler`
+    /// enforces it instead.
     #[inline]
-    #[cfg(feature = "rr")]
     pub(crate) fn validate_rr_determinism_conflicts(&self) -> Result<()> {
         if let Some(v) = self.tunables.relaxed_simd_deterministic {
             if v == false {
                 bail!("Relaxed deterministic SIMD cannot be disabled when determinism is enforced");
             }
         }
-        #[cfg(any(feature = "cranelift", feature = "winch"))]
-        if let Some((v, _)) = self
-            .compiler_config
-            .as_ref()
-            .and_then(|c| c.settings.get("enable_nan_canonicalization"))
-        {
-            if v != "true" {
-                bail!("NaN canonicalization cannot be disabled when determinism is enforced");
-            }
-        }
         Ok(())
     }
 
-    /// Enable execution trace recording or replaying to the configuration.
+    /// Enables recording (`Store::new_recording`) or replay (`rr::Replay`),
+    /// or with `None` (the default) neither.
     ///
-    /// When either recording/replaying are enabled, validation fails if settings
-    /// that control determinism are not set appropriately. In particular, RR requires
-    /// doing the following:
-    /// * Enabling NaN canonicalization with [`Config::cranelift_nan_canonicalization`].
-    /// * Enabling deterministic relaxed SIMD with [`Config::relaxed_simd_deterministic`].
+    /// Compiled artifacts are specific to this setting: for example, a module
+    /// that was compiled for recording cannot be loaded for replay.
+    ///
+    /// This feature is experimental, and requires the `rr` Cargo feature.
+    /// Unless explicitly configured otherwise,
+    /// this enables NaN canonicalization and deterministic relaxed SIMD;
+    /// explicitly disabling either makes engine creation fail.
+    /// [`RrConfig::Replaying`] requires a native (non-Pulley) target, is not
+    /// supported under Miri or AddressSanitizer, and requires and defaults to
+    /// disabling [`Config::table_lazy_init`].
     #[inline]
-    pub fn rr(&mut self, cfg: RRConfig) -> &mut Self {
-        self.rr_config = cfg;
+    pub fn rr(&mut self, cfg: Option<RrConfig>) -> &mut Self {
+        self.tunables.rr = Some(cfg);
         self
     }
 
@@ -3872,6 +3922,12 @@ pub enum Collector {
     ///
     /// This collector cannot currently collect cycles; they will leak until the
     /// GC heap's store is dropped.
+    ///
+    /// This collector does not handle out-of-memory conditions: if allocating
+    /// host memory fails while using it (for example while dropping a GC
+    /// reference, or while collecting garbage), the process may abort. See
+    /// [`OutOfMemory`](crate::OutOfMemory) for details on Wasmtime's
+    /// out-of-memory handling.
     DeferredReferenceCounting,
 
     /// The null collector.
@@ -5054,17 +5110,21 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
             "avx2" => Some(std::is_x86_feature_detected!("avx2")),
             "fma" => Some(std::is_x86_feature_detected!("fma")),
             "avxvnni" => Some(std::is_x86_feature_detected!("avxvnni")),
+            "avxvnniint8" => Some(std::is_x86_feature_detected!("avxvnniint8")),
             "bmi1" => Some(std::is_x86_feature_detected!("bmi1")),
             "bmi2" => Some(std::is_x86_feature_detected!("bmi2")),
             "avx512bitalg" => Some(std::is_x86_feature_detected!("avx512bitalg")),
             "avx512dq" => Some(std::is_x86_feature_detected!("avx512dq")),
             "avx512f" => Some(std::is_x86_feature_detected!("avx512f")),
             "avx512vl" => Some(std::is_x86_feature_detected!("avx512vl")),
+            "avx512bw" => Some(std::is_x86_feature_detected!("avx512bw")),
             "avx512vbmi" => Some(std::is_x86_feature_detected!("avx512vbmi")),
             "avx512vnni" => Some(std::is_x86_feature_detected!("avx512vnni")),
             "lzcnt" => Some(std::is_x86_feature_detected!("lzcnt")),
             "aes" => Some(std::is_x86_feature_detected!("aes")),
             "pclmulqdq" => Some(std::is_x86_feature_detected!("pclmulqdq")),
+            "gfni" => Some(std::is_x86_feature_detected!("gfni")),
+            "apxf" => Some(has_apx()),
 
             _ => None,
         };
@@ -5078,6 +5138,30 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
         let _ = feature;
         return None;
     }
+}
+
+/// `is_x86_feature_detected!("apxf")` is nightly only for now
+/// (rust-lang/rust#139284), so check CPUID and XCR0 directly. This mirrors
+/// the check in `cranelift-native`.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn has_apx() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+
+    // APX_F is CPUID.(EAX=07H,ECX=1H):EDX[bit 21].
+    if __cpuid(0).eax < 7 || __cpuid_count(7, 0).eax < 1 {
+        return false;
+    }
+    if __cpuid_count(7, 1).edx & (1 << 21) == 0 {
+        return false;
+    }
+    // The OS must also have enabled the extended GPR state in XCR0[bit 19],
+    // which requires OSXSAVE (CPUID.01H:ECX[bit 27]) to read.
+    if __cpuid(1).ecx & (1 << 27) == 0 {
+        return false;
+    }
+    // SAFETY: OSXSAVE is set, so `xgetbv` is supported.
+    let xcr0 = unsafe { _xgetbv(0) };
+    xcr0 & (1 << 19) != 0
 }
 
 // What follows in this impl block is intended to be a somewhat-mechanical

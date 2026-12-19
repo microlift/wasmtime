@@ -335,6 +335,8 @@ impl JITModule {
     /// artifacts.
     ///
     /// Returns ModuleError in case of allocation or syscall failure
+    ///
+    /// If this returns an error, do not call any function from this batch.
     pub fn finalize_definitions(&mut self) -> ModuleResult<()> {
         for func in std::mem::take(&mut self.functions_to_finalize) {
             let decl = self.declarations.get_function_decl(func);
@@ -486,6 +488,13 @@ impl Module for JITModule {
         let res = ctx.compile(self.isa(), ctrl_plane)?;
         let alignment = res.buffer.min_alignment as u64;
         let compiled_code = ctx.compiled_code().unwrap();
+        if compiled_code.constants.is_some() {
+            return Err(ModuleError::Compilation(
+                cranelift_codegen::CodegenError::Unsupported(
+                    "cranelift-jit does not support the `separate_constant_pool` setting".into(),
+                ),
+            ));
+        }
 
         let align = alignment
             .max(self.isa.function_alignment().minimum as u64)

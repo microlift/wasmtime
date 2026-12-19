@@ -9,7 +9,7 @@ use crate::prelude::*;
 use crate::runtime::vm::component::{
     ComponentInstance, CurrentScope, HandleCounter, HandleTable, ResourceTables,
 };
-use crate::runtime::vm::{UncaughtException, VMFuncRef};
+use crate::runtime::vm::{CallKind, VMFuncRef};
 use crate::store::{StoreId, StoreOpaque};
 use alloc::sync::Arc;
 use core::pin::Pin;
@@ -202,6 +202,8 @@ impl<'a, T: 'static> LowerContext<'a, T> {
             u32::try_from(new_size)?,
         );
 
+        // FIXME(#4311): needs memory64 treatment, where realloc's signature
+        // uses i64 pointers and sizes
         type ReallocFunc = crate::TypedFunc<(u32, u32, u32, u32), u32>;
 
         // Invoke the wasm malloc function using its raw and statically known
@@ -211,15 +213,15 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         // so it can't call imports or intrinsics.
         let result = unsafe {
             let prev_may_leave = flags.may_leave();
-            flags.set_may_leave(false);
+            flags.set_may_leave(store, false);
             let result = ReallocFunc::call_raw(
                 &mut StoreContextMut(store),
                 &realloc_ty,
                 realloc,
                 params,
-                UncaughtException::Trap,
+                CallKind::Component,
             );
-            flags.set_may_leave(prev_may_leave);
+            flags.set_may_leave(store, prev_may_leave);
             result?
         };
 
@@ -546,7 +548,7 @@ impl<'a> LiftContext<'a> {
                 host_table: self.host_table,
                 handle_counter: self.handle_counter,
                 task_state: self.task_state,
-                guest: Some(self.instance.as_mut().instance_states_and_published()),
+                guest: Some(self.instance.as_mut()),
                 current_scope: self.current_scope,
             },
             self.host_resource_data,
@@ -576,7 +578,12 @@ impl<'a> LiftContext<'a> {
     /// Same as [`Self::consume_fuel`], but safely multiplies `len` and `size`
     /// together before calling that.
     pub fn consume_fuel_array(&mut self, len: usize, size: usize) -> Result<()> {
-        match len.checked_mul(size) {
+        // Here `size` is often based on Rust types, and Rust types can
+        // sometimes be smaller than the WIT-based equivalent. For example
+        // `enum foo { a }` is 1-byte in WIT but 0-bytes in Rust. To be sure
+        // that fuel is consumed for work performed be sure that `size` is at
+        // least 1.
+        match len.checked_mul(size.max(1)) {
             Some(bytes) => self.consume_fuel(bytes),
             None => bail!(crate::Trap::HostcallFuelExhausted),
         }

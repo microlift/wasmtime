@@ -45,7 +45,8 @@ unsafe impl GcRuntime for CopyingCollector {
 
     fn new_gc_heap(&self, _engine: &Engine) -> Result<Box<dyn GcHeap>> {
         let heap = CopyingHeap::new()?;
-        Ok(Box::new(heap) as _)
+        let heap = try_new::<Box<CopyingHeap>>(heap)?;
+        Ok(heap as _)
     }
 }
 
@@ -849,7 +850,7 @@ unsafe impl GcHeap for CopyingHeap {
         let gc_ref = match self.allocate(size) {
             None => {
                 // Multiply by two because we need capacity in both semi-spaces.
-                let bytes_needed = u64::try_from(layout.size()).unwrap().saturating_mul(2);
+                let bytes_needed = (u64::from(size) + u64::from(ALIGN)).saturating_mul(2);
                 return Ok(Err(bytes_needed));
             }
             Some(index) => {
@@ -952,17 +953,17 @@ unsafe impl GcHeap for CopyingHeap {
         &'a mut self,
         roots: GcRootsIter<'a>,
         trace_state: &'a mut GcStoreTraceState<'b>,
-    ) -> Box<dyn GarbageCollection + 'a>
+    ) -> Result<Box<dyn GarbageCollection + 'a>, OutOfMemory>
     where
         'b: 'a,
     {
         assert_eq!(self.no_gc_count, 0, "Cannot GC inside a no-GC scope!");
-        Box::new(CopyingCollection {
+        Ok(try_new::<Box<CopyingCollection>>(CopyingCollection {
             roots: Some(roots),
             trace_state,
             heap: self,
             phase: CopyingCollectionPhase::ProcessRoots,
-        })
+        })?)
     }
 
     unsafe fn vmctx_gc_heap_data(&self) -> NonNull<u8> {

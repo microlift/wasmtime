@@ -89,6 +89,9 @@ impl crate::isa::unwind::systemv::RegisterMapper<Reg> for RegisterMapper {
     fn fp(&self) -> Option<u16> {
         Some(X86_64::RBP.0)
     }
+    fn frame_move_lr_and_offset(&self) -> Option<(u16, i32)> {
+        Some((X86_64::RA.0, 8))
+    }
 }
 
 #[cfg(test)]
@@ -131,7 +134,7 @@ mod tests {
 
         assert_eq!(
             format!("{fde:?}"),
-            "FrameDescriptionEntry { address: Constant(1234), length: 17, lsda: None, instructions: [(1, CfaOffset(16)), (1, Offset(Register(6), -16)), (4, CfaRegister(Register(6)))] }"
+            "FrameDescriptionEntry { address: Constant(1234), length: 13, lsda: None, instructions: [(1, CfaOffset(16)), (1, Offset(Register(6), -16)), (4, CfaRegister(Register(6)))] }"
         );
     }
 

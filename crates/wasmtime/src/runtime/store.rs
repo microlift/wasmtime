@@ -79,8 +79,10 @@
 use crate::error::OutOfMemory;
 #[cfg(feature = "async")]
 use crate::fiber;
+use crate::hash_map::HashMap;
 use crate::module::{RegisterBreakpointState, RegisteredModuleId};
 use crate::prelude::*;
+use crate::runtime::epoch_state::EpochState;
 #[cfg(feature = "stack-switching")]
 use crate::runtime::vm::VMContRef;
 use crate::runtime::vm::mpk::ProtectionKey;
@@ -108,7 +110,9 @@ use core::ptr::NonNull;
 #[cfg(any(feature = "async", feature = "gc"))]
 use core::task::Poll;
 use wasmtime_core::undo::Undo;
-use wasmtime_environ::{DefinedGlobalIndex, DefinedTableIndex, EntityRef, TripleExt};
+use wasmtime_environ::{
+    DefinedGlobalIndex, DefinedTableIndex, EntityRef, TripleExt, VMSharedTypeIndex,
+};
 
 mod context;
 pub use self::context::*;
@@ -127,6 +131,8 @@ pub use self::async_::CallHookHandler;
 
 #[cfg(feature = "gc")]
 mod gc;
+#[cfg(any(feature = "gc-drc", feature = "gc-copying"))]
+pub(crate) use gc::GcAlloc;
 #[cfg(not(feature = "gc"))]
 mod gc_disabled;
 
@@ -235,15 +241,21 @@ impl CallHook {
 /// The members of this struct are those that need to be generic over `T`, the
 /// store's internal type storage. Otherwise all things that don't rely on `T`
 /// should go into `StoreOpaque`.
+///
+/// This is `#[repr(C)]` with `inner` as its first field so that a `dyn VMStore`
+/// (which is always a `StoreInner<T>`) can be cast directly to its
+/// `StoreOpaque` without a virtual call; see the `Deref` impl for `dyn VMStore`.
+#[repr(C)]
 pub struct StoreInner<T: 'static> {
     /// Generic metadata about the store that doesn't need access to `T`.
+    ///
+    /// This must remain the first field; see above.
     inner: StoreOpaque,
 
     limiter: Option<ResourceLimiterInner<T>>,
     call_hook: Option<CallHookInner<T>>,
     #[cfg(target_has_atomic = "64")]
-    epoch_deadline_behavior:
-        Option<Box<dyn FnMut(StoreHookState<T>) -> Result<UpdateDeadline> + Send + Sync>>,
+    epoch_deadline_behavior: EpochDeadlineBehavior<T>,
 
     /// The user's `T` data.
     ///
@@ -383,6 +395,19 @@ enum CallHookInner<T: 'static> {
     },
 }
 
+/// What happens when Wasm reaches the epoch deadline.
+#[cfg(target_has_atomic = "64")]
+enum EpochDeadlineBehavior<T: 'static> {
+    /// Trap with [`Trap::Interrupt`]; see [`Store::epoch_deadline_trap`].
+    Trap,
+    /// Yield to the async executor, then extend the deadline by this many
+    /// ticks; see [`Store::epoch_deadline_async_yield_and_update`].
+    #[cfg(feature = "async")]
+    YieldAndUpdate(u64),
+    /// Run an embedder callback; see [`Store::epoch_deadline_callback`].
+    Callback(Box<dyn FnMut(StoreHookState<T>) -> Result<UpdateDeadline> + Send + Sync>),
+}
+
 /// What to do after returning from a callback when the engine epoch reaches
 /// the deadline for a Store during execution of a function using that store.
 #[non_exhaustive]
@@ -464,6 +489,18 @@ pub struct StoreOpaque {
     engine: Engine,
     vm_store_context: VMStoreContext,
 
+    /// A stand-in for all state that Wasm execution can mutate in this
+    /// store (e.g. its stack frames); see `WasmState`.
+    ///
+    /// Invariant: this is mutated (and its epoch is thus bumped)
+    /// whenever Wasm executes, after it runs and before host code can
+    /// observe what it did. We ensure this by mutating it on every
+    /// transfer of control from Wasm to the host; see
+    /// `StoreOpaque::on_wasm_to_host_transition`.
+    wasm_state: EpochState<WasmState>,
+
+    pub(crate) rr: crate::rr::State,
+
     // Contains all continuations ever allocated throughout the lifetime of this
     // store.
     #[cfg(feature = "stack-switching")]
@@ -479,6 +516,28 @@ pub struct StoreOpaque {
     gc_store: Option<GcStore>,
     #[cfg(feature = "gc")]
     gc_data: gc::StoreGcData,
+
+    /// A store-local cache of engine-level subtype checks.
+    ///
+    /// Dynamic subtype checks (e.g. for `ref.cast` instructions) consult the
+    /// engine's type registry, which is protected by a read-write lock.
+    /// Testing locally shows that parallel readers take a significant
+    /// performance hit when using this lock (as measured with `wasmtime
+    /// serve`). Thus this cache is intended to serve as a fast path where the
+    /// lock need not be hit at all.
+    ///
+    /// Note that the size of this cache is currently bounded to a fixed size.
+    /// Once this cache is full then all future consultations which aren't in
+    /// the cache go upstream to the engine itself (slow). In the future
+    /// this'll either be removed entirely (see #13484) or will have some sort
+    /// of LRU-like behavior.
+    ///
+    /// FIXME(#13484) this field is a temporary workaround for a "true
+    /// solution" where supertypes are stored inline in a compiled-code-visible
+    /// location which means that a libcall isn't needed at all (nor
+    /// synchronization) to determine subtype/supertype relationships.
+    subtype_check_cache:
+        HashMap<(VMSharedTypeIndex, VMSharedTypeIndex), bool, foldhash::fast::FixedState>,
 
     // Numbers of resources instantiated in this store, and their limits
     instance_count: usize,
@@ -552,6 +611,22 @@ pub struct StoreOpaque {
     frame_data_cache: FrameDataCache,
 }
 
+/// A stand-in for the state that Wasm execution mutates in a store.
+///
+/// The actual state that Wasm mutates (e.g. its stack frames on the
+/// machine stack) can't be placed inside an `EpochState`, so instead
+/// we keep this unit type in an `EpochState` and mutate it whenever
+/// Wasm executes (see `StoreOpaque::wasm_state` for how this is
+/// ensured). Mutation of this value is thus a proxy for any mutation
+/// that actual Wasm code performs.
+///
+/// We use epoch handles (whose validity we can check, and which are
+/// invalidated by subsequent mutations) to guard other kinds of
+/// Wasm-mutated state, such as `FrameHandle`s in the debug API that
+/// refer to live (and frozen) Wasm stack frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WasmState;
+
 /// Self-pointer to `StoreInner<T>` from within a `StoreOpaque` which is chiefly
 /// used to copy into instances during instantiation.
 ///
@@ -612,7 +687,7 @@ impl<'a> AutoAssertNoGc<'a> {
         let entered = if !cfg!(feature = "gc") {
             false
         } else if let Some(gc_store) = store.gc_store.as_mut() {
-            gc_store.gc_heap.enter_no_gc_scope();
+            gc_store.gc_heap.get_mut().enter_no_gc_scope();
             true
         } else {
             false
@@ -665,7 +740,11 @@ impl Drop for AutoAssertNoGc<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.entered {
-            self.store.unwrap_gc_store_mut().gc_heap.exit_no_gc_scope();
+            self.store
+                .unwrap_gc_store_mut()
+                .gc_heap
+                .get_mut()
+                .exit_no_gc_scope();
         }
     }
 }
@@ -724,11 +803,14 @@ impl<T> Store<T> {
         log::trace!("creating new store {:?}", store_data.id());
 
         let pkey = engine.allocator().next_available_pkey();
+        let wasm_state = EpochState::new(store_data.id(), WasmState);
 
         let inner = StoreOpaque {
             _marker: marker::PhantomPinned,
             engine: engine.clone(),
             vm_store_context: Default::default(),
+            wasm_state,
+            rr: Default::default(),
             #[cfg(feature = "stack-switching")]
             continuations: Vec::new(),
             instances: TryPrimaryMap::new(),
@@ -736,6 +818,7 @@ impl<T> Store<T> {
             gc_store: None,
             #[cfg(feature = "gc")]
             gc_data: Default::default(),
+            subtype_check_cache: Default::default(),
             modules: ModuleRegistry::default(),
             func_refs: FuncRefs::default(),
             host_globals: TryPrimaryMap::new(),
@@ -766,7 +849,7 @@ impl<T> Store<T> {
             limiter: None,
             call_hook: None,
             #[cfg(target_has_atomic = "64")]
-            epoch_deadline_behavior: None,
+            epoch_deadline_behavior: EpochDeadlineBehavior::Trap,
             data_no_provenance: ManuallyDrop::new(data),
             #[cfg(feature = "debug")]
             debug_handler: None,
@@ -983,6 +1066,9 @@ impl<T> Store<T> {
         &mut self,
         hook: impl FnMut(StoreHookState<'_, T>, CallHook) -> Result<()> + Send + Sync + 'static,
     ) {
+        // Call hooks may change the store as Wasm is entered and exited, at
+        // points that the trace does not represent.
+        self.inner.rr.poison("installing a call hook");
         self.inner.call_hook = Some(CallHookInner::Sync(Box::new(hook)));
     }
 
@@ -1560,6 +1646,34 @@ fn bump(slot: &mut usize, max: usize, amt: usize, desc: &str) -> Result<()> {
 
 #[doc(hidden)]
 impl StoreOpaque {
+    /// Is type `sub` a subtype of `sup`?
+    ///
+    /// Equivalent to `self.engine().signatures().is_subtype(sub, sup)` but
+    /// caches results store-locally to avoid contention on the engine's type
+    /// registry lock. See the documentation of the `subtype_check_cache` field
+    /// for details.
+    pub(crate) fn is_subtype_cached(
+        &mut self,
+        sub: VMSharedTypeIndex,
+        sup: VMSharedTypeIndex,
+    ) -> bool {
+        const MAX_SIZE: usize = 1 << 16; // 64k entries
+
+        let key = (sub, sup);
+        let engine_answer = || self.engine.signatures().is_subtype(sub, sup);
+        if self.subtype_check_cache.len() < MAX_SIZE {
+            *self
+                .subtype_check_cache
+                .entry(key)
+                .or_insert_with(engine_answer)
+        } else {
+            self.subtype_check_cache
+                .get(&key)
+                .copied()
+                .unwrap_or_else(engine_answer)
+        }
+    }
+
     pub fn id(&self) -> StoreId {
         self.store_data.id()
     }
@@ -1632,10 +1746,8 @@ impl StoreOpaque {
     }
 
     #[cfg(feature = "debug")]
-    pub(crate) fn frame_data_cache_mut_and_registry(
-        &mut self,
-    ) -> (&mut FrameDataCache, &ModuleRegistry) {
-        (&mut self.frame_data_cache, &self.modules)
+    pub(crate) fn frame_data_cache(&self) -> &FrameDataCache {
+        &self.frame_data_cache
     }
 
     #[inline]
@@ -1776,8 +1888,13 @@ impl StoreOpaque {
         )
     }
 
+    #[cfg(feature = "rr")]
+    pub(crate) fn instance_is_dummy(&self, id: InstanceId) -> bool {
+        matches!(self.instances[id].kind, StoreInstanceKind::Dummy)
+    }
+
     /// Get all instances (ignoring dummy instances) within this store.
-    pub fn all_instances<'a>(&'a mut self) -> impl ExactSizeIterator<Item = Instance> + 'a {
+    pub fn all_instances<'a>(&'a self) -> impl ExactSizeIterator<Item = Instance> + 'a {
         let instances = self
             .instances
             .iter()
@@ -1807,6 +1924,21 @@ impl StoreOpaque {
 
     /// Iterate over all tables (host- or Wasm-defined) within this store.
     pub fn for_each_table(&mut self, mut f: impl FnMut(&mut Self, Table)) {
+        let result = self.try_for_each_table(|store, table| {
+            f(store, table);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        match result {
+            Ok(()) => {}
+        }
+    }
+
+    /// Like `for_each_table`, but stops at, and returns, the first error
+    /// returned by `f`.
+    pub fn try_for_each_table<E>(
+        &mut self,
+        mut f: impl FnMut(&mut Self, Table) -> Result<(), E>,
+    ) -> Result<(), E> {
         // NB: Host-created tables have dummy instances. Therefore, we can get
         // all tables in the store by iterating over all instances (including
         // dummy instances) and getting each of their defined memories.
@@ -1814,17 +1946,33 @@ impl StoreOpaque {
             let instance = StoreInstanceId::new(self.id(), id);
             for table in 0..self.instance(id).env_module().num_defined_tables() {
                 let table = DefinedTableIndex::new(table);
-                f(self, Table::from_raw(instance, table));
+                f(self, Table::from_raw(instance, table))?;
             }
         }
+        Ok(())
     }
 
     /// Iterate over all globals (host- or Wasm-defined) within this store.
     pub fn for_each_global(&mut self, mut f: impl FnMut(&mut Self, Global)) {
+        let result = self.try_for_each_global(|store, global| {
+            f(store, global);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        match result {
+            Ok(()) => {}
+        }
+    }
+
+    /// Like `for_each_global`, but stops at, and returns, the first error
+    /// returned by `f`.
+    pub fn try_for_each_global<E>(
+        &mut self,
+        mut f: impl FnMut(&mut Self, Global) -> Result<(), E>,
+    ) -> Result<(), E> {
         // First enumerate all the host-created globals.
         for global in self.host_globals.keys() {
             let global = Global::new_host(self, global);
-            f(self, global);
+            f(self, global)?;
         }
 
         // Then enumerate all instances' defined globals.
@@ -1832,13 +1980,17 @@ impl StoreOpaque {
             for index in 0..self.instance(id).env_module().num_defined_globals() {
                 let index = DefinedGlobalIndex::new(index);
                 let global = Global::new_instance(self, id, index);
-                f(self, global);
+                f(self, global)?;
             }
         }
+        Ok(())
     }
 
     #[cfg(all(feature = "std", any(unix, windows)))]
     pub fn set_signal_handler(&mut self, handler: Option<SignalHandler>) {
+        // A signal handler may resume or change the guest at any faulting
+        // instruction, which the trace does not represent.
+        self.rr.poison("installing a signal handler");
         self.signal_handler = handler;
     }
 
@@ -1850,6 +2002,64 @@ impl StoreOpaque {
     #[inline]
     pub fn vm_store_context_mut(&mut self) -> &mut VMStoreContext {
         &mut self.vm_store_context
+    }
+
+    /// Hook invoked on every transfer of control from Wasm to the host,
+    /// before any host code can observe what Wasm did: when a
+    /// host-to-Wasm call returns (normally, or by unwinding or trapping)
+    /// back to the host, and when Wasm calls out to the host (via a host
+    /// function or libcall).
+    ///
+    /// Wasm may have mutated state in this store without going through
+    /// the `EpochState`s that guard it, so we treat invalidation of
+    /// handles to that state as a deferred effect of running Wasm,
+    /// performed here. Specifically, we:
+    ///
+    /// - bump `wasm_state`'s epoch, invalidating handles to Wasm
+    ///   execution state, such as debugger `FrameHandle`s; and
+    /// - invalidate every [`Unrooted`](crate::Unrooted) reference into
+    ///   this store's GC heap, since compiled Wasm mutates the GC heap
+    ///   directly; see `GcStore::invalidate_unrooted_refs`. (The GC heap
+    ///   has its own `EpochState`, separate from `wasm_state`, because
+    ///   the host API can also mutate it.)
+    ///
+    /// NB: there is intentionally no corresponding hook for transfers
+    /// of control from the host to Wasm (calls into Wasm, returns from
+    /// host functions or libcalls back to Wasm, or resumption of Wasm at
+    /// an exception handler). Wasm has not run yet at that point, so
+    /// there is nothing to invalidate: host code cannot observe anything
+    /// Wasm does until control next transfers back to the host, which
+    /// comes through here. Avoiding work after host functions and
+    /// libcalls return is also important for performance: it would keep
+    /// state live across those calls and defeat tail calls in libcall
+    /// wrappers.
+    #[inline(always)]
+    pub(crate) fn on_wasm_to_host_transition(&mut self) {
+        let _ = self.wasm_state.get_mut();
+        if let Some(gc_store) = &mut self.gc_store {
+            gc_store.invalidate_unrooted_refs();
+        }
+    }
+
+    /// The state standing in for all Wasm-mutated state in this store.
+    ///
+    /// The point of this is to allow taking handles from this
+    /// `EpochState`, and later checking if they are still valid. If an
+    /// epoch handle is still valid, that means that Wasm has not run in
+    /// this store since the handle was created. That allows us to make
+    /// certain assumptions, such as that observed Wasm stack frames are
+    /// still present, and build higher-level safe primitives for
+    /// observing these kinds of Wasm state.
+    #[cfg(feature = "debug")]
+    pub(crate) fn wasm_state(&self) -> &EpochState<WasmState> {
+        &self.wasm_state
+    }
+
+    /// Like `Self::optional_gc_store_mut`, but shared.
+    #[inline]
+    #[cfg(feature = "gc")]
+    pub(crate) fn optional_gc_store(&self) -> Option<&GcStore> {
+        self.gc_store.as_ref()
     }
 
     /// Attempts to access the GC store that has been previously allocated.
@@ -1894,13 +2104,6 @@ impl StoreOpaque {
             .expect("attempted to access the store's GC heap before it has been allocated")
     }
 
-    /// Returns a mutable reference to the GC store if it has been allocated.
-    #[inline]
-    #[cfg(any(feature = "gc-drc", feature = "gc-copying"))]
-    pub(crate) fn try_gc_store_mut(&mut self) -> Option<&mut GcStore> {
-        self.gc_store.as_mut()
-    }
-
     /// Helper function execute a `init_gc_ref` when placing `gc_ref` in `dest`.
     ///
     /// This avoids allocating `GcStore` where possible.
@@ -1930,6 +2133,7 @@ impl StoreOpaque {
 
     /// Helper function to clone `gc_ref` notably avoiding allocating a
     /// `GcStore` where possible.
+    #[cfg(feature = "gc")]
     pub(crate) fn clone_gc_ref(&mut self, gc_ref: &VMGcRef) -> VMGcRef {
         if gc_ref.is_i31() {
             gc_ref.copy_i31()
@@ -2417,12 +2621,17 @@ unsafe impl<T> VMStore for StoreInner<T> {
         self
     }
 
-    fn store_opaque(&self) -> &StoreOpaque {
-        &self.inner
-    }
-
-    fn store_opaque_mut(&mut self) -> &mut StoreOpaque {
-        &mut self.inner
+    #[cfg(feature = "component-model")]
+    unsafe fn call_resource_destructor(
+        &mut self,
+        dtor: NonNull<VMFuncRef>,
+        rep: u32,
+        instance: Option<crate::component::RuntimeInstance>,
+    ) -> Result<()> {
+        // SAFETY: inherited from this function's contract.
+        unsafe {
+            crate::component::call_destructor(&mut StoreContextMut(self), dtor, rep, instance)
+        }
     }
 
     #[cfg(feature = "call-hook")]
@@ -2446,17 +2655,33 @@ unsafe impl<T> VMStore for StoreInner<T> {
 
     #[cfg(target_has_atomic = "64")]
     fn new_epoch_updated_deadline(&mut self) -> Result<UpdateDeadline> {
-        // Temporarily take the configured behavior to avoid mutably borrowing
-        // multiple times.
-        let behavior = self.epoch_deadline_behavior.take();
+        match self.epoch_deadline_behavior {
+            EpochDeadlineBehavior::Trap => return Ok(UpdateDeadline::Interrupt),
+            #[cfg(feature = "async")]
+            EpochDeadlineBehavior::YieldAndUpdate(delta) => {
+                return Ok(UpdateDeadline::Yield(delta));
+            }
+            EpochDeadlineBehavior::Callback(_) => {}
+        }
+        // Temporarily take the callback to avoid mutably borrowing multiple
+        // times.
+        let behavior = mem::replace(
+            &mut self.epoch_deadline_behavior,
+            EpochDeadlineBehavior::Trap,
+        );
         let mut undo = Undo::new((self, behavior), |(store, behavior)| {
             store.epoch_deadline_behavior = behavior;
         });
         let (store, behavior) = &mut *undo;
-        match behavior {
-            Some(callback) => callback(StoreHookState::new((&mut **store).as_context_mut())),
-            None => Ok(UpdateDeadline::Interrupt),
-        }
+        let EpochDeadlineBehavior::Callback(callback) = behavior else {
+            unreachable!()
+        };
+        callback(StoreHookState::new((&mut **store).as_context_mut()))
+    }
+
+    #[cfg(feature = "debug")]
+    fn has_debug_handler(&self) -> bool {
+        self.debug_handler.is_some()
     }
 
     #[cfg(feature = "debug")]
@@ -2478,7 +2703,7 @@ unsafe impl<T> VMStore for StoreInner<T> {
 impl<T> StoreInner<T> {
     #[cfg(target_has_atomic = "64")]
     fn epoch_deadline_trap(&mut self) {
-        self.epoch_deadline_behavior = None;
+        self.epoch_deadline_behavior = EpochDeadlineBehavior::Trap;
     }
 
     #[cfg(target_has_atomic = "64")]
@@ -2486,7 +2711,10 @@ impl<T> StoreInner<T> {
         &mut self,
         callback: Box<dyn FnMut(StoreHookState<T>) -> Result<UpdateDeadline> + Send + Sync>,
     ) {
-        self.epoch_deadline_behavior = Some(callback);
+        // The callback is host code that runs, and may change the store, at
+        // points in the guest's execution that the trace does not represent.
+        self.rr.poison("epoch deadline callbacks");
+        self.epoch_deadline_behavior = EpochDeadlineBehavior::Callback(callback);
     }
 }
 
@@ -2533,9 +2761,9 @@ impl Drop for StoreOpaque {
                 let gc_alloc_index = gc_store.allocation_index;
                 log::trace!("store {store_id:?} is deallocating GC heap {gc_alloc_index:?}");
                 debug_assert!(self.engine.features().gc_types());
-                let mem = gc_store.gc_heap.detach();
+                let mem = gc_store.gc_heap.get_mut().detach();
                 let mem_alloc_index =
-                    allocator.deallocate_gc_heap(gc_alloc_index, gc_store.gc_heap);
+                    allocator.deallocate_gc_heap(gc_alloc_index, gc_store.gc_heap.into_inner());
                 allocator.deallocate_memory(None, mem_alloc_index, mem);
             }
 

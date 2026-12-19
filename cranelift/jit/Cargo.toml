@@ -1,6 +1,6 @@
 [package]
 name = "cranelift-jit"
-version = "0.139.0-dev"
+version = "0.140.0-dev"
 authors = ["The Cranelift Project Developers"]
 description = "A JIT library backed by Cranelift"
 repository = "https://github.com/bytecodealliance/wasmtime"
@@ -20,12 +20,11 @@ cranelift-entity = { workspace = true }
 cranelift-control = { workspace = true }
 wasmtime-unwinder = { workspace = true, optional = true, features = ["cranelift"] }
 anyhow = { workspace = true }
-region = "3.0.2"
 libc = { workspace = true }
 target-lexicon = { workspace = true }
-memmap2 = "0.9.11"
 log = { workspace = true }
 wasmtime-jit-icache-coherence = { workspace = true }
+wasmtime-core = { workspace = true, features = ["anyhow"] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true
@@ -33,6 +32,7 @@ features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_SystemInformation",
 ]
 
 [features]

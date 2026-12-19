@@ -5,7 +5,7 @@ use crate::prelude::*;
 #[cfg(feature = "gc")]
 use crate::runtime::vm::VMStore;
 use crate::store::{AsContextMut, Asyncness, ResourceLimiterInner, StoreInner, StoreOpaque};
-use crate::{Store, StoreContextMut, UpdateDeadline};
+use crate::{Store, StoreContextMut};
 
 /// An object that can take callbacks when the runtime enters or exits hostcalls.
 #[cfg(feature = "call-hook")]
@@ -82,9 +82,21 @@ impl<T> Store<T> {
     /// After this function returns a trap, it may be called for subsequent
     /// returns to host or wasm code as the trap propagates to the root call.
     ///
+    /// If the future of an async call into WebAssembly, such as
+    /// [`Func::call_async`](crate::Func::call_async), is dropped before it
+    /// completes, the call is cancelled and no further user code runs for it,
+    /// including this hook. The [`CallHook::ReturningFromHost`] and
+    /// [`CallHook::ReturningFromWasm`] events that would otherwise match
+    /// earlier [`CallHook::CallingHost`] and [`CallHook::CallingWasm`] events
+    /// are not delivered for a cancelled call. Embedders that track state
+    /// across these events should reset it when they drop such a future.
+    ///
     /// [`Trap`]: crate::Trap
     #[cfg(feature = "call-hook")]
     pub fn call_hook_async(&mut self, hook: impl CallHookHandler<T> + Send + Sync + 'static) {
+        // Call hooks may change the store as Wasm is entered and exited, at
+        // points that the trace does not represent.
+        self.inner.rr.poison("installing a call hook");
         self.inner.call_hook = Some(crate::store::CallHookInner::Async(Box::new(hook)));
         self.inner.set_async_required(Asyncness::Yes);
     }
@@ -228,8 +240,7 @@ impl<T> StoreInner<T> {
         // changes and a yield is required.
         self.set_async_required(Asyncness::Yes);
 
-        self.epoch_deadline_behavior =
-            Some(Box::new(move |_store| Ok(UpdateDeadline::Yield(delta))));
+        self.epoch_deadline_behavior = super::EpochDeadlineBehavior::YieldAndUpdate(delta);
     }
 }
 

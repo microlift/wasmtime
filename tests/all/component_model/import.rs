@@ -407,6 +407,17 @@ fn reenter_during_host() -> Result<()> {
 
 #[test]
 fn reenter_during_host_and_trap() -> Result<()> {
+    reenter_during_host_and_trap_with(super::config())
+}
+
+#[test]
+fn reenter_during_host_and_trap_not_concurrent() -> Result<()> {
+    let mut config = super::config();
+    config.concurrency_support(false);
+    reenter_during_host_and_trap_with(config)
+}
+
+fn reenter_during_host_and_trap_with(config: Config) -> Result<()> {
     let component = r#"
 (component
   (import "thunk" (func $thunk))
@@ -434,7 +445,7 @@ fn reenter_during_host_and_trap() -> Result<()> {
 )
     "#;
 
-    let engine = super::engine();
+    let engine = Engine::new(&config)?;
     let component = Component::new(&engine, component)?;
 
     // The host handles the reentrant call's trap and returns normally, but
@@ -1234,6 +1245,63 @@ fn hostcall_fuel_limits_val() -> Result<()> {
 }
 
 #[test]
+fn hostcall_fuel_limits_zero_sized_list_elements() -> Result<()> {
+    #[derive(ComponentType, Lift, Lower)]
+    #[component(variant)]
+    enum V {
+        #[component(name = "a")]
+        A,
+    }
+    assert_eq!(size_of::<V>(), 0);
+
+    let engine = super::engine();
+    let component = Component::new(
+        &engine,
+        r#"(component
+            (type $v' (variant (case "a")))
+            (import "v" (type $v (eq $v')))
+            (import "hi" (func $hi (param "x" (list $v))))
+            (core module $libc
+                (memory (export "memory") 10)
+            )
+            (core module $m
+                (import "libc" "memory" (memory 1))
+                (import "" "hi" (func $hi (param i32 i32)))
+
+                (func (export "run")
+                    i32.const 0
+                    memory.size
+                    i32.const 65536
+                    i32.mul
+                    call $hi)
+            )
+            (core instance $libc (instantiate $libc))
+            (core func $hi (canon lower (func $hi) (memory (core memory $libc "memory"))))
+            (core instance $i (instantiate $m
+                (with "libc" (instance $libc))
+                (with "" (instance (export "hi" (func $hi))))
+            ))
+            (func (export "run") (canon lift (core func $i "run")))
+        )"#,
+    )?;
+    let mut store = Store::new(&engine, 0);
+    let mut linker = Linker::new(&engine);
+    linker.root().func_wrap("hi", |_, (list,): (Vec<V>,)| {
+        assert_eq!(list.len(), 10 * 65536);
+        Ok(())
+    })?;
+    let instance = linker.instantiate(&mut store, &component)?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    run.call(&mut store, ())?;
+
+    store.set_hostcall_fuel(100);
+    let err = run.call(&mut store, ()).unwrap_err();
+    assert_eq!(err.downcast::<Trap>()?, Trap::HostcallFuelExhausted);
+
+    Ok(())
+}
+
+#[test]
 fn host_throw_is_trap() -> Result<()> {
     for concurrency in [true, false] {
         let mut config = Config::new();
@@ -1267,7 +1335,7 @@ fn host_throw_is_trap() -> Result<()> {
         linker.root().func_wrap("f", |mut store, (): ()| {
             let ty = wasmtime::TagType::new(wasmtime::FuncType::new(store.engine(), [], []));
             let tag = wasmtime::Tag::new(&mut store, &ty)?;
-            let pre = wasmtime::ExnRefPre::new(&mut store, wasmtime::ExnType::from_tag_type(&ty)?);
+            let pre = wasmtime::ExnRefPre::new(&mut store, wasmtime::ExnType::from_tag_type(&ty)?)?;
             let exn = wasmtime::ExnRef::new(&mut store, &pre, &tag, &[])?;
             store.throw::<()>(exn)
         })?;
@@ -1281,5 +1349,90 @@ fn host_throw_is_trap() -> Result<()> {
             "{err:?}",
         );
     }
+    Ok(())
+}
+
+#[test]
+fn instantiate_during_host_and_trap() -> Result<()> {
+    let engine = super::engine();
+    let trapping = Component::new(
+        &engine,
+        r#"
+(component
+  (core module $m (func $start unreachable) (start $start))
+  (core instance (instantiate $m)))
+"#,
+    )?;
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (import "thunk" (func $thunk))
+  (core func $thunk (canon lower (func $thunk)))
+  (core module $m
+    (import "" "thunk" (func $thunk))
+    (func (export "run") (call $thunk) unreachable))
+  (core instance $m (instantiate $m
+    (with "" (instance (export "thunk" (func $thunk))))))
+  (func (export "run") (canon lift (core func $m "run"))))
+"#,
+    )?;
+
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    linker.root().func_wrap(
+        "thunk",
+        move |mut store: StoreContextMut<'_, ()>, (): ()| -> Result<()> {
+            let linker = Linker::new(store.engine());
+            assert!(linker.instantiate(&mut store, &trapping).is_err());
+            Ok(())
+        },
+    )?;
+    let instance = linker.instantiate(&mut store, &component)?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    let err = run.call(&mut store, ()).unwrap_err();
+    assert_eq!(err.downcast::<Trap>()?, Trap::CannotEnterComponent);
+    Ok(())
+}
+
+#[test]
+fn core_wasm_continues_after_component_trap() -> Result<()> {
+    let engine = super::engine();
+    let mut store = Store::new(&engine, ());
+
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (core module $m (func (export "trap") unreachable))
+  (core instance $i (instantiate $m))
+  (func (export "trap") (canon lift (core func $i "trap")))
+)
+        "#,
+    )?;
+    let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+    let trap = instance.get_typed_func::<(), ()>(&mut store, "trap")?;
+
+    // Core wasm calls the host, which makes the component trap. Only
+    // components are locked down when a component traps, so core wasm keeps
+    // running after the host returns.
+    let module = wasmtime::Module::new(
+        &engine,
+        r#"
+(module
+  (import "" "host" (func $host))
+  (func (export "run") (result i32)
+    call $host
+    i32.const 42)
+)
+        "#,
+    )?;
+    let mut linker = wasmtime::Linker::new(&engine);
+    linker.func_wrap("", "host", move |mut caller: wasmtime::Caller<'_, ()>| {
+        assert!(trap.call(&mut caller, ()).is_err());
+    })?;
+    let instance = linker.instantiate(&mut store, &module)?;
+    let run = instance.get_typed_func::<(), i32>(&mut store, "run")?;
+    assert_eq!(run.call(&mut store, ())?, 42);
     Ok(())
 }

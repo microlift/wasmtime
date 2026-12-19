@@ -1,25 +1,18 @@
-use test_programs::p3::*;
+use wasip3::wit_stream;
 
-struct Component;
-
-export!(Component);
-
-impl exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         let (mut tx, rx) = wit_stream::new();
         futures::join!(
             async {
-                wasi::cli::stdout::write_via_stream(rx).await.unwrap();
+                wasip3::cli::stdout::write_via_stream(rx).await.unwrap();
             },
             async {
                 tx.write(b"hello, world\n".to_vec()).await;
                 drop(tx);
             },
         );
-        Ok(())
-    }
-}
-
-fn main() {
-    panic!("should call p3 entrypoint");
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }

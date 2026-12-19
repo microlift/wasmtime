@@ -134,13 +134,15 @@ pub use self::func::{
 pub use self::has_data::*;
 pub use self::instance::{Instance, InstancePre};
 pub use self::linker::{Linker, LinkerInstance};
-pub use self::resource_table::{ResourceTable, ResourceTableError};
+pub use self::resource_table::{
+    ResourceTable, ResourceTableEntry, ResourceTableEntryMut, ResourceTableError,
+};
 pub use self::resources::{Resource, ResourceAny, ResourceDynamic};
 pub use self::types::{ResourceType, Type};
 pub use self::values::Val;
 
 pub(crate) use self::instance::RuntimeImport;
-pub(crate) use self::resources::HostResourceData;
+pub(crate) use self::resources::{HostResourceData, call_destructor};
 pub(crate) use self::store::{ComponentInstanceId, RuntimeInstance};
 
 // Re-export wasm_wave crate so the compatible version of this dep doesn't have to be

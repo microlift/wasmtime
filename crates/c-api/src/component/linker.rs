@@ -129,8 +129,8 @@ pub unsafe extern "C" fn wasmtime_component_linker_instance_add_func(
 
             let mut args = args
                 .iter()
-                .map(|x| wasmtime_component_val_t::from(x))
-                .collect::<Vec<_>>();
+                .map(wasmtime_component_val_t::try_from)
+                .collect::<wasmtime::Result<Vec<_>>>()?;
 
             let mut c_rets = vec![wasmtime_component_val_t::Bool(false); rets.len()];
 
@@ -194,12 +194,17 @@ pub unsafe extern "C" fn wasmtime_component_linker_instance_add_func_async(
             .func_new_async(&name, move |ctx, ty, args, rets| {
                 let _ = &foreign;
 
-                let mut c_args = args
+                let mut c_args = match args
                     .iter()
-                    .map(|x| wasmtime_component_val_t::from(x))
-                    .collect::<Vec<_>>();
+                    .map(wasmtime_component_val_t::try_from)
+                    .collect::<wasmtime::Result<Vec<_>>>()
+                {
+                    Ok(args) => args,
+                    Err(e) => return Box::new(async { Err(e) }),
+                };
 
                 let mut c_rets = vec![wasmtime_component_val_t::Bool(false); rets.len()];
+                let c_ty = Box::new(wasmtime_component_func_type_t::from(ty));
 
                 let mut err = None;
                 extern "C" fn panic_callback(_: *mut c_void) -> bool {
@@ -213,7 +218,7 @@ pub unsafe extern "C" fn wasmtime_component_linker_instance_add_func_async(
                 callback(
                     foreign.data,
                     ctx,
-                    &ty.into(),
+                    &c_ty,
                     c_args.as_mut_ptr(),
                     c_args.len(),
                     c_rets.as_mut_ptr(),
@@ -228,6 +233,7 @@ pub unsafe extern "C" fn wasmtime_component_linker_instance_add_func_async(
 
                 Box::new(async move {
                     continuation.await;
+                    drop((c_ty, c_args));
                     for (rust_val, c_val) in std::iter::zip(rets, c_rets) {
                         *rust_val = Val::try_from(&c_val)?;
                     }
@@ -295,6 +301,15 @@ pub unsafe extern "C" fn wasmtime_component_linker_add_wasi_http_async(
     linker: &mut wasmtime_component_linker_t,
 ) -> Option<Box<wasmtime_error_t>> {
     let result = wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker.linker);
+    crate::handle_result(result, |_| ())
+}
+
+#[unsafe(no_mangle)]
+#[cfg(all(feature = "wasi-http", feature = "component-model-async"))]
+pub unsafe extern "C" fn wasmtime_component_linker_add_wasi_http_p3(
+    linker: &mut wasmtime_component_linker_t,
+) -> Option<Box<wasmtime_error_t>> {
+    let result = wasmtime_wasi_http::p3::add_to_linker(&mut linker.linker);
     crate::handle_result(result, |_| ())
 }
 

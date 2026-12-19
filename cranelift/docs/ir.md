@@ -346,6 +346,8 @@ convention:
 
 ```
 signature    : "(" [paramlist] ")" ["->" retlist] [call_conv]
+               ["notrap"] ["nothrow"] ["reads" "(" regionset ")"]
+               ["writes" "(" regionset ")"]
 paramlist    : param { "," param }
 retlist      : paramlist
 param        : type [paramext] [paramspecial]
@@ -353,7 +355,18 @@ paramext     : "uext" | "sext"
 paramspecial : "sarg" ( num ) | "sret" | "vmctx" | "stack_limit"
 callconv     : "fast" | "cold" | "system_v" | "windows_fastcall"
              | "apple_aarch64" | "probestack" | "winch"
+regionset    : "none" | "all" | "all" "except" regionlist | regionlist
+regionlist   : region { "," region }
+region       : AliasRegion(region) | "other"
 ```
+
+A signature also declares the effects that functions with that signature may
+have. By default, they may trap, throw, and read and write every alias region.
+`notrap` and `nothrow` promise that they do not trap or throw, and `reads` and
+`writes` restrict the alias regions that they may read and write, where `other`
+is the implicit region of accesses without a named region. The verifier checks
+that a function's instructions stay within its own signature's effects, and
+alias analysis uses a call's signature to optimize memory accesses across it.
 
 A function's calling convention determines exactly how arguments and return
 values are passed, and how stack frames are managed. Since all of these details
@@ -553,6 +566,35 @@ GV = [colocated] symbol Name
 
     :arg Name: External name.
     :result GV: Global value.
+
+### Stack limits
+
+A function may declare a stack limit in its preamble, as a global value. The
+prologue then checks that the function's stack frame (plus the frame-setup area
+of any function it calls) fits above that limit, assuming a downward-growing
+stack, and takes an overflow action if it doesn't. Leaf functions with no stack
+frame need no check. Currently the global value must be a `vmctx` or a chain
+of `load`s based on one.
+
+```
+stack_limit = GV
+stack_limit = GV, handler = FN
+```
+
+In the first form, the overflow action is to trap with the `stack_overflow`
+trap code.
+
+In the second form, the overflow action is a tail call to the function
+`FN`, which must be declared `colocated` and must have parameters that
+are a prefix of this function's parameters. This form is only
+supported for functions using the `tail` calling convention, and the
+handler must use it too; neither signature may have an `sret`
+parameter, but there are no restrictions on return values. The check
+is done at the very start of the function, before any frame setup, and
+the tail call is a direct jump: so on entry to the handler the stack
+pointer, the return address (whether in a register or on the stack),
+and all argument registers are exactly as they were on entry to this
+function. The handler must not return.
 
 ### Constant materialization
 

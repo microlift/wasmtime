@@ -16,7 +16,7 @@
 ;;       pushq   %rbp
 ;;       movq    %rsp, %rbp
 ;;       movq    8(%rdi), %r11
-;;       movq    0x18(%r11), %r11
+;;       movq    0x10(%r11), %r11
 ;;       addq    $0x30, %r11
 ;;       cmpq    %rsp, %r11
 ;;       ja      0x21f
@@ -25,7 +25,7 @@
 ;;       movq    %rdi, 8(%rsp)
 ;;       movq    %rsi, (%rsp)
 ;;       movq    %r14, %rdi
-;;       callq   0x3fe
+;;       callq   0x411
 ;;       ├─╼ exception frame offset: SP = FP - 0x10
 ;;       ╰─╼ exception handler: tag=0, context at [SP+0x8], handler=0x177
 ;;       movq    8(%rsp), %r14
@@ -46,15 +46,15 @@
 ;;       movl    (%rsp), %eax
 ;;       addq    $4, %rsp
 ;;       movq    8(%r14), %rcx
-;;       movq    0x28(%rcx), %rdx
-;;       movq    0x20(%rcx), %rcx
+;;       movq    0x20(%rcx), %rdx
+;;       movq    0x18(%rcx), %rcx
 ;;       cmpq    %rdx, %rax
 ;;       jbe     0xbc
 ;;   a0: subq    %rdx, %rax
 ;;       pushq   %rax
 ;;       movq    %r14, %rdi
 ;;       movq    (%rsp), %rsi
-;;       callq   0x33f
+;;       callq   0x336
 ;;       ├─╼ exception frame offset: SP = FP - 0x20
 ;;       ╰─╼ exception handler: tag=0, context at [SP+0x18], handler=0x177
 ;;       addq    $8, %rsp
@@ -62,8 +62,8 @@
 ;;       movl    (%rsp), %eax
 ;;       addq    $4, %rsp
 ;;       movq    8(%r14), %rcx
-;;       movq    0x28(%rcx), %rdx
-;;       movq    0x20(%rcx), %rcx
+;;       movq    0x20(%rcx), %rdx
+;;       movq    0x18(%rcx), %rcx
 ;;       movq    %rcx, %rdx
 ;;       addq    %rax, %rdx
 ;;       movl    $0x4000018, (%rdx)
@@ -86,7 +86,7 @@
 ;;       subq    $0xc, %rsp
 ;;       movq    %r14, %rdi
 ;;       movq    0xc(%rsp), %rsi
-;;       callq   0x386
+;;       callq   0x37d
 ;;       ├─╼ exception frame offset: SP = FP - 0x30
 ;;       ╰─╼ exception handler: tag=0, context at [SP+0x28], handler=0x177
 ;;       addq    $0x14, %rsp
@@ -100,7 +100,7 @@
 ;;       subq    $0xc, %rsp
 ;;       movq    %r14, %rdi
 ;;       movl    0xc(%rsp), %esi
-;;       callq   0x42b
+;;       callq   0x43e
 ;;       ├─╼ exception frame offset: SP = FP - 0x20
 ;;       ╰─╼ exception handler: tag=0, context at [SP+0x18], handler=0x177
 ;;       addq    $0x10, %rsp
@@ -109,8 +109,8 @@
 ;;       subq    $0x10, %rsp
 ;;       movq    8(%rsp), %r14
 ;;       movq    8(%r14), %rcx
-;;       movq    0x28(%rcx), %rdx
-;;       movq    0x20(%rcx), %rcx
+;;       movq    0x20(%rcx), %rdx
+;;       movq    0x18(%rcx), %rcx
 ;;       movq    %rax, %r11
 ;;       addq    $0x18, %r11
 ;;       cmpq    %rdx, %r11
@@ -126,7 +126,7 @@
 ;;       movq    %r14, %rdi
 ;;       movl    (%rsp), %esi
 ;;       movl    $0xffffffff, %edx
-;;       callq   0x3b3
+;;       callq   0x3c6
 ;;       addq    $4, %rsp
 ;;       ╰─╼ stack_map: frame_size=32, frame_offsets=[4]
 ;;       movq    0x14(%rsp), %r14
@@ -140,7 +140,7 @@
 ;;       subq    $4, %rsp
 ;;       movq    %r14, %rdi
 ;;       movl    4(%rsp), %esi
-;;       callq   0x42b
+;;       callq   0x43e
 ;;       addq    $8, %rsp
 ;;       ╰─╼ stack_map: frame_size=32, frame_offsets=[4]
 ;;       movq    0x10(%rsp), %r14

@@ -1,6 +1,6 @@
 //! Riscv64 ISA: binary code emission.
 
-use crate::ir::{self, LibCall, TrapCode};
+use crate::ir::{LibCall, TrapCode};
 use crate::isa::riscv64::inst::*;
 use crate::isa::riscv64::lower::isle::generated_code::{
     CaOp, CbOp, CiOp, CiwOp, ClOp, CrOp, CsOp, CssOp, CsznOp, FpuOPWidth, ZcbMemOp,
@@ -46,9 +46,8 @@ pub enum EmitVState {
 /// State carried between emissions of a sequence of instructions.
 #[derive(Default, Clone, Debug)]
 pub struct EmitState {
-    /// The user stack map for the upcoming instruction, as provided to
-    /// `pre_safepoint()`.
-    user_stack_map: Option<ir::UserStackMap>,
+    /// Tracks user stack maps for safepoint instructions.
+    stack_maps: StackMapEmitter<Inst>,
 
     /// Only used during fuzz-testing. Otherwise, it is a zero-sized struct and
     /// optimized away at compiletime. See [cranelift_control].
@@ -58,16 +57,18 @@ pub struct EmitState {
     /// Controls the current state of the vector unit at the emission point.
     vstate: EmitVState,
 
+    /// Vector Fixed-Point Rounding Mode (vxrm).
+    vxrm: Option<u8>,
+
     frame_layout: FrameLayout,
+
+    post_call_debug_tag_offset: Option<CodeOffset>,
 }
 
 impl EmitState {
-    fn take_stack_map(&mut self) -> Option<ir::UserStackMap> {
-        self.user_stack_map.take()
-    }
-
     fn clobber_vstate(&mut self) {
         self.vstate = EmitVState::Unknown;
+        self.vxrm = None;
     }
 }
 
@@ -77,15 +78,17 @@ impl MachInstEmitState<Inst> for EmitState {
         ctrl_plane: ControlPlane,
     ) -> Self {
         EmitState {
-            user_stack_map: None,
+            stack_maps: StackMapEmitter::default(),
             ctrl_plane,
             vstate: EmitVState::Unknown,
+            vxrm: None,
             frame_layout: abi.frame_layout().clone(),
+            post_call_debug_tag_offset: None,
         }
     }
 
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>) {
-        self.user_stack_map = user_stack_map;
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<Inst> {
+        &mut self.stack_maps
     }
 
     fn ctrl_plane_mut(&mut self) -> &mut ControlPlane {
@@ -103,6 +106,10 @@ impl MachInstEmitState<Inst> for EmitState {
 
     fn frame_layout(&self) -> &FrameLayout {
         &self.frame_layout
+    }
+
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset> {
+        &mut self.post_call_debug_tag_offset
     }
 }
 
@@ -199,7 +206,8 @@ impl Inst {
             | Inst::Popcnt { .. }
             | Inst::Cltz { .. }
             | Inst::Brev8 { .. }
-            | Inst::StackProbeLoop { .. } => None,
+            | Inst::StackProbeLoop { .. }
+            | Inst::StackLimitJump { .. } => None,
 
             // VecSetState does not expect any vstate, rather it updates it.
             Inst::VecSetState { .. } => None,
@@ -222,13 +230,27 @@ impl Inst {
             Inst::EmitIsland { .. } => None,
         }
     }
+
+    pub fn expected_vxrm(&self) -> Option<u8> {
+        match self {
+            Inst::VecAluRRR {
+                op: VecAluOpRRR::VsmulVV | VecAluOpRRR::VsmulVX,
+                ..
+            }
+            | Inst::VecAluRRImm5 {
+                op: VecAluOpRRImm5::VssrlVI,
+                ..
+            } => Some(0),
+            _ => None,
+        }
+    }
 }
 
 impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
+    fn emit(&self, sink: &mut MachBuffers<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
         // Check if we need to update the vector state before emitting this instruction
         if let Some(expected) = self.expected_vstate() {
             if state.vstate != EmitVState::Known(*expected) {
@@ -238,6 +260,20 @@ impl MachInstEmit for Inst {
                     vstate: *expected,
                 }
                 .emit(sink, emit_info, state);
+            }
+        }
+
+        // Check if we need to update vxrm before emitting this instruction
+        if let Some(expected) = self.expected_vxrm() {
+            if state.vxrm != Some(expected) {
+                Inst::CsrImm {
+                    op: CsrImmOP::CsrRWI,
+                    rd: writable_zero_reg(),
+                    csr: CSR::Vxrm,
+                    imm: UImm5::maybe_from_u8(expected).unwrap(),
+                }
+                .emit(sink, emit_info, state);
+                state.vxrm = Some(expected);
             }
         }
 
@@ -855,7 +891,7 @@ impl Inst {
 
     fn emit_uncompressed(
         &self,
-        sink: &mut MachBuffer<Inst>,
+        sink: &mut MachBuffers<Inst>,
         emit_info: &EmitInfo,
         state: &mut EmitState,
         start_off: &mut u32,
@@ -1039,9 +1075,9 @@ impl Inst {
                 let base = from.get_base_register();
                 let offset = from.get_offset_with_state(state);
                 let offset_imm12 = Imm12::maybe_from_i64(offset);
-                let label = from.get_label_with_sink(sink);
+                let target = from.pc_rel_target();
 
-                let (addr, imm12) = match (base, offset_imm12, label) {
+                let (addr, imm12) = match (base, offset_imm12, target) {
                     // When loading from a Reg+Offset, if the offset fits into an imm12 we can directly encode it.
                     (Some(base), Some(imm12), None) => (base, imm12),
 
@@ -1059,11 +1095,11 @@ impl Inst {
 
                     // If the AMode contains a label we can emit an internal relocation that gets
                     // resolved with the correct address later.
-                    (None, Some(imm), Some(label)) => {
+                    (None, Some(imm), Some(target)) => {
                         debug_assert_eq!(imm.as_i16(), 0);
 
                         // Get the current PC.
-                        sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::PCRelHi20);
+                        target.use_hi20(sink);
                         Inst::Auipc {
                             rd,
                             imm: Imm20::ZERO,
@@ -1071,7 +1107,7 @@ impl Inst {
                         .emit_uncompressed(sink, emit_info, state, start_off);
 
                         // Emit a relocation for the load. This patches the offset into the instruction.
-                        sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::PCRelLo12I);
+                        target.use_lo12(sink);
 
                         // Imm12 here is meaningless since it's going to get replaced.
                         (rd.to_reg(), Imm12::ZERO)
@@ -1217,9 +1253,9 @@ impl Inst {
                     .into_iter()
                     .for_each(|i| i.emit_uncompressed(sink, emit_info, state, start_off));
 
-                if let Some(s) = state.take_stack_map() {
+                if let Some(s) = state.stack_maps.take(sink) {
                     let offset = sink.cur_offset();
-                    sink.push_user_stack_map(state, offset, s);
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
@@ -1230,6 +1266,7 @@ impl Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 let callee_pop_size = i32::try_from(info.callee_pop_size).unwrap();
                 if callee_pop_size > 0 {
@@ -1239,7 +1276,8 @@ impl Inst {
                 }
 
                 if info.patchable {
-                    sink.add_patchable_call_site(sink.cur_offset() - start);
+                    let call_len = sink.cur_offset() - start;
+                    sink.add_patchable_call_site(call_len);
                 } else {
                     // Load any stack-carried return values.
                     info.emit_retval_loads::<Riscv64MachineDeps, _, _>(
@@ -1268,9 +1306,9 @@ impl Inst {
                 }
                 .emit(sink, emit_info, state);
 
-                if let Some(s) = state.take_stack_map() {
+                if let Some(s) = state.stack_maps.take(sink) {
                     let offset = sink.cur_offset();
-                    sink.push_user_stack_map(state, offset, s);
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
@@ -1281,6 +1319,7 @@ impl Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 let callee_pop_size = i32::try_from(info.callee_pop_size).unwrap();
                 if callee_pop_size > 0 {
@@ -1483,7 +1522,8 @@ impl Inst {
                 }
                 .emit(sink, emit_info, state);
 
-                sink.use_label_at_offset(sink.cur_offset(), default_target, LabelUse::PCRel32);
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, default_target, LabelUse::PCRel32);
                 Inst::construct_auipc_and_jalr(None, tmp2, 0)
                     .iter()
                     .for_each(|i| i.emit_uncompressed(sink, emit_info, state, start_off));
@@ -1538,7 +1578,8 @@ impl Inst {
 
                 // Emit the jumps back to back
                 for target in targets.iter() {
-                    sink.use_label_at_offset(sink.cur_offset(), *target, LabelUse::PCRel32);
+                    let use_offset = sink.cur_offset();
+                    sink.use_label_at_offset(use_offset, *target, LabelUse::PCRel32);
 
                     Inst::construct_auipc_and_jalr(None, tmp2, 0)
                         .iter()
@@ -1621,18 +1662,11 @@ impl Inst {
                             .into_iter()
                             .for_each(|inst| inst.emit(sink, emit_info, state));
                     }
-                    (AMode::Const(addr), None, _) => {
-                        // Get an address label for the constant and recurse.
-                        let label = sink.get_label_for_constant(addr);
-                        Inst::LoadAddr {
-                            rd,
-                            mem: AMode::Label(label),
-                        }
-                        .emit(sink, emit_info, state);
-                    }
-                    (AMode::Label(label), None, _) => {
+                    (AMode::Const(_) | AMode::Label(_), None, _) => {
+                        let target = mem.pc_rel_target().unwrap();
+
                         // Get the current PC.
-                        sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::PCRelHi20);
+                        target.use_hi20(sink);
                         let inst = Inst::Auipc {
                             rd,
                             imm: Imm20::ZERO,
@@ -1641,7 +1675,7 @@ impl Inst {
 
                         // Emit an add to the address with a relocation.
                         // This later gets patched up with the correct offset.
-                        sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::PCRelLo12I);
+                        target.use_lo12(sink);
                         Inst::AluRRImm12 {
                             alu_op: AluOPRRI::Addi,
                             rd,
@@ -2183,6 +2217,29 @@ impl Inst {
                 .emit_uncompressed(sink, emit_info, state, start_off);
             }
 
+            &Inst::StackLimitJump { limit, ref handler } => {
+                // Generate the following code:
+                //         bgeu  sp, limit, .ok    ;; no overflow
+                //         auipc t6, handler       ;; tail call
+                //         jalr  x0, t6
+                // .ok:
+                let ok = sink.get_label();
+                Inst::CondBr {
+                    taken: CondBrTarget::Label(ok),
+                    not_taken: CondBrTarget::Fallthrough,
+                    kind: IntegerCompare {
+                        kind: IntCC::UnsignedGreaterThanOrEqual,
+                        rs1: stack_reg(),
+                        rs2: limit,
+                    },
+                }
+                .emit(sink, emit_info, state);
+                sink.add_reloc(Reloc::RiscvCallPlt, &**handler, 0);
+                Inst::construct_auipc_and_jalr(None, writable_spilltmp_reg(), 0)
+                    .into_iter()
+                    .for_each(|i| i.emit_uncompressed(sink, emit_info, state, start_off));
+                sink.bind_label(ok, &mut state.ctrl_plane);
+            }
             &Inst::TrapIf { cmp, trap_code } => {
                 let label_end = sink.get_label();
 
@@ -2547,52 +2604,54 @@ impl Inst {
                 probe_count,
                 tmp: guard_size_tmp,
             } => {
-                let step = writable_spilltmp_reg();
-                Inst::load_constant_u64(step, (guard_size as u64) * (probe_count as u64))
-                    .iter()
-                    .for_each(|i| i.emit(sink, emit_info, state));
                 Inst::load_constant_u64(guard_size_tmp, guard_size as u64)
                     .iter()
                     .for_each(|i| i.emit(sink, emit_info, state));
 
-                let loop_start = sink.get_label();
-                let label_done = sink.get_label();
-                sink.bind_label(loop_start, &mut state.ctrl_plane);
-                Inst::CondBr {
-                    taken: CondBrTarget::Label(label_done),
-                    not_taken: CondBrTarget::Fallthrough,
-                    kind: IntegerCompare {
-                        kind: IntCC::UnsignedLessThanOrEqual,
-                        rs1: step.to_reg(),
-                        rs2: guard_size_tmp.to_reg(),
-                    },
-                }
-                .emit(sink, emit_info, state);
-                // compute address.
+                let end = writable_spilltmp_reg();
+                Inst::load_constant_u64(end, (guard_size as u64) * (probe_count as u64))
+                    .iter()
+                    .for_each(|i| i.emit(sink, emit_info, state));
                 Inst::AluRRR {
                     alu_op: AluOPRRR::Sub,
-                    rd: writable_spilltmp_reg2(),
+                    rd: end,
                     rs1: stack_reg(),
-                    rs2: step.to_reg(),
+                    rs2: end.to_reg(),
                 }
                 .emit(sink, emit_info, state);
+
+                let addr = writable_spilltmp_reg2();
+                Inst::gen_move(addr, stack_reg(), I64).emit(sink, emit_info, state);
+
+                let loop_start = sink.get_label();
+                sink.bind_label(loop_start, &mut state.ctrl_plane);
+
+                Inst::AluRRR {
+                    alu_op: AluOPRRR::Sub,
+                    rd: addr,
+                    rs1: addr.to_reg(),
+                    rs2: guard_size_tmp.to_reg(),
+                }
+                .emit(sink, emit_info, state);
+
                 Inst::Store {
-                    to: AMode::RegOffset(spilltmp_reg2(), 0),
+                    to: AMode::RegOffset(addr.to_reg(), 0),
                     op: StoreOP::Sb,
                     flags: MemFlagsData::new(),
                     src: zero_reg(),
                 }
                 .emit(sink, emit_info, state);
-                // reset step.
-                Inst::AluRRR {
-                    alu_op: AluOPRRR::Sub,
-                    rd: step,
-                    rs1: step.to_reg(),
-                    rs2: guard_size_tmp.to_reg(),
+
+                Inst::CondBr {
+                    taken: CondBrTarget::Label(loop_start),
+                    not_taken: CondBrTarget::Fallthrough,
+                    kind: IntegerCompare {
+                        kind: IntCC::NotEqual,
+                        rs1: addr.to_reg(),
+                        rs2: end.to_reg(),
+                    },
                 }
                 .emit(sink, emit_info, state);
-                Inst::gen_jump(loop_start).emit(sink, emit_info, state);
-                sink.bind_label(label_done, &mut state.ctrl_plane);
             }
             &Inst::VecAluRRRImm5 {
                 op,
@@ -2781,7 +2840,7 @@ impl Inst {
 }
 
 fn emit_return_call_common_sequence<T>(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,
@@ -2795,7 +2854,12 @@ fn emit_return_call_common_sequence<T>(
     let mut buffer = MachBuffer::new();
     let mut fake_emit_state = state.clone();
 
-    return_call_emit_impl(&mut buffer, emit_info, &mut fake_emit_state, info);
+    return_call_emit_impl(
+        &mut MachBuffers::text_only(&mut buffer),
+        emit_info,
+        &mut fake_emit_state,
+        info,
+    );
 
     // Finalize the buffer and get the number of bytes emitted.
     let buffer = buffer.finish(&Default::default(), &mut Default::default());
@@ -2815,7 +2879,7 @@ fn emit_return_call_common_sequence<T>(
 
 /// This should not be called directly, Instead prefer to call [emit_return_call_common_sequence].
 fn return_call_emit_impl<T>(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,

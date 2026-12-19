@@ -15,6 +15,10 @@ impl StoreOpaque {
         false
     }
 
+    pub(crate) fn require_gc_store(&self) -> Result<&GcStore> {
+        bail!("GC is disabled")
+    }
+
     pub(crate) fn require_gc_store_mut(&mut self) -> Result<&mut GcStore> {
         bail!("GC is disabled")
     }
@@ -26,4 +30,12 @@ impl StoreOpaque {
 
     #[inline]
     pub(crate) fn exit_gc_lifo_scope(&mut self, _scope: usize) {}
+
+    #[inline]
+    pub(crate) fn reserve_gc_lifo_roots(
+        &mut self,
+        _additional: usize,
+    ) -> Result<(), crate::OutOfMemory> {
+        Ok(())
+    }
 }

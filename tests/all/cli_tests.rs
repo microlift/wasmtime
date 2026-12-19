@@ -176,6 +176,200 @@ fn assert_trap_code(status: &ExitStatus) {
     assert_eq!(code, 3);
 }
 
+#[cfg(feature = "wast")]
+#[test]
+fn wast_reports_unexpected_trap() -> Result<()> {
+    let script = "tests/all/cli_tests/unexpected_trap.wast";
+    let output = wasmtime(&["wast", script])?.output()?;
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("failed directive on {script}:4")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("wasm `unreachable` instruction executed"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// Whether this build of Wasmtime can replay, as the tests of `-R` and
+/// `wasmtime replay` require.
+pub fn replay_supported() -> bool {
+    let mut config = wasmtime::Config::new();
+    config.rr(Some(wasmtime::RrConfig::Replaying));
+    wasmtime::Engine::new(&config).is_ok()
+}
+
+/// Runs `wasmtime run -R path=...` with `args` (options, then the program and
+/// its arguments), then `wasmtime replay` on the trace, checking that replay
+/// succeeds and reproduces the program's output. The program is recorded
+/// twice: to a trace replayed with the program given as `--wasm-binary`, and to a
+/// trace bundle replayed on its own. Returns the recorded run's output.
+pub fn record_and_replay(args: &[&str]) -> Result<Output> {
+    Ok(record_and_replay_details(args)?.recorded)
+}
+
+/// What `record_and_replay_details` returns.
+pub struct RecordAndReplay {
+    /// The recorded run's output.
+    pub recorded: Output,
+    /// The program's WASI exit status, as replay reported it.
+    pub replayed_exit: Option<i32>,
+    /// The size of the trace.
+    pub trace_size: u64,
+}
+
+/// Like `record_and_replay`, with more details.
+pub fn record_and_replay_details(args: &[&str]) -> Result<RecordAndReplay> {
+    let dir = TempDir::new()?;
+    let program = *args
+        .iter()
+        .find(|a| a.ends_with(".wat") || a.ends_with(".wasm"))
+        .unwrap();
+    let mut result = None;
+    for bundle in [false, true] {
+        let trace = dir.path().join(if bundle { "bundle" } else { "trace" });
+        let mut record = format!("-Rpath={}", trace.display());
+        if bundle {
+            record.push_str(",bundle");
+        }
+        let mut run = vec!["run", record.as_str()];
+        run.extend_from_slice(args);
+        let recorded = wasmtime(&run)?.output()?;
+        let mut replay = vec!["replay", trace.to_str().unwrap()];
+        if !bundle {
+            // Components are translated with the same features as when
+            // recording.
+            replay.extend(args.iter().filter(|a| a.starts_with("-W")));
+            replay.extend(["--wasm-binary", program]);
+        }
+        let replayed = wasmtime(&replay)?.output()?;
+        let (replayed_stderr, recorded_stderr) = (
+            String::from_utf8_lossy(&replayed.stderr),
+            String::from_utf8_lossy(&recorded.stderr),
+        );
+        assert!(
+            replayed.status.success(),
+            "replay failed even though it should succeed regardless of how the \
+             program exited: {replayed_stderr}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&replayed.stdout),
+            String::from_utf8_lossy(&recorded.stdout)
+        );
+        // Replay reports a WASI exit after the program's output on stderr.
+        let (replayed_stderr, replayed_exit) = match replayed_stderr
+            .strip_suffix(" ]\n")
+            .and_then(|s| s.rsplit_once("[ replayed guest WASI exit code: "))
+        {
+            Some((stderr, code)) => (stderr, Some(code.parse::<i32>()?)),
+            None => (&*replayed_stderr, None),
+        };
+        if let Some(code) = replayed_exit {
+            assert_eq!(Some(code), recorded.status.code());
+        }
+        // The CLI's own diagnostics, such as the error with which the
+        // program failed, follow the program's output and are not replayed.
+        assert!(
+            recorded_stderr.starts_with(replayed_stderr),
+            "replayed: {replayed_stderr}\nrecorded: {recorded_stderr}"
+        );
+        if !bundle {
+            result = Some(RecordAndReplay {
+                recorded,
+                replayed_exit,
+                trace_size: std::fs::metadata(&trace)?.len(),
+            });
+        }
+    }
+    Ok(result.unwrap())
+}
+
+#[test]
+fn record_and_replay_wasi_output_and_exit() -> Result<()> {
+    if !replay_supported() {
+        return Ok(());
+    }
+    let r = record_and_replay_details(&["tests/all/cli_tests/hello_wasi_snapshot1.wat"])?;
+    assert_eq!(r.recorded.stdout, b"Hello, world!\n");
+    assert!(r.recorded.status.success());
+    assert_eq!(r.replayed_exit, None);
+    // WASIp1 records only the memory it writes, not all of memory, and
+    // traces refer to modules only by checksum.
+    assert!(r.trace_size < 1024, "{}", r.trace_size);
+
+    let r = record_and_replay_details(&["tests/all/cli_tests/exit2_wasi_snapshot1.wat"])?;
+    assert_eq!(r.recorded.status.code(), Some(2));
+    assert_eq!(r.replayed_exit, Some(2));
+
+    // A trap is not a WASI exit, so replay reports no exit status.
+    let r = record_and_replay_details(&["tests/all/cli_tests/unreachable.wat"])?;
+    assert_trap_code(&r.recorded.status);
+    assert_eq!(r.replayed_exit, None);
+    Ok(())
+}
+
+#[test]
+fn replay_requires_the_recorded_modules() -> Result<()> {
+    if !replay_supported() {
+        return Ok(());
+    }
+    let dir = TempDir::new()?;
+    let trace = dir.path().join("trace");
+    let wat = "tests/all/cli_tests/hello_wasi_snapshot1.wat";
+    let record = format!("-Rpath={}", trace.display());
+    assert!(wasmtime(&["run", &record, wat])?.output()?.status.success());
+    let trace = trace.to_str().unwrap();
+    for replay in [
+        &["replay", trace][..],
+        &[
+            "replay",
+            trace,
+            "--wasm-binary",
+            "tests/all/cli_tests/unreachable.wat",
+        ],
+    ] {
+        let output = wasmtime(replay)?.output()?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("were not provided"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn record_with_timeout_and_fuel() -> Result<()> {
+    if !replay_supported() {
+        return Ok(());
+    }
+    let dir = TempDir::new()?;
+    let trace = dir.path().join("trace");
+    let record = format!("-Rpath={}", trace.display());
+    let wat = "tests/all/cli_tests/hello_wasi_snapshot1.wat";
+    let output = wasmtime(&["run", &record, "-Wtimeout=60s", "-Wfuel=100000000", wat])?.output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The recording replays without them.
+    let output = wasmtime(&["replay", trace.to_str().unwrap(), "--wasm-binary", wat])?.output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Hello, world!\n");
+
+    let output = wasmtime(&["run", &record, "--profile=perfmap", wat])?.output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("-R"));
+    Ok(())
+}
+
 // Run a simple WASI hello world, snapshot0 edition.
 #[test]
 fn hello_wasi_snapshot0() -> Result<()> {
@@ -400,6 +594,31 @@ fn run_cwasm() -> Result<()> {
     assert_eq!(stdout, "");
     let stdout = run_wasmtime(&["run", "--allow-precompiled", cwasm.to_str().unwrap()])?;
     assert_eq!(stdout, "");
+    Ok(())
+}
+
+// Function names from the name section are untrusted input. A name containing
+// a path separator used to make `--emit-clif` panic (or write outside the
+// requested directory) instead of creating the dump next to the others.
+#[test]
+fn emit_clif_sanitizes_function_names() -> Result<()> {
+    let td = TempDir::new()?;
+    let wasm = td.path().join("slash.wasm");
+    std::fs::write(
+        &wasm,
+        wat::parse_str(r#"(module (func $"a/b" (export "f") (result i32) i32.const 1))"#)?,
+    )?;
+    let clif = td.path().join("clif");
+    let cwasm = td.path().join("foo.cwasm");
+    run_wasmtime(&[
+        "compile",
+        "--emit-clif",
+        clif.to_str().unwrap(),
+        "-o",
+        cwasm.to_str().unwrap(),
+        wasm.to_str().unwrap(),
+    ])?;
+    assert!(clif.join("wasm[0]--function[0]--a-b.clif").is_file());
     Ok(())
 }
 
@@ -1115,6 +1334,20 @@ mod test_programs {
     }
 
     #[test]
+    fn p1_cli_hello_stdout() -> Result<()> {
+        let output = run_wasmtime(&["run", P1_CLI_HELLO_STDOUT])?;
+        assert_eq!(output, "hello, world\n");
+        Ok(())
+    }
+
+    #[test]
+    fn p2adapted_cli_hello_stdout() -> Result<()> {
+        let output = run_wasmtime(&["run", P2ADAPTED_CLI_HELLO_STDOUT_COMPONENT])?;
+        assert_eq!(output, "hello, world\n");
+        Ok(())
+    }
+
+    #[test]
     fn p2_cli_args() -> Result<()> {
         run_wasmtime(&[
             "run",
@@ -1137,6 +1370,31 @@ mod test_programs {
             "-Scwd=/sandbox",
             P2_CLI_INITIAL_CWD_COMPONENT,
         ])?;
+        Ok(())
+    }
+
+    #[test]
+    fn p2adapted_cli_stdin_empty() -> Result<()> {
+        let mut child = get_wasmtime_command()?
+            .args(&[
+                "run",
+                "-Wcomponent-model",
+                P2ADAPTED_CLI_STDIN_EMPTY_COMPONENT,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"not to be read")
+            .unwrap();
+        let output = child.wait_with_output()?;
+        println!("stdout: {}", String::from_utf8_lossy(&output.stdout));
+        println!("stderr: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success());
         Ok(())
     }
 
@@ -1472,7 +1730,6 @@ mod test_programs {
             Ok(())
         }
 
-        run(&["run", "-Spreview2=y", P2_CLI_STDIO_WRITE_FLUSHES])?;
         run(&[
             "run",
             "-Wcomponent-model",
@@ -1516,7 +1773,6 @@ mod test_programs {
 
     #[test]
     fn p2_cli_sleep() -> Result<()> {
-        run_wasmtime(&["run", P2_CLI_SLEEP])?;
         run_wasmtime(&["run", P2_CLI_SLEEP_COMPONENT])?;
         Ok(())
     }
@@ -1529,12 +1785,42 @@ mod test_programs {
             // Tests pass when we wait till the Wasm has (likely) gone to sleep.
             "-Wtimeout=250ms",
         ] {
-            let e = run_wasmtime(&["run", timeout, P2_CLI_SLEEP_FOREVER]).unwrap_err();
+            let e = run_wasmtime(&["run", timeout, P2_CLI_SLEEP_FOREVER_COMPONENT]).unwrap_err();
             let e = e.to_string();
             println!("Got error: {e}");
             assert!(e.contains("interrupt"));
+        }
 
-            let e = run_wasmtime(&["run", timeout, P2_CLI_SLEEP_FOREVER_COMPONENT]).unwrap_err();
+        Ok(())
+    }
+
+    #[test]
+    fn p1_cli_sleep_forever() -> Result<()> {
+        for timeout in [
+            // Tests still pass when we race with going to sleep.
+            "-Wtimeout=1ns",
+            // Tests pass when we wait till the Wasm has (likely) gone to sleep.
+            "-Wtimeout=250ms",
+        ] {
+            let e = run_wasmtime(&["run", timeout, P1_CLI_SLEEP_FOREVER]).unwrap_err();
+            let e = e.to_string();
+            println!("Got error: {e}");
+            assert!(e.contains("interrupt"));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn p2adapted_cli_sleep_forever() -> Result<()> {
+        for timeout in [
+            // Tests still pass when we race with going to sleep.
+            "-Wtimeout=1ns",
+            // Tests pass when we wait till the Wasm has (likely) gone to sleep.
+            "-Wtimeout=250ms",
+        ] {
+            let e =
+                run_wasmtime(&["run", timeout, P2ADAPTED_CLI_SLEEP_FOREVER_COMPONENT]).unwrap_err();
             let e = e.to_string();
             println!("Got error: {e}");
             assert!(e.contains("interrupt"));
@@ -2093,17 +2379,38 @@ mod test_programs {
 
     #[test]
     fn p2_cli_large_env() -> Result<()> {
-        for wasm in [P2_CLI_LARGE_ENV, P2_CLI_LARGE_ENV_COMPONENT] {
-            println!("run {wasm:?}");
-            let mut cmd = super::wasmtime(&["run", "-Sinherit-env", wasm])?;
-
-            for i in 0..512 {
-                let var = format!("KEY{i}");
-                let val = (0..1024).map(|_| 'x').collect::<String>();
-                cmd.env(&var, &val);
-            }
-            super::run_cmd(&mut cmd)?;
+        let mut cmd = super::wasmtime(&["run", "-Sinherit-env", P2_CLI_LARGE_ENV_COMPONENT])?;
+        for i in 0..512 {
+            let var = format!("KEY{i}");
+            let val = (0..1024).map(|_| 'x').collect::<String>();
+            cmd.env(&var, &val);
         }
+        super::run_cmd(&mut cmd)?;
+        Ok(())
+    }
+
+    #[test]
+    fn p1_cli_large_env() -> Result<()> {
+        let mut cmd = super::wasmtime(&["run", "-Sinherit-env", P1_CLI_LARGE_ENV])?;
+        for i in 0..512 {
+            let var = format!("KEY{i}");
+            let val = (0..1024).map(|_| 'x').collect::<String>();
+            cmd.env(&var, &val);
+        }
+        super::run_cmd(&mut cmd)?;
+        Ok(())
+    }
+
+    #[test]
+    fn p2adapted_cli_large_env() -> Result<()> {
+        let mut cmd =
+            super::wasmtime(&["run", "-Sinherit-env", P2ADAPTED_CLI_LARGE_ENV_COMPONENT])?;
+        for i in 0..512 {
+            let var = format!("KEY{i}");
+            let val = (0..1024).map(|_| 'x').collect::<String>();
+            cmd.env(&var, &val);
+        }
+        super::run_cmd(&mut cmd)?;
         Ok(())
     }
 
@@ -2437,7 +2744,8 @@ start a print 1234
             cmd.arg("-Scli");
         })?;
         test_rfc_9112_sec_3_2(&server).await?;
-        server.finish()?;
+        let (_, stderr) = server.finish()?;
+        assert!(!stderr.contains("worker failed"), "{stderr}");
         Ok(())
     }
 
@@ -2449,7 +2757,8 @@ start a print 1234
             cmd.arg("-Sp3,cli");
         })?;
         test_rfc_9112_sec_3_2(&server).await?;
-        server.finish()?;
+        let (_, stderr) = server.finish()?;
+        assert!(!stderr.contains("worker failed"), "{stderr}");
         Ok(())
     }
 
@@ -2601,9 +2910,7 @@ start a print 1234
 
     #[test]
     fn p2_cli_argv0() -> Result<()> {
-        run_wasmtime(&["run", "--argv0=a", P2_CLI_ARGV0, "a"])?;
         run_wasmtime(&["run", "--argv0=b", P2_CLI_ARGV0_COMPONENT, "b"])?;
-        run_wasmtime(&["run", "--argv0=foo.wasm", P2_CLI_ARGV0, "foo.wasm"])?;
         Ok(())
     }
 
@@ -2669,6 +2976,18 @@ start a print 1234
             "-Skeyvalue",
             "-Skeyvalue-in-memory-data=atomics_key=5",
             KEYVALUE_MAIN_COMPONENT,
+        ])?;
+        Ok(())
+    }
+
+    #[test]
+    fn p2adapted_cli_multiple_preopens() -> Result<()> {
+        run_wasmtime(&[
+            "run",
+            "--dir=/::/a",
+            "--dir=/::/b",
+            "--dir=/::/c",
+            P2ADAPTED_CLI_MULTIPLE_PREOPENS_COMPONENT,
         ])?;
         Ok(())
     }
@@ -2757,6 +3076,27 @@ start a print 1234
     }
 
     #[test]
+    fn record_and_replay_components() -> Result<()> {
+        use super::{record_and_replay, replay_supported};
+        if !replay_supported() {
+            return Ok(());
+        }
+        let output = record_and_replay(&["-Wcomponent-model", P2_CLI_HELLO_STDOUT_COMPONENT])?;
+        assert_eq!(output.stdout, b"hello, world\n");
+        let output = record_and_replay(&[P2ADAPTED_CLI_MUCH_STDOUT_COMPONENT, "abc", "100"])?;
+        assert_eq!(output.stdout, "abc".repeat(100).as_bytes());
+        if cfg!(feature = "component-model-async") {
+            let output = record_and_replay(&[
+                "-Wcomponent-model-async",
+                "-Sp3",
+                P3_CLI_HELLO_STDOUT_COMPONENT,
+            ])?;
+            assert_eq!(output.stdout, b"hello, world\n");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn p3_cli_hello_stdout() -> Result<()> {
         let output = run_wasmtime(&[
             "run",
@@ -2795,30 +3135,13 @@ start a print 1234
             "run",
             "-Wcomponent-model-async",
             "-Sp3",
-            P3_CLI_HELLO_STDOUT_POST_RETURN_COMPONENT,
-        ]);
-        if cfg!(feature = "component-model-async") {
-            let output = output?;
-            assert_eq!(output, "hello, world\n");
-        } else {
-            assert!(output.is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn p3_cli_hello_stdout_post_return_invoke() -> Result<()> {
-        let output = run_wasmtime(&[
-            "run",
-            "-Wcomponent-model-async",
-            "-Sp3",
             "--invoke",
-            "run()",
+            "local:local/run.run()",
             P3_CLI_HELLO_STDOUT_POST_RETURN_COMPONENT,
         ]);
         if cfg!(feature = "component-model-async") {
             let output = output?;
-            assert_eq!(output, "hello, world\nok\n");
+            assert_eq!(output, "hello, world\n()\n");
         } else {
             assert!(output.is_err());
         }
@@ -2826,17 +3149,17 @@ start a print 1234
     }
 
     #[test]
-    fn p2_random_limits() -> Result<()> {
-        println!("{P2_RANDOM_COMPONENT}");
+    fn p2adapted_random_limits() -> Result<()> {
+        println!("{P2ADAPTED_RANDOM_COMPONENT}");
 
-        // By default, p2_random.rs fits within the random limits - always
+        // By default, p2adapted_random.rs fits within the random limits - always
         // asks for 256 bytes.
-        let output = run_wasmtime(&["run", P2_RANDOM_COMPONENT])?;
+        let output = run_wasmtime(&["run", P2ADAPTED_RANDOM_COMPONENT])?;
         assert_eq!(output, "");
 
         // Lowering limit to 255 bytes should produce a trap in the first
         // call, which goes by way of the wasip1 adapter:
-        let output = run_wasmtime(&["run", "-Smax-random-size=255", P2_RANDOM_COMPONENT])
+        let output = run_wasmtime(&["run", "-Smax-random-size=255", P2ADAPTED_RANDOM_COMPONENT])
             .err()
             .ok_or_else(|| format_err!("execution with max-random-size=255 should trap"))?;
         let output = format!("{output:?}");
@@ -2858,7 +3181,7 @@ start a print 1234
             "-Smax-random-size=255",
             "--env",
             "TEST_P1_RANDOM_LEN=255",
-            P2_RANDOM_COMPONENT,
+            P2ADAPTED_RANDOM_COMPONENT,
         ])
         .err()
         .ok_or_else(|| format_err!("execution with max-random-size=255 should trap"))?;
@@ -2882,7 +3205,7 @@ start a print 1234
             "TEST_P1_RANDOM_LEN=255",
             "--env",
             "TEST_P2_RANDOM_LEN=255",
-            P2_RANDOM_COMPONENT,
+            P2ADAPTED_RANDOM_COMPONENT,
         ])
         .err()
         .ok_or_else(|| format_err!("execution with max-random-size=255 should trap"))?;
@@ -2904,6 +3227,62 @@ start a print 1234
             "-Smax-random-size=255",
             "--env",
             "TEST_P1_RANDOM_LEN=255",
+            "--env",
+            "TEST_P2_RANDOM_LEN=255",
+            "--env",
+            "TEST_P2_INSECURE_RANDOM_LEN=255",
+            P2ADAPTED_RANDOM_COMPONENT,
+        ])
+        .context("setting all calls to be equal to the limit should pass")?;
+        assert_eq!(output, "");
+
+        Ok(())
+    }
+
+    #[test]
+    fn p2_random_limits() -> Result<()> {
+        // By default, p2_random.rs fits within the random limits.
+        let output = run_wasmtime(&["run", P2_RANDOM_COMPONENT])?;
+        assert_eq!(output, "");
+
+        // The first call, to the random import, exceeds a 255 byte limit.
+        let output = run_wasmtime(&["run", "-Smax-random-size=255", P2_RANDOM_COMPONENT])
+            .err()
+            .ok_or_else(|| format_err!("execution with max-random-size=255 should trap"))?;
+        let output = format!("{output:?}");
+        assert!(
+            output.contains("random::random::get_random_bytes"),
+            "expected error stack frames to contain 'wasi::random::random::get_random_bytes'. Got:\n{output}"
+        );
+        assert!(
+            output.contains("requested len 256 exceeds limit 255"),
+            "expected error stack frames to contain 'requested len 256 exceeds limit 255'. Got:\n{output}"
+        );
+
+        // With the first call at the limit, the insecure random import traps.
+        let output = run_wasmtime(&[
+            "run",
+            "-Smax-random-size=255",
+            "--env",
+            "TEST_P2_RANDOM_LEN=255",
+            P2_RANDOM_COMPONENT,
+        ])
+        .err()
+        .ok_or_else(|| format_err!("execution with max-random-size=255 should trap"))?;
+        let output = format!("{output:?}");
+        assert!(
+            output.contains("random::insecure::get_insecure_random_bytes"),
+            "expected error stack frames to contain 'wasi::random::insecure::get_insecure_random_bytes'. Got:\n{output}"
+        );
+        assert!(
+            output.contains("requested len 256 exceeds limit 255"),
+            "expected error stack frames to contain 'requested len 256 exceeds limit 255'. Got:\n{output}"
+        );
+
+        // With all calls at the limit, the program succeeds.
+        let output = run_wasmtime(&[
+            "run",
+            "-Smax-random-size=255",
             "--env",
             "TEST_P2_RANDOM_LEN=255",
             "--env",
@@ -3031,7 +3410,7 @@ start a print 1234
         Ok(())
     }
 
-    fn run_much_stdout(component: &str, extra_flags: &[&str]) -> Result<()> {
+    fn run_much_stdout(wasm: &str, extra_flags: &[&str]) -> Result<()> {
         let total_write_size = 1 << 18;
         let expected = iter::repeat('a').take(total_write_size).collect::<String>();
 
@@ -3043,7 +3422,7 @@ start a print 1234
             let mut args = Vec::new();
             args.push("run");
             args.extend_from_slice(extra_flags);
-            args.push(component);
+            args.push(wasm);
             args.push(&string);
             args.push(&times);
             let output = run_wasmtime(&args)?;
@@ -3060,7 +3439,12 @@ start a print 1234
 
     #[test]
     fn p1_cli_much_stdout() -> Result<()> {
-        run_much_stdout(P1_CLI_MUCH_STDOUT_COMPONENT, &[])
+        run_much_stdout(P1_CLI_MUCH_STDOUT, &[])
+    }
+
+    #[test]
+    fn p2adapted_cli_much_stdout() -> Result<()> {
+        run_much_stdout(P2ADAPTED_CLI_MUCH_STDOUT_COMPONENT, &[])
     }
 
     #[test]
@@ -3206,6 +3590,65 @@ start a print 1234
             400
         );
         assert_eq!(h2_request_status("http://user@a.example/", &[]).await?, 400);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn record_serve_requests() -> Result<()> {
+        if !super::replay_supported() {
+            return Ok(());
+        }
+        let mut cases = vec![(P2_CLI_SERVE_HELLO_WORLD_COMPONENT, vec!["-Scli"])];
+        if cfg!(feature = "component-model-async") {
+            cases.push((
+                P3_CLI_SERVE_HELLO_WORLD_COMPONENT,
+                vec!["-Wcomponent-model-async", "-Sp3,cli"],
+            ));
+        }
+        for ((component, args), bundle) in cases
+            .into_iter()
+            .flat_map(|case| [(case.clone(), false), (case, true)])
+        {
+            let dir = tempfile::tempdir()?;
+            let trace = dir.path().join("trace");
+            let server = WasmtimeServe::new(component, |cmd| {
+                cmd.args(&args);
+                let bundle = if bundle { ",bundle" } else { "" };
+                cmd.arg(format!("-Rpath={}{bundle}", trace.display()));
+            })?;
+            for _ in 0..2 {
+                let response = server
+                    .send_request(
+                        hyper::Request::builder()
+                            .uri("http://localhost/")
+                            .body(String::new())
+                            .context("failed to make request")?,
+                    )
+                    .await?;
+                assert!(response.status().is_success());
+                assert_eq!(response.body(), "Hello, WASI!");
+            }
+            server.finish()?;
+
+            // Each request was handled by its own instance, recorded to its
+            // own trace or trace bundle, which replays.
+            for i in 0..2 {
+                let trace = format!("{}.{i}", trace.display());
+                let mut replay = get_wasmtime_command()?;
+                replay.args(["replay", &trace]);
+                if !bundle {
+                    replay.args(args.iter().filter(|a| a.starts_with("-W")));
+                    replay.args(["--wasm-binary", component]);
+                }
+                let output = replay.output()?;
+                assert!(
+                    output.status.success(),
+                    "{trace}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            assert!(!std::path::Path::new(&format!("{}.2", trace.display())).exists());
+        }
         Ok(())
     }
 
@@ -3557,6 +4000,54 @@ start a print 1234
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn serve_survives_accept_error() -> Result<()> {
+        use rustix::process::{Pid, Resource, Rlimit, getrlimit, prlimit};
+
+        // `prlimit` has to target the wasmtime process itself, not an emulator.
+        if wasmtime_test_util::cargo_test_runner().is_some() {
+            return Ok(());
+        }
+
+        let server = WasmtimeServe::new(P2_CLI_SERVE_HELLO_WORLD_COMPONENT, |cmd| {
+            cmd.arg("-Scli");
+        })?;
+        let pid = Pid::from_child(server.child.as_ref().unwrap());
+        let request = || {
+            hyper::Request::builder()
+                .uri("http://localhost/")
+                .body(String::new())
+                .context("failed to make request")
+        };
+
+        // With a soft fd limit of 0 the server's next `accept` fails with EMFILE.
+        let old = prlimit(
+            Some(pid),
+            Resource::Nofile,
+            Rlimit {
+                current: Some(0),
+                ..getrlimit(Resource::Nofile)
+            },
+        )?;
+        let (mut send, conn_task) = server.start_requests().await?;
+        let response = tokio::task::spawn(async move {
+            WasmtimeServe::send_request_with(&mut send, request()?).await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        prlimit(Some(pid), Resource::Nofile, old)?;
+
+        // The server retries the accept and answers the queued connection.
+        let resp = response.await??;
+        assert!(resp.status().is_success());
+        assert_eq!(resp.body(), "Hello, WASI!");
+        conn_task.await??;
+
+        let (_, stderr) = server.finish()?;
+        assert!(stderr.contains("failed to accept connection"), "{stderr}");
+        Ok(())
+    }
+
     async fn cli_serve_hello_world(
         component: &str,
         connection_count: usize,
@@ -3744,6 +4235,26 @@ start a print 1234
             "-Shostcall-fuel=1000",
             P1_CLI_HOSTCALL_FUEL,
         ])?;
+        Ok(())
+    }
+
+    #[test]
+    fn p2adapted_cli_hostcall_fuel() -> Result<()> {
+        // Unlike the p1 host, which returns ENOMEM, p2 traps when the
+        // adapter's large poll exhausts hostcall fuel.
+        let dir = tempfile::tempdir()?;
+        let err = run_wasmtime(&[
+            "run",
+            &format!("--dir={}::.", dir.path().to_str().unwrap()),
+            "-Shostcall-fuel=1000",
+            P2ADAPTED_CLI_HOSTCALL_FUEL_COMPONENT,
+        ])
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("fuel allocated for hostcalls has been exhausted"),
+            "bad error: {err:?}"
+        );
         Ok(())
     }
 

@@ -45,8 +45,6 @@ use crate::commands::run::RunCommand;
 use wasmtime_wasi_config::{WasiConfig, WasiConfigVariables};
 #[cfg(feature = "wasi-keyvalue")]
 use wasmtime_wasi_keyvalue::{WasiKeyValue, WasiKeyValueCtx, WasiKeyValueCtxBuilder};
-#[cfg(feature = "wasi-nn")]
-use wasmtime_wasi_nn::wit::WasiNnCtx;
 
 const DEFAULT_WASIP3_MAX_INSTANCE_REUSE_COUNT: usize = 128;
 const DEFAULT_WASIP2_MAX_INSTANCE_REUSE_COUNT: usize = 1;
@@ -59,9 +57,6 @@ struct Host {
     hooks: HttpHooks,
 
     limits: StoreLimits,
-
-    #[cfg(feature = "wasi-nn")]
-    nn: Option<WasiNnCtx>,
 
     #[cfg(feature = "wasi-config")]
     wasi_config: Option<WasiConfigVariables>,
@@ -247,10 +242,14 @@ impl ServeCommand {
         // we don't accidentally delay them to the first request.
 
         if self.run.common.wasi.nn == Some(true) {
-            #[cfg(not(feature = "wasi-nn"))]
-            {
-                bail!("Cannot enable wasi-nn when the binary is not compiled with this feature.");
-            }
+            bail!(
+                "\
+Support for wasmtime-wasi-nn has been removed from this CLI and \
+maintained in a separate https://github.com/bytecodealliance/wasmtime-wasi-nn \
+repository and for more information see \
+https://github.com/bytecodealliance/wasmtime/issues/14937\
+"
+            );
         }
 
         if self.run.common.wasi.threads == Some(true) {
@@ -298,7 +297,7 @@ impl ServeCommand {
         }
 
         #[cfg(feature = "gdbstub")]
-        let override_bytes = if let Some(addr) = self.run.gdbstub.as_deref() {
+        let override_bytes = if let Some(addr) = self.run.gdbstub.addr.as_deref() {
             if self.run.common.debug.debugger.is_some() {
                 bail!("-g/--gdb cannot be combined with -Ddebugger=");
             }
@@ -389,35 +388,10 @@ impl ServeCommand {
         // them and set breakpoints at the initial stop.
         debuggee_store.debug_register_component(&component)?;
 
-        let debug_engine = debug_run.new_engine()?;
-        let debug_main = debug_run.run.load_module(
-            &debug_engine,
-            debug_run.module_and_args[0].as_ref(),
-            debug_run.module_bytes.as_ref().map(|v| &v[..]),
-        )?;
-        let (mut debug_store, debug_linker) =
-            debug_run.new_store_and_linker(&debug_engine, &debug_main)?;
-        let debug_component = match debug_main {
-            RunTarget::Core(_) => {
-                bail!("Debugger component is a core module; only components are supported")
-            }
-            RunTarget::Component(c) => c,
-        };
-        let mut debug_linker = match debug_linker {
-            crate::commands::run::CliLinker::Core(_) => unreachable!(),
-            crate::commands::run::CliLinker::Component(l) => l,
-        };
-        debug_run.add_debugger_api(&mut debug_linker)?;
-
-        debug_run
-            .invoke_debugger(
-                &mut debug_store,
-                &debug_component,
-                &mut debug_linker,
-                debuggee_store,
-                move |store| Box::pin(self.serve_maybe_debug(linker, component, Some(store))),
-            )
-            .await
+        let debuggee = wasmtime_debugger::Debuggee::new(debuggee_store, move |store| {
+            Box::pin(self.serve_maybe_debug(linker, component, Some(store)))
+        });
+        debug_run.run_debugger(debuggee, None).await
     }
 
     fn new_store(&self, engine: &Engine, instance_id: Option<u64>) -> Result<Store<Host>> {
@@ -458,8 +432,6 @@ impl ServeCommand {
 
             limits: StoreLimits::default(),
 
-            #[cfg(feature = "wasi-nn")]
-            nn: None,
             #[cfg(feature = "wasi-config")]
             wasi_config: None,
             #[cfg(feature = "wasi-keyvalue")]
@@ -468,22 +440,6 @@ impl ServeCommand {
             guest_profiler: None,
             write_profile: None,
         };
-
-        if self.run.common.wasi.nn == Some(true) {
-            #[cfg(feature = "wasi-nn")]
-            {
-                let graphs = self
-                    .run
-                    .common
-                    .wasi
-                    .nn_graph
-                    .iter()
-                    .map(|g| (g.format.clone(), g.dir.clone()))
-                    .collect::<Vec<_>>();
-                let (backends, registry) = wasmtime_wasi_nn::preload(&graphs)?;
-                host.nn.replace(WasiNnCtx::new(backends, registry));
-            }
-        }
 
         if self.run.common.wasi.config == Some(true) {
             #[cfg(feature = "wasi-config")]
@@ -517,7 +473,9 @@ impl ServeCommand {
             }
         }
 
-        let mut store = Store::new(engine, host);
+        let mut store = self.run.new_store(engine, host)?;
+        self.run
+            .record_wasi_output(&mut store, |host| &mut host.ctx, true, true)?;
         self.run.configure_store(&mut store, |t| &mut t.limits)?;
         Ok(store)
     }
@@ -549,20 +507,6 @@ impl ServeCommand {
                 wasmtime_wasi::p3::clocks::add_to_linker(linker)?;
                 wasmtime_wasi::p3::random::add_to_linker(linker)?;
                 wasmtime_wasi::p3::cli::add_to_linker(linker)?;
-            }
-        }
-
-        if self.run.common.wasi.nn == Some(true) {
-            #[cfg(not(feature = "wasi-nn"))]
-            {
-                bail!("support for wasi-nn was disabled at compile time");
-            }
-            #[cfg(feature = "wasi-nn")]
-            {
-                wasmtime_wasi_nn::wit::add_to_linker(linker, |h: &mut Host| {
-                    let ctx = h.nn.as_mut().unwrap();
-                    wasmtime_wasi_nn::wit::WasiNnView::new(&mut h.table, ctx)
-                })?;
             }
         }
 
@@ -625,6 +569,12 @@ impl ServeCommand {
                 config.epoch_interruption(true);
             }
             None => {}
+        }
+
+        self.run.check_recording()?;
+        if self.run.recording() {
+            // Record one request per trace, unless asked otherwise.
+            self.max_instance_reuse_count.get_or_insert(1);
         }
 
         let engine = Engine::new(&config)?;
@@ -966,6 +916,8 @@ impl WorkerExpiration for HostWorkerExpiration {
 
 struct HostWorkerState {
     instance_id: u64,
+    /// Where to write the instance's trace, with `-R`.
+    record: Option<crate::rr::RecordTarget>,
     max_instance_reuse_count: usize,
     max_instance_concurrent_reuse_count: usize,
     request_timeout: Duration,
@@ -1004,10 +956,21 @@ impl WorkerState for HostWorkerState {
     }
 
     fn drop(&self, mut store: Store<Self::StoreData>, result: Result<(), wasmtime::Error>) {
-        if let Err(error) = result {
+        if let Err(error) = &result {
             eprintln!("worker failed: {error:?}");
             #[cfg(feature = "coredump")]
             write_serve_coredump(self, &mut store, &error);
+        }
+
+        if let Some(target) = &self.record {
+            match crate::rr::finish_recording(&mut store, target, None) {
+                Ok(()) => log::info!(
+                    "Recorded instance {} to {}",
+                    self.instance_id,
+                    std::path::Path::display(&target.path)
+                ),
+                Err(e) => eprintln!("failed to record instance {}: {e:?}", self.instance_id),
+            }
         }
 
         if let Some(write_profile) = store.data_mut().write_profile.take() {
@@ -1023,10 +986,10 @@ fn write_serve_coredump(state: &HostWorkerState, store: &mut Store<Host>, error:
     let Some(path) = &state.coredump else {
         return;
     };
-    if error.downcast_ref::<wasmtime::WasmCoreDump>().is_none() {
+    let Some(core_dump) = error.downcast_ref::<wasmtime::WasmCoreDump>() else {
         return;
-    }
-    match super::write_core_dump(store, error, &state.coredump_name, path) {
+    };
+    match super::write_core_dump(store, core_dump, &state.coredump_name, path) {
         Ok(()) => eprintln!("core dumped at {path}"),
         Err(coredump_err) => eprintln!("warning: coredump failed to generate: {coredump_err}"),
     }
@@ -1096,6 +1059,11 @@ impl HandlerState for HostHandlerState {
                 sleep: tokio::time::sleep(Duration::MAX),
             },
             state: HostWorkerState {
+                record: self.cmd.run.record_target().map(|mut target| {
+                    target.path =
+                        format!("{}.{instance_id}", std::path::Path::display(&target.path)).into();
+                    target
+                }),
                 max_instance_reuse_count: self.max_instance_reuse_count,
                 max_instance_concurrent_reuse_count: self.max_instance_concurrent_reuse_count,
                 instance_id,
@@ -1727,25 +1695,53 @@ enum SocketServer {
     Platform(PlatformListener),
 }
 
+/// How long to wait before accepting again after an error that isn't specific
+/// to one connection, such as running out of file descriptors.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
 impl SocketServer {
     async fn accept(&self) -> Result<ClientSocket> {
-        Ok(match self {
-            SocketServer::Tcp(listener) => {
-                let (stream, _) = listener.accept().await?;
-                // The Nagle algorithm can impose a significant latency penalty
-                // (e.g. 40ms on Linux) on guests which write small, intermittent
-                // response body chunks (e.g. SSE streams).  Here we disable that
-                // algorithm and rely on the guest to buffer if appropriate to avoid
-                // TCP fragmentation.
-                stream.set_nodelay(true)?;
-
-                ClientSocket::Tcp(stream)
+        loop {
+            let result = match self {
+                SocketServer::Tcp(listener) => listener.accept().await.map(|(stream, _)| {
+                    // The Nagle algorithm can impose a significant latency penalty
+                    // (e.g. 40ms on Linux) on guests which write small, intermittent
+                    // response body chunks (e.g. SSE streams).  Here we disable that
+                    // algorithm and rely on the guest to buffer if appropriate to avoid
+                    // TCP fragmentation.
+                    if let Err(e) = stream.set_nodelay(true) {
+                        log::debug!("failed to set TCP_NODELAY on accepted connection: {e}");
+                    }
+                    ClientSocket::Tcp(stream)
+                }),
+                SocketServer::Platform(listener) => listener
+                    .accept()
+                    .await
+                    .map(|(stream, _)| ClientSocket::Platform(stream)),
+            };
+            let e = match result {
+                Ok(socket) => return Ok(socket),
+                Err(e) => e,
+            };
+            match e.kind() {
+                // This connection failed before it was accepted, the next one may be fine.
+                io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionRefused => {
+                    log::debug!("accepted connection already failed: {e}");
+                }
+                // The socket isn't listening (e.g. a misconfigured inherited socket).
+                io::ErrorKind::InvalidInput => return Err(e.into()),
+                // Most likely out of file descriptors or memory, which finishing
+                // connections give back, so wait and try again.
+                _ => {
+                    eprintln!(
+                        "failed to accept connection, retrying in {ACCEPT_ERROR_BACKOFF:?}: {e}"
+                    );
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                }
             }
-            SocketServer::Platform(listener) => {
-                let (stream, _) = listener.accept().await?;
-                ClientSocket::Platform(stream)
-            }
-        })
+        }
     }
 }
 
@@ -1993,7 +1989,7 @@ mod not_unix {
     pub enum PlatformListener {}
 
     impl PlatformListener {
-        pub async fn accept(&self) -> Result<(PlatformStream, ())> {
+        pub async fn accept(&self) -> std::io::Result<(PlatformStream, ())> {
             match *self {}
         }
     }

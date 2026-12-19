@@ -280,8 +280,6 @@ impl Config {
         cfg.wasm.simd = Some(self.module_config.config.simd_enabled);
         cfg.wasm.tail_call = Some(self.module_config.config.tail_call_enabled);
         cfg.wasm.threads = Some(self.module_config.config.threads_enabled);
-        cfg.wasm.shared_everything_threads =
-            Some(self.module_config.config.shared_everything_threads_enabled);
         cfg.wasm.wide_arithmetic = Some(self.module_config.config.wide_arithmetic_enabled);
         cfg.wasm.branch_hinting = Some(self.wasmtime.branch_hinting);
         cfg.wasm.exceptions = Some(self.module_config.config.exceptions_enabled);
@@ -350,6 +348,13 @@ impl Config {
             if self.wasmtime.force_jump_veneers {
                 cfg.codegen.cranelift.push((
                     "wasmtime_linkopt_force_jump_veneer".to_string(),
+                    Some("true".to_string()),
+                ));
+            }
+
+            if self.wasmtime.separate_constant_pool {
+                cfg.codegen.cranelift.push((
+                    "separate_constant_pool".to_string(),
                     Some("true".to_string()),
                 ));
             }
@@ -537,6 +542,7 @@ pub struct WasmtimeConfig {
     /// The Wasmtime memory configuration to use.
     pub memory_config: MemoryConfig,
     force_jump_veneers: bool,
+    separate_constant_pool: bool,
     memory_init_cow: bool,
     memory_guaranteed_dense_image_size: u64,
     inlining: Option<Inlining>,

@@ -22,12 +22,12 @@ env_logger = { workspace = true }
 log = { workspace = true }
 mutatis = { workspace = true }
 rand = { workspace = true }
-rayon = "1.2.1"
 smallvec = { workspace = true }
 target-lexicon = { workspace = true }
 tempfile = "3.3.0"
 wasmparser = { workspace = true }
 wasmprinter = { workspace = true }
+wat = { workspace = true }
 wasmtime-wast = { workspace = true, features = ['component-model'] }
 wasmtime = { workspace = true, features = ['default', 'winch', 'gc-copying'] }
 wasmtime-core = { workspace = true, features = ['backtrace', 'serde'] }
@@ -35,7 +35,6 @@ wasm-encoder = { workspace = true }
 wasm-smith = { workspace = true, features = ['serde'] }
 wasm-mutate = { workspace = true }
 wasmi = { version = "1.0.8", default-features = false, features = ["std", "simd"] }
-futures = { workspace = true }
 wasmtime-test-util = { workspace = true, features = ['wast', 'wasmtime-wast', 'component-fuzz', 'component'] }
 serde_json = { workspace = true }
 serde = { workspace = true }
@@ -47,6 +46,7 @@ features = [
   'component-model',
   'component-model-async',
   'cranelift',
+  'debug',
   'gc',
   'gc-drc',
   'gc-null',
@@ -71,7 +71,8 @@ v8 = { workspace = true, optional = true }
 v8 = { workspace = true, optional = true }
 
 [dev-dependencies]
-wat = { workspace = true }
+# For the OOM tests of record/replay.
+wasmtime = { workspace = true, features = ["rr"] }
 rand = { workspace = true }
 wasmtime-environ = { workspace = true }
 cranelift-bforest = { workspace = true }

@@ -1,20 +1,16 @@
 use anyhow::Context;
 use std::io::{self, Read};
-use test_programs::p3::wasi::http::types::{Method, Scheme};
+use wasip3::http::types::{Method, Scheme};
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         // Make sure the final body is larger than 1024*1024, but we cannot allocate
         // so much memory directly in the wasm program, so we use the `repeat`
         // method to increase the body size.
         const LEN: usize = 1024;
         const REPEAT: usize = 1025;
         let mut buffer = [0; LEN];
-        let addr = test_programs::p3::wasi::cli::environment::get_environment()
+        let addr = wasip3::cli::environment::get_environment()
             .into_iter()
             .find_map(|(k, v)| k.eq("HTTP_SERVER").then_some(v))
             .unwrap();
@@ -39,8 +35,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
         let method = res.header("x-wasmtime-test-method").unwrap();
         assert_eq!(std::str::from_utf8(method).unwrap(), "POST");
         assert_eq!(res.body.len(), LEN * REPEAT);
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

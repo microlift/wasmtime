@@ -1,9 +1,3 @@
-use test_programs::p3::wasi as wasip3;
-
-struct Component;
-
-test_programs::p3::export!(Component);
-
 fn test_wasip3() {
     use wasip3::sockets::types::{
         ErrorCode, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, TcpSocket,
@@ -53,14 +47,11 @@ fn test_wasip2() {
     ));
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         test_wasip2();
         test_wasip3();
-        Ok(())
-    }
-}
-
-fn main() {
-    unreachable!();
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }

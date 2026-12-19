@@ -89,7 +89,7 @@ fn exception_escape_to_host(config: &mut Config) -> Result<()> {
     let result = func.call(&mut store, &[], &mut results[..]);
     assert!(result.is_err());
     assert!(result.unwrap_err().is::<ThrownException>());
-    let exn = store.take_pending_exception().unwrap();
+    let exn = store.take_pending_exception()?.unwrap();
     let exntag = exn.tag(&mut store)?;
     assert!(Tag::eq(&exntag, &tag, &store));
 
@@ -117,7 +117,7 @@ fn defined_exception_escape_to_host(config: &mut Config) -> Result<()> {
     let func = instance.get_func(&mut store, "throw").unwrap();
     let result = func.call(&mut store, &[], &mut []);
     assert!(result.unwrap_err().is::<ThrownException>());
-    let exn = store.take_pending_exception().unwrap();
+    let exn = store.take_pending_exception()?.unwrap();
     let exntag = exn.tag(&mut store)?;
     assert!(Tag::eq(&exntag, &tag, &store));
     assert_eq!(exn.field(&mut store, 0)?.unwrap_i64(), 84);
@@ -146,7 +146,7 @@ fn funcref_exception_payload_escape_to_host(config: &mut Config) -> Result<()> {
     let expected = Func::wrap(&mut store, || 126_i32);
     let result = func.call(&mut store, &[Val::FuncRef(Some(expected))], &mut []);
     assert!(result.unwrap_err().is::<ThrownException>());
-    let exn = store.take_pending_exception().unwrap();
+    let exn = store.take_pending_exception()?.unwrap();
     let payload = exn.field(&mut store, 0)?;
     let payload = payload.unwrap_funcref().unwrap();
     let payload = payload.typed::<(), i32>(&store)?;
@@ -180,20 +180,20 @@ fn thrown_externref_payload_survives_gc(config: &mut Config) -> Result<()> {
     {
         let mut scope = RootScope::new(&mut store);
         let payload = ExternRef::new(&mut scope, SetFlagOnDrop(dropped.clone()))?;
-        let result = func.call(&mut scope, &[Val::ExternRef(Some(payload))], &mut []);
+        let result = func.call(&mut scope, &[Val::ExternRef(Some(payload.into()))], &mut []);
         assert!(result.unwrap_err().is::<ThrownException>());
     }
 
     store.gc(None)?;
     assert!(!dropped.load(Relaxed));
 
-    let exn = store.take_pending_exception().unwrap();
+    let exn = store.take_pending_exception()?.unwrap();
     let payload = exn
         .field(&mut store, 0)?
         .unwrap_externref()
         .copied()
         .unwrap();
-    assert!(payload.data(&store)?.is_some());
+    assert!(payload.unwrap_unrooted().data(&store)?.is_some());
 
     Ok(())
 }
@@ -244,32 +244,6 @@ fn caught_externref_payload_survives_gc(config: &mut Config) -> Result<()> {
     Ok(())
 }
 
-#[wasmtime_test(collectors(Null), wasm_features(exceptions))]
-#[cfg_attr(miri, ignore)]
-fn throw_with_null_collector(config: &mut Config) -> Result<()> {
-    let engine = Engine::new(config)?;
-    let mut store = Store::new(&engine, ());
-
-    let module = Module::new(
-        &engine,
-        r#"
-        (module
-          (tag $e (param i32))
-          (func (export "throw")
-            (throw $e (i32.const 42))))
-        "#,
-    )?;
-    let instance = Instance::new(&mut store, &module, &[])?;
-    let func = instance.get_func(&mut store, "throw").unwrap();
-    let result = func.call(&mut store, &[], &mut []);
-    assert!(result.unwrap_err().is::<ThrownException>());
-
-    let exn = store.take_pending_exception().unwrap();
-    assert_eq!(exn.field(&mut store, 0)?.unwrap_i32(), 42);
-
-    Ok(())
-}
-
 #[wasmtime_test(wasm_features(exceptions))]
 #[cfg_attr(miri, ignore)]
 fn exception_from_host(config: &mut Config) -> Result<()> {
@@ -295,7 +269,7 @@ fn exception_from_host(config: &mut Config) -> Result<()> {
     let functy = FuncType::new(&engine, [ValType::I32], []);
     let tagty = TagType::new(functy.clone());
     let exnty = ExnType::from_tag_type(&tagty).unwrap();
-    let exnpre = ExnRefPre::new(&mut store, exnty);
+    let exnpre = ExnRefPre::new(&mut store, exnty)?;
     let tag = Tag::new(&mut store, &tagty)?;
     let extfunc = Func::new(&mut store, functy, move |mut caller, args, _rets| {
         let exn = ExnRef::new(
@@ -329,7 +303,7 @@ fn exception_across_no_wasm(config: &mut Config) -> Result<()> {
     let functy = FuncType::new(&engine, [ValType::I32], []);
     let tagty = TagType::new(functy.clone());
     let exnty = ExnType::from_tag_type(&tagty).unwrap();
-    let exnpre = ExnRefPre::new(&mut store, exnty);
+    let exnpre = ExnRefPre::new(&mut store, exnty)?;
     let tag = Tag::new(&mut store, &tagty)?;
     let extfunc = Func::new(&mut store, functy, move |mut caller, args, _rets| {
         let exn = ExnRef::new(
@@ -345,7 +319,7 @@ fn exception_across_no_wasm(config: &mut Config) -> Result<()> {
     let mut results = [];
     let result = extfunc.call(&mut store, &[Val::I32(42)], &mut results[..]);
     assert!(result.is_err() && result.unwrap_err().downcast::<ThrownException>().is_ok());
-    let exn = store.take_pending_exception().unwrap();
+    let exn = store.take_pending_exception()?.unwrap();
     let exntag = exn.tag(&mut store)?;
     assert!(Tag::eq(&exntag, &tag, &store));
     assert_eq!(exn.field(&mut store, 0)?.unwrap_i32(), 42);
@@ -372,12 +346,12 @@ fn gc_with_exnref_global(config: &mut Config) -> Result<()> {
     let functy = FuncType::new(&engine, [], []);
     let tagty = TagType::new(functy.clone());
     let exnty = ExnType::from_tag_type(&tagty).unwrap();
-    let exnpre = ExnRefPre::new(&mut store, exnty);
+    let exnpre = ExnRefPre::new(&mut store, exnty)?;
     let tag = Tag::new(&mut store, &tagty)?;
     let exn = ExnRef::new(&mut store, &exnpre, &tag, &[])?;
 
     let global = instance.get_global(&mut store, "g").unwrap();
-    global.set(&mut store, Val::ExnRef(Some(exn)))?;
+    global.set(&mut store, Val::ExnRef(Some(exn.into())))?;
 
     store.gc(None)?;
 
@@ -464,7 +438,7 @@ fn store_pending_exnref_is_cloned(config: &mut Config) -> wasmtime::Result<()> {
     let tagty = TagType::new(functy);
     let t1 = Tag::new(&mut store, &tagty)?;
     let exnty = ExnType::from_tag_type(&tagty)?;
-    let exnpre_for_t1 = ExnRefPre::new(&mut store, exnty);
+    let exnpre_for_t1 = ExnRefPre::new(&mut store, exnty)?;
 
     let throw_t1 = Func::wrap(
         &mut store,
@@ -533,7 +507,7 @@ fn store_pending_exnref_is_exposed(config: &mut Config) -> wasmtime::Result<()> 
     let tagty = TagType::new(functy);
     let t1 = Tag::new(&mut store, &tagty)?;
     let exnty = ExnType::from_tag_type(&tagty)?;
-    let exnpre_for_t1 = ExnRefPre::new(&mut store, exnty);
+    let exnpre_for_t1 = ExnRefPre::new(&mut store, exnty)?;
 
     let throw_t1 = Func::wrap(
         &mut store,
@@ -633,6 +607,7 @@ fn catch_ref_preserves_externref_payload(config: &mut Config) -> wasmtime::Resul
         .unwrap_externref()
         .expect("the exception payload should not be null");
     let field_data = field
+        .unwrap_unrooted()
         .data(&store)?
         .and_then(|data| data.downcast_ref::<u32>().copied());
     assert_eq!(field_data, Some(0xDECAF));
@@ -657,7 +632,7 @@ fn store_pending_exnref_has_write_barrier(config: &mut Config) -> wasmtime::Resu
     let tagty = TagType::new(functy);
     let tag = Tag::new(&mut store, &tagty)?;
     let exnty = ExnType::from_tag_type(&tagty)?;
-    let exnpre = ExnRefPre::new(&mut store, exnty);
+    let exnpre = ExnRefPre::new(&mut store, exnty)?;
 
     let dropped = Arc::new(AtomicBool::new(false));
 
@@ -666,7 +641,7 @@ fn store_pending_exnref_has_write_barrier(config: &mut Config) -> wasmtime::Resu
     {
         let mut scope = RootScope::new(&mut store);
         let r = ExternRef::new(&mut scope, SetFlagOnDrop(dropped.clone()))?;
-        let exn1 = ExnRef::new(&mut scope, &exnpre, &tag, &[Val::ExternRef(Some(r))])?;
+        let exn1 = ExnRef::new(&mut scope, &exnpre, &tag, &[Val::ExternRef(Some(r.into()))])?;
         let _ = scope.as_context_mut().throw::<()>(exn1);
     }
     eprintln!("a2");

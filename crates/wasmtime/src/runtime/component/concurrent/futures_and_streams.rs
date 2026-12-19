@@ -239,6 +239,13 @@ fn get_mut_by_index_from(
     }
 }
 
+/// Lowers items from the `buffer` of a host `{Stream,Future}Producer` `P` into
+/// a guest's linear memory, where `T` is `P::Item`.
+///
+/// `Lower` requires `T::typecheck` to pass for `ty`'s payload, but no check is
+/// done here. `ty` is the type of the read end's entry in the guest's handle
+/// table, so by the invariant on `lower_transmit_to_index`,
+/// `P::Item::typecheck` has already passed for `ty`'s payload.
 fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
     mut store: StoreContextMut<U>,
     instance: Instance,
@@ -434,8 +441,7 @@ impl<'a, B> Destination<'a, u8, B> {
         capacity: usize,
     ) -> DirectDestination<'a, D> {
         if let Some(buffer) = &mut self.host_buffer {
-            *buffer.marked_written = 0;
-            buffer.dst.resize(capacity, 0);
+            buffer.dst.resize(capacity.max(*buffer.marked_written), 0);
         }
 
         DirectDestination {
@@ -902,7 +908,7 @@ impl<'a, T> Source<'a, T> {
                 bail_bug!("expected WriteState::GuestReady");
             };
 
-            let cx = &mut LiftContext::new(store.0.store_opaque_mut(), options, instance)?;
+            let cx = &mut LiftContext::new(&mut **store.0, options, instance)?;
             let ty = ty.payload(cx.types);
             let old_remaining = buffer.remaining_capacity();
             lift::<T, B>(
@@ -1246,6 +1252,9 @@ pub trait FutureConsumer<D>: Send + 'static {
 /// ensure that disposal happens automatically.
 pub struct FutureReader<T> {
     idx: HostResourceIndex,
+    // It has already been checked that this read end is connected to a
+    // `FutureProducer` with `Item = T`.
+    producer_type_match_checked: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -1307,16 +1316,21 @@ impl<T> FutureReader<T> {
             }
         }
 
-        Ok(Self::new_(
-            store
+        Ok(Self {
+            idx: store
                 .as_context_mut()
                 .new_transmit(TransmitKind::Future, Producer(producer))?,
-        ))
+            producer_type_match_checked: true,
+            _phantom: PhantomData,
+        })
     }
 
     pub(super) fn new_(idx: HostResourceIndex) -> Self {
         Self {
             idx,
+            // It isn't known if this future comes from a `FutureProducer` with
+            // `Item = T`.
+            producer_type_match_checked: false,
             _phantom: PhantomData,
         }
     }
@@ -1335,7 +1349,7 @@ impl<T> FutureReader<T> {
     pub fn pipe<S: AsContextMut>(
         self,
         mut store: S,
-        consumer: impl FutureConsumer<S::Data, Item = T> + Unpin,
+        consumer: impl FutureConsumer<S::Data, Item = T>,
     ) -> Result<()>
     where
         T: func::Lift + 'static,
@@ -1481,11 +1495,6 @@ pub(super) fn lift_index_to_future(
 
 /// Checks that the host-owned read end `idx` may be lowered into a guest as a
 /// future or stream with the payload type `payload`.
-///
-/// Note that this is technically redundant for `StreamReader<T>` where its
-/// static typecheck already verified this, but this is otherwise required in
-/// the face of the `{Stream,Future}Any` abstraction to handle various use cases
-/// of types dynamically being labeled or possibly switched.
 fn typecheck_lowered_transmit<U>(
     idx: HostResourceIndex,
     cx: &mut LowerContext<'_, U>,
@@ -1513,15 +1522,29 @@ fn typecheck_lowered_transmit<U>(
 }
 
 /// Transfer ownership of the read end of a future from the host to a guest.
+/// `item_already_typechecked` should only be set to `true` when lowering a
+/// `FutureReader<T>` which contains a `FutureProducer<Item = T>`.
 pub(super) fn lower_future_to_index<U>(
     idx: HostResourceIndex,
     cx: &mut LowerContext<'_, U>,
     ty: InterfaceType,
+    item_already_typechecked: bool,
 ) -> Result<u32> {
     match ty {
         InterfaceType::Future(dst) => {
-            let types = cx.types;
-            typecheck_lowered_transmit(idx, cx, types[types[dst].ty].payload.as_ref())?;
+            // Maintains the invariant on `lower_transmit_to_index`: if this read
+            // end comes from a host `FutureProducer` `P`, then
+            // `P::Item::typecheck` must pass for `ty`'s payload.
+            //
+            // If `item_already_typechecked` is true, then we're lowering a
+            // `FutureReader<T>`, which means `FutureReader<T>::typecheck` has
+            // already passed for `ty` (as required by the `Lower` trait). This
+            // includes running `T::typecheck` for `ty`'s payload, and
+            // since `P::Item = T` the invariant is already satisfied.
+            if !item_already_typechecked {
+                let types = cx.types;
+                typecheck_lowered_transmit(idx, cx, types[types[dst].ty].payload.as_ref())?;
+            }
             let id = cx.store.0.host_reader_take(idx)?;
             cx.instance_handle()
                 .lower_transmit_to_index(cx.store.0, TransmitIndex::Future(dst), id)
@@ -1556,7 +1579,8 @@ unsafe impl<T: ComponentType> func::Lower for FutureReader<T> {
         ty: InterfaceType,
         dst: &mut MaybeUninit<Self::Lower>,
     ) -> Result<()> {
-        lower_future_to_index(self.idx, cx, ty)?.linear_lower_to_flat(cx, InterfaceType::U32, dst)
+        lower_future_to_index(self.idx, cx, ty, self.producer_type_match_checked)?
+            .linear_lower_to_flat(cx, InterfaceType::U32, dst)
     }
 
     fn linear_lower_to_memory<U>(
@@ -1565,11 +1589,8 @@ unsafe impl<T: ComponentType> func::Lower for FutureReader<T> {
         ty: InterfaceType,
         offset: usize,
     ) -> Result<()> {
-        lower_future_to_index(self.idx, cx, ty)?.linear_lower_to_memory(
-            cx,
-            InterfaceType::U32,
-            offset,
-        )
+        lower_future_to_index(self.idx, cx, ty, self.producer_type_match_checked)?
+            .linear_lower_to_memory(cx, InterfaceType::U32, offset)
     }
 }
 
@@ -1676,6 +1697,9 @@ where
 /// disposal happens automatically.
 pub struct StreamReader<T> {
     idx: HostResourceIndex,
+    // It has already been checked that this read end is connected to a
+    // `StreamProducer` with `Item = T`.
+    producer_type_match_checked: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -1699,16 +1723,21 @@ impl<T> StreamReader<T> {
             store.as_context().0.concurrency_support(),
             "concurrency support is not enabled",
         );
-        Ok(Self::new_(
-            store
+        Ok(Self {
+            idx: store
                 .as_context_mut()
                 .new_transmit(TransmitKind::Stream, producer)?,
-        ))
+            producer_type_match_checked: true,
+            _phantom: PhantomData,
+        })
     }
 
     pub(super) fn new_(idx: HostResourceIndex) -> Self {
         Self {
             idx,
+            // It isn't known if this stream comes from a `StreamProducer` with
+            // `Item = T`.
+            producer_type_match_checked: false,
             _phantom: PhantomData,
         }
     }
@@ -1871,15 +1900,29 @@ pub(super) fn lift_index_to_stream(
 }
 
 /// Transfer ownership of the read end of a stream from the host to a guest.
+/// `item_already_typechecked` should only be set to `true` when lowering a
+/// `StreamReader<T>` which contains a `StreamProducer<Item = T>`.
 pub(super) fn lower_stream_to_index<U>(
     idx: HostResourceIndex,
     cx: &mut LowerContext<'_, U>,
     ty: InterfaceType,
+    item_already_typechecked: bool,
 ) -> Result<u32> {
     match ty {
         InterfaceType::Stream(dst) => {
-            let types = cx.types;
-            typecheck_lowered_transmit(idx, cx, types[types[dst].ty].payload.as_ref())?;
+            // Maintains the invariant on `lower_transmit_to_index`: if this read
+            // end comes from a host `StreamProducer` `P`, then
+            // `P::Item::typecheck` must pass for `ty`'s payload.
+            //
+            // If `item_already_typechecked` is true, then we're lowering a
+            // `StreamReader<T>`, which means `StreamReader<T>::typecheck` has
+            // already passed for `ty` (as required by the `Lower` trait). This
+            // includes running `T::typecheck` for `ty`'s payload, and
+            // since `P::Item = T` the invariant is already satisfied.
+            if !item_already_typechecked {
+                let types = cx.types;
+                typecheck_lowered_transmit(idx, cx, types[types[dst].ty].payload.as_ref())?;
+            }
             let id = cx.store.0.host_reader_take(idx)?;
             cx.instance_handle()
                 .lower_transmit_to_index(cx.store.0, TransmitIndex::Stream(dst), id)
@@ -1914,7 +1957,8 @@ unsafe impl<T: ComponentType> func::Lower for StreamReader<T> {
         ty: InterfaceType,
         dst: &mut MaybeUninit<Self::Lower>,
     ) -> Result<()> {
-        lower_stream_to_index(self.idx, cx, ty)?.linear_lower_to_flat(cx, InterfaceType::U32, dst)
+        lower_stream_to_index(self.idx, cx, ty, self.producer_type_match_checked)?
+            .linear_lower_to_flat(cx, InterfaceType::U32, dst)
     }
 
     fn linear_lower_to_memory<U>(
@@ -1923,11 +1967,8 @@ unsafe impl<T: ComponentType> func::Lower for StreamReader<T> {
         ty: InterfaceType,
         offset: usize,
     ) -> Result<()> {
-        lower_stream_to_index(self.idx, cx, ty)?.linear_lower_to_memory(
-            cx,
-            InterfaceType::U32,
-            offset,
-        )
+        lower_stream_to_index(self.idx, cx, ty, self.producer_type_match_checked)?
+            .linear_lower_to_memory(cx, InterfaceType::U32, offset)
     }
 }
 
@@ -2420,7 +2461,7 @@ impl StoreOpaque {
         };
 
         self.concurrent_state_mut_already_forced_current_thread()
-            .push_future(future.boxed());
+            .push_future(None, future.boxed());
     }
 
     fn pipe_to_guest(
@@ -2446,7 +2487,7 @@ impl StoreOpaque {
         };
 
         self.concurrent_state_mut_already_forced_current_thread()
-            .push_future(future.boxed());
+            .push_future(None, future.boxed());
     }
 
     /// Drop the read end of a stream or future read from the host.
@@ -2659,6 +2700,12 @@ impl StoreOpaque {
     }
 }
 
+struct ProducerState<P, B> {
+    producer: P,
+    buffer: B,
+    dropped: bool,
+}
+
 impl<T> StoreContextMut<'_, T> {
     fn new_transmit<P: StreamProducer<T>>(
         mut self,
@@ -2673,16 +2720,19 @@ impl<T> StoreContextMut<'_, T> {
         let (_, read) = state.new_transmit(TransmitOrigin::Host {
             typecheck: types::typecheck_payload::<P::Item>,
         })?;
-        let producer = Arc::new(LockedState::new((Box::pin(producer), P::Buffer::default())));
+        let producer = Arc::new(LockedState::new(ProducerState {
+            producer: Box::pin(producer),
+            buffer: P::Buffer::default(),
+            dropped: false,
+        }));
         let id = state.get_mut(read)?.state;
-        let mut dropped = false;
         let produce = Box::new({
             let producer = producer.clone();
             move || {
                 let producer = producer.clone();
                 async move {
                     let mut state = producer.take()?;
-                    let (mine, buffer) = &mut *state;
+                    let ProducerState { producer: mine, buffer, dropped } = &mut *state;
 
                     let (result, cancelled) = if buffer.remaining().is_empty() {
                         future::poll_fn(|cx| {
@@ -2752,9 +2802,9 @@ impl<T> StoreContextMut<'_, T> {
                                                  after producing at least one item"
                                             )
                                         }
-                                         Some(cx.waker().clone())
+                                        Some(cx.waker().clone())
                                     } else {
-                                         None
+                                        None
                                     };
                                 }
 
@@ -2810,11 +2860,13 @@ impl<T> StoreContextMut<'_, T> {
                             }
                         }
                         StreamResult::Dropped => {
-                            dropped = true;
+                            *dropped = true;
                         }
                     }
 
                     let write_buffer = !buffer.remaining().is_empty() || host_offset > 0;
+
+                    let dropped = *dropped;
 
                     drop(state);
 
@@ -2823,7 +2875,7 @@ impl<T> StoreContextMut<'_, T> {
                     }
 
                     Ok(if dropped {
-                        if producer.with(|p| p.1.remaining().is_empty())?  {
+                        if producer.with(|p| p.buffer.remaining().is_empty())? {
                             StreamResult::Dropped
                         } else {
                             StreamResult::Completed
@@ -2836,11 +2888,19 @@ impl<T> StoreContextMut<'_, T> {
             }
         });
         let try_into = Box::new(move |ty| {
-            let (mine, buffer) = producer.try_lock().ok()?.take()?;
+            let ProducerState {
+                producer: mine,
+                buffer,
+                dropped,
+            } = producer.try_lock().ok()?.take()?;
             match P::try_into(mine, buffer, ty) {
                 Ok(value) => Some(value),
                 Err((mine, buffer)) => {
-                    *producer.try_lock().ok()? = Some((mine, buffer));
+                    *producer.try_lock().ok()? = Some(ProducerState {
+                        producer: mine,
+                        buffer,
+                        dropped,
+                    });
                     None
                 }
             }
@@ -3057,7 +3117,7 @@ impl<T> StoreContextMut<'_, T> {
                     result
                 });
 
-                state.push_future(Box::pin(future));
+                state.push_future(None, Box::pin(future));
             }
             WriteState::Dropped => {
                 let reader = transmit.read_handle;
@@ -3071,7 +3131,7 @@ impl<T> StoreContextMut<'_, T> {
 async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: WriteBuffer<T>>(
     token: StoreToken<D>,
     id: TableId<TransmitState>,
-    pair: Arc<LockedState<(P, B)>>,
+    producer: Arc<LockedState<ProducerState<P, B>>>,
     kind: TransmitKind,
 ) -> Result<()> {
     let (read, guest_offset) = tls::get(|store| {
@@ -3112,11 +3172,11 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
                 })?;
             }
 
-            let old_remaining = pair.with(|p| p.1.remaining().len())?;
+            let old_remaining = producer.with(|p| p.buffer.remaining().len())?;
             let accept = {
-                let pair = pair.clone();
+                let producer = producer.clone();
                 move |mut store: StoreContextMut<D>| {
-                    let mut state = pair.take()?;
+                    let mut state = producer.take()?;
                     lower::<T, B, D>(
                         store.as_context_mut(),
                         instance,
@@ -3124,7 +3184,7 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
                         ty,
                         address + (T::SIZE32 * guest_offset.as_usize()),
                         count.as_usize() - guest_offset.as_usize(),
-                        &mut state.1,
+                        &mut state.buffer,
                     )?;
                     crate::error::Ok(())
                 }
@@ -3171,7 +3231,7 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
             }
 
             tls::get(|store| {
-                let count = old_remaining - pair.with(|p| p.1.remaining().len())?;
+                let count = old_remaining - producer.with(|p| p.buffer.remaining().len())?;
 
                 let transmit = store.concurrent_state_mut()?.get_mut(id)?;
 
@@ -3213,8 +3273,8 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
             }
 
             {
-                let mut pair = pair.take()?;
-                let (_, buffer) = &mut *pair;
+                let mut producer = producer.take()?;
+                let ProducerState { buffer, .. } = &mut *producer;
 
                 while !(matches!(state, StreamResult::Dropped) || buffer.remaining().is_empty()) {
                     state = accept(&mut UntypedWriteBuffer::new(buffer)).await?;
@@ -3488,15 +3548,14 @@ impl Instance {
                     Some(ty) => ty,
                     None => bail_bug!("expected read payload type to be present"),
                 };
-                let lift =
-                    &mut LiftContext::new(store.store_opaque_mut(), write_options, write_instance)?;
+                let lift = &mut LiftContext::new(&mut **store, write_options, write_instance)?;
                 if let Some(abi) = flat_abi {
                     // The host copies these bytes itself rather than wasm, so
                     // charge them against hostcall fuel.
                     lift.consume_fuel_array(count, usize::try_from(abi.size)?)?;
 
                     // Fast path memcpy for "flat" (i.e. no pointers or handles) payloads:
-                    let store_opaque = store.store_opaque_mut();
+                    let store_opaque = &mut **store;
 
                     assert_eq!(read_length_in_bytes, write_length_in_bytes);
 
@@ -3507,24 +3566,34 @@ impl Instance {
                             .options_memory(store_opaque, write_options)
                             .as_ptr()
                     {
-                        let memory = read_instance.options_memory_mut(store_opaque, read_options);
-                        memory.copy_within(
-                            write_address..write_address + write_length_in_bytes,
-                            read_address,
-                        );
+                        // Both ends use the same memory, or neither has one, in
+                        // which case there is nothing to copy. Both ranges were
+                        // bounds-checked when the read and write began.
+                        if let Some(memory) =
+                            read_instance.options_memory_handle(store_opaque, read_options)
+                            && memory
+                                .internal_copy_within(
+                                    store_opaque,
+                                    write_address..write_address + write_length_in_bytes,
+                                    read_address,
+                                )
+                                .is_err()
+                        {
+                            bail_bug!("out-of-bounds stream copy");
+                        }
                     } else {
                         let src = write_instance.options_memory(store_opaque, write_options)
                             [write_address..][..write_length_in_bytes]
                             .as_ptr();
-                        let dst = read_instance
-                            .options_memory_range_mut(
-                                store_opaque,
-                                read_options,
-                                read_address,
-                                read_length_in_bytes,
-                            )
-                            .unwrap()
-                            .as_mut_ptr();
+                        let Some(dst) = read_instance.options_memory_range_mut(
+                            store_opaque,
+                            read_options,
+                            read_address,
+                            read_length_in_bytes,
+                        ) else {
+                            bail_bug!("out-of-bounds stream read buffer");
+                        };
+                        let dst = dst.as_mut_ptr();
 
                         // SAFETY: Both `src` and `dst` have been validated
                         // above to be valid pointers as they're derived from
@@ -3543,12 +3612,11 @@ impl Instance {
                     let bytes = &lift.memory()[write_address..][..write_length_in_bytes];
                     lift.consume_fuel_array(count, size_of::<Val>())?;
 
-                    let values = (0..count)
-                        .map(|index| {
-                            let size = usize::try_from(write_abi.size32)?;
-                            Val::load(lift, *write_payload_ty, &bytes[(index * size)..][..size])
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let values = (0..count).map(|index| {
+                        let size = usize::try_from(write_abi.size32)?;
+                        Val::load(lift, *write_payload_ty, &bytes[(index * size)..][..size])
+                    });
+                    let values: Vec<_> = values.try_collect::<TryVec<_>, Error>()?.into();
 
                     let id = TableId::<TransmitHandle>::new(rep);
                     log::trace!("copy values {values:?} for {id:?}");
@@ -4308,6 +4376,8 @@ impl Instance {
             get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, writer)?;
         let id = TableId::<TransmitHandle>::new(rep);
         log::trace!("guest cancel write {id:?} (handle {writer})");
+
+        // This handle must be "busy" to have anything cancelled.
         match state.kind() {
             TransmitLocalStateKind::Write { .. } => {
                 bail!("stream or future write cancelled when no write is pending")
@@ -4320,7 +4390,15 @@ impl Instance {
             }
             TransmitLocalStateKind::Busy => {}
         }
-        let transmit_id = store.concurrent_state_mut()?.get_mut(id)?.state;
+
+        // Double-check that this is indeed the correct handle to cancel a write
+        // from since `Busy` above didn't check that.
+        let state = store.concurrent_state_mut()?;
+        let transmit_id = state.get_mut(id)?.state;
+        if state.get_mut(transmit_id)?.write_handle != id {
+            bail!("passed read end to `{{stream|future}}.cancel-write`")
+        }
+
         let code = self.cancel_write(store, caller, transmit_id, async_)?;
         let state =
             get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, writer)?.1;
@@ -4347,6 +4425,8 @@ impl Instance {
             get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, reader)?;
         let id = TableId::<TransmitHandle>::new(rep);
         log::trace!("guest cancel read {id:?} (handle {reader})");
+
+        // This handle must be "busy" to have anything cancelled.
         match state.kind() {
             TransmitLocalStateKind::Read { .. } => {
                 bail!("stream or future read cancelled when no read is pending")
@@ -4359,7 +4439,15 @@ impl Instance {
             }
             TransmitLocalStateKind::Busy => {}
         }
-        let transmit_id = store.concurrent_state_mut()?.get_mut(id)?.state;
+
+        // Double-check that this is indeed the correct handle to cancel a read
+        // from since `Busy` above didn't check that.
+        let state = store.concurrent_state_mut()?;
+        let transmit_id = state.get_mut(id)?.state;
+        if state.get_mut(transmit_id)?.read_handle != id {
+            bail!("passed write end to `{{stream|future}}.cancel-read`")
+        }
+
         let code = self.cancel_read(store, caller, transmit_id, async_)?;
         let state =
             get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, reader)?.1;
@@ -4627,6 +4715,11 @@ impl Instance {
 
     /// Transfer ownership of the specified stream or future read end from one
     /// guest to another.
+    ///
+    /// Maintains the invariant on `lower_transmit_to_index`: component
+    /// validation requires `src` and `dst` to have equivalent payload types, so
+    /// if `P::Item::typecheck` passed for `src`'s payload, it also passes for
+    /// `dst`'s.
     fn guest_transfer(
         self,
         store: &mut StoreOpaque,
@@ -4648,6 +4741,8 @@ impl Instance {
         lift_index_to_transmit(instance, state.concurrent_state_mut(), ty, src_idx)
     }
 
+    /// Callers must maintain the invariant on the free function
+    /// `lower_transmit_to_index`.
     fn lower_transmit_to_index(
         self,
         store: &mut StoreOpaque,
@@ -4788,6 +4883,13 @@ fn lift_index_to_transmit(
 
 /// Performs the opertion of lowering a future or stream `TransmitHandle` into
 /// an instance.
+///
+/// Invariant: if the read end of a stream or future is in a guest's handle
+/// table under type `ty`, and it comes from a host `{Stream,Future}Producer`
+/// `P`, then `P::Item::typecheck` has passed for `ty`'s payload. Apart from
+/// `guest_new`, which only creates guest-written transmits, this is the only
+/// place read ends are inserted into a guest's table, so callers must maintain
+/// this invariant.
 fn lower_transmit_to_index(
     instance: Pin<&mut ComponentInstance>,
     counter: &mut HandleCounter,
@@ -5329,7 +5431,7 @@ mod tests {
         let mut buffer = ();
         let mut dst = Vec::new();
         let mut marked_written = 0;
-        let destination = Destination::<u8, ()> {
+        let mut destination = Destination::<u8, ()> {
             id: TableId::new(0),
             buffer: &mut buffer,
             host_buffer: Some(HostBuffer {
@@ -5341,12 +5443,15 @@ mod tests {
 
         // Each write must land after the bytes already marked as written,
         // not overwrite them.
-        let mut direct = destination.as_direct(store.as_context_mut(), 6);
+        let mut direct = destination.reborrow().as_direct(store.as_context_mut(), 6);
         direct.write_all(&[1, 2, 3]).unwrap();
         direct.write_all(&[4, 5, 6]).unwrap();
         drop(direct);
+        let mut direct = destination.as_direct(store.as_context_mut(), 9);
+        direct.write_all(&[7, 8, 9]).unwrap();
+        drop(direct);
 
-        assert_eq!(marked_written, 6);
-        assert_eq!(dst, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(marked_written, 9);
+        assert_eq!(dst, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 }

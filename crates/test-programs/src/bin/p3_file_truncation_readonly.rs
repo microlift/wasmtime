@@ -1,31 +1,7 @@
-use test_programs::p3::wasi::filesystem::types::{
-    Descriptor, DescriptorFlags, ErrorCode, OpenFlags, PathFlags,
-};
-use test_programs::p3::{self, wasi};
-
-struct Component;
-
-p3::export!(Component);
+use wasip3::filesystem::types::{Descriptor, DescriptorFlags, ErrorCode, OpenFlags, PathFlags};
 
 const FILENAME: &str = "test.txt";
 const EXPECTED_CONTENTS: &[u8] = b"read only test file\n";
-
-impl p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        let preopens = wasi::filesystem::preopens::get_directories();
-        let (dir, _) = preopens
-            .iter()
-            .find(|(_, path)| path == "readonly")
-            .expect("find preopen named readonly");
-
-        test_file_truncation_readonly(dir).await;
-        Ok(())
-    }
-}
-
-fn main() {
-    unreachable!()
-}
 
 async fn test_file_has_expected_contents(dir: &Descriptor) {
     let file = dir
@@ -64,4 +40,18 @@ async fn test_file_truncation_readonly(dir: &Descriptor) {
     );
 
     test_file_has_expected_contents(dir).await;
+}
+
+fn main() {
+    wit_bindgen::block_on(async {
+        let preopens = wasip3::filesystem::preopens::get_directories();
+        let (dir, _) = preopens
+            .iter()
+            .find(|(_, path)| path == "readonly")
+            .expect("find preopen named readonly");
+
+        test_file_truncation_readonly(dir).await;
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }

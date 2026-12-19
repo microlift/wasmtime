@@ -1021,6 +1021,12 @@
         (rd WritableReg)
         (off i32))
 
+       ;; Computes the address of the 4KB page that holds a constant in the
+       ;; separate constant buffer.
+       (AdrpConst
+        (rd WritableReg)
+        (constant VCodeConstant))
+
        ;; Raw 32-bit word, used for inline constants and jump-table entries.
        (Word4
         (data u32))
@@ -1128,6 +1134,13 @@
        (StackProbeLoop (start WritableReg)
                        (end Reg)
                        (step Imm12))
+
+       ;; A stack-limit check that, if `sp` is below `limit`, jumps to the
+       ;; `colocated` function `handler`; otherwise falls through. See
+       ;; `ABIMachineSpec::gen_stack_lower_bound_jump`. This is only ever
+       ;; generated in the prologue, after register allocation.
+       (StackLimitJump (limit Reg)
+                       (handler BoxExternalName))
 
        ;; A load whose result is discarded; `context` is pinned to x0, `dst`
        ;; to x9, and `next_load_ptr` to x10.
@@ -1609,6 +1622,12 @@
         ;; A reference to a constant which is placed outside of the function's
         ;; body, typically at the end.
         (Const
+          (addr VCodeConstant))
+
+        ;; A constant in the separate constant buffer. `rn` holds the page
+        ;; address that `AdrpConst` computes.
+        (ConstPageOff
+          (rn Reg)
           (addr VCodeConstant))
 
         ;; Offset from the beginning of the argument area to the argument
@@ -4481,7 +4500,7 @@
 (rule 1 (constant_f64 (u64_low32_bits_unset n))
         (mov_to_fpu (imm $I64 (ImmExtend.Zero) n) (ScalarSize.Size64)))
 (rule (constant_f64 n)
-      (fpu_load64 (AMode.Const (emit_u64_le_const n)) (mem_flags_trusted_data)))
+      (fpu_load64 (constant_amode (emit_u64_le_const n)) (mem_flags_trusted_data)))
 
 ;; Tests whether the low 32 bits in the input are all zero.
 (spec (u64_low32_bits_unset n)
@@ -4508,7 +4527,23 @@
 
 ;; Base case is to load the constant from memory.
 (rule (constant_f128 n)
-      (fpu_load128 (AMode.Const (emit_u128_le_const n)) (mem_flags_trusted_data)))
+      (fpu_load128 (constant_amode (emit_u128_le_const n)) (mem_flags_trusted_data)))
+
+;; The addressing mode for loading a constant. A literal load may not reach a
+;; constant in the separate buffer, so that case uses `adrp`.
+(attr constant_amode (tag amode_const))
+(decl constant_amode (VCodeConstant) AMode)
+(rule 1 (constant_amode c)
+      (if (separate_constant_pool))
+      (AMode.ConstPageOff (adrp_const c) c))
+(rule 0 (constant_amode c) (AMode.Const c))
+
+;; Computes the address of the page that holds `c`.
+(decl adrp_const (VCodeConstant) Reg)
+(rule (adrp_const c)
+      (let ((dst WritableReg (temp_writable_reg $I64))
+            (_ Unit (emit (MInst.AdrpConst dst c))))
+        dst))
 
 ;; Lower a vector splat with a constant parameter.
 ;;
@@ -5133,6 +5168,25 @@
       (if (ty_vector_float ty))
       (vec_rrr (VecALUOp.Fcmge) rm rn (vector_size ty)))
 
+;; Floating-point unordered comparisons. Any NaN lane makes the ordered
+;; comparisons false, so each of these is the inversion of the opposite one.
+(rule 1 (vec_cmp rn rm ty (Cond.Lt))
+      (if (ty_vector_float ty))
+      (let ((tmp Reg (vec_rrr (VecALUOp.Fcmge) rn rm (vector_size ty))))
+       (vec_misc (VecMisc2.Not) tmp (vector_size ty))))
+(rule 1 (vec_cmp rn rm ty (Cond.Le))
+      (if (ty_vector_float ty))
+      (let ((tmp Reg (vec_rrr (VecALUOp.Fcmgt) rn rm (vector_size ty))))
+       (vec_misc (VecMisc2.Not) tmp (vector_size ty))))
+(rule 1 (vec_cmp rn rm ty (Cond.Hi))
+      (if (ty_vector_float ty))
+      (let ((tmp Reg (vec_rrr (VecALUOp.Fcmge) rm rn (vector_size ty))))
+       (vec_misc (VecMisc2.Not) tmp (vector_size ty))))
+(rule (vec_cmp rn rm ty (Cond.Pl))
+      (if (ty_vector_float ty))
+      (let ((tmp Reg (vec_rrr (VecALUOp.Fcmgt) rm rn (vector_size ty))))
+       (vec_misc (VecMisc2.Not) tmp (vector_size ty))))
+
 ;; Integer
 (rule 1 (vec_cmp rn rm ty (Cond.Eq))
       (if (ty_vector_not_float ty))
@@ -5262,8 +5316,8 @@
 (rule 3 (is_nonzero val @ (value_type $I8))
   (CondResult.Cond (tst_imm $I32 val (u64_into_imm_logic $I32 255)) (Cond.Ne)))
 
-;; Use of the flags output of `uadd_overflow` can produce a `Cond` and
-;; give an opportunistic def of the other output.
+;; The overflow output of an add or sub can use the condition flags directly
+;; and opportunistically define the arithmetic result.
 (rule 4
       (is_nonzero
        (is_second_result uadd @ (uadd_overflow (ty_32_or_64 ty) x y)))
@@ -5272,6 +5326,33 @@
         (CondResult.Cond
          (produces_flags_opportunistic_def producer sum_value)
          (Cond.Hs))))
+
+(rule 4
+      (is_nonzero
+       (is_second_result sadd @ (sadd_overflow (ty_32_or_64 ty) x y)))
+      (if-let (first_result sum_value) sadd)
+      (let ((producer ProducesFlags (alu_rrr_with_flags_paired ty x y (ALUOp.AddS))))
+        (CondResult.Cond
+         (produces_flags_opportunistic_def producer sum_value)
+         (Cond.Vs))))
+
+(rule 4
+      (is_nonzero
+       (is_second_result usub @ (usub_overflow (ty_32_or_64 ty) x y)))
+      (if-let (first_result diff_value) usub)
+      (let ((producer ProducesFlags (alu_rrr_with_flags_paired ty x y (ALUOp.SubS))))
+        (CondResult.Cond
+         (produces_flags_opportunistic_def producer diff_value)
+         (Cond.Lo))))
+
+(rule 4
+      (is_nonzero
+       (is_second_result ssub @ (ssub_overflow (ty_32_or_64 ty) x y)))
+      (if-let (first_result diff_value) ssub)
+      (let ((producer ProducesFlags (alu_rrr_with_flags_paired ty x y (ALUOp.SubS))))
+        (CondResult.Cond
+         (produces_flags_opportunistic_def producer diff_value)
+         (Cond.Vs))))
 
 ;; Use of the flags output of `umul_overflow`/`smul_overflow` can produce a
 ;; `Cond` and give an opportunistic def of the other output. The multiply does

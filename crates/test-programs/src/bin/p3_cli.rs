@@ -1,16 +1,12 @@
-use test_programs::p3::wasi::cli::{
+use wasip3::cli::{
     environment, stderr, stdin, stdout, terminal_stderr, terminal_stdin, terminal_stdout,
 };
-use test_programs::p3::wit_stream;
+use wasip3::wit_stream;
 use wit_bindgen::StreamResult;
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
-        assert_eq!(environment::get_arguments(), ["p3_cli.component", "."]);
+fn main() {
+    wit_bindgen::block_on(async {
+        assert_eq!(environment::get_arguments(), ["p3_cli", "."]);
         assert_ne!(environment::get_environment(), []);
         assert_eq!(environment::get_initial_cwd(), None);
 
@@ -50,8 +46,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
         drop(stdin);
         result.await.unwrap();
 
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

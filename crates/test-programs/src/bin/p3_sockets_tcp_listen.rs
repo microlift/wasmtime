@@ -1,11 +1,6 @@
-use test_programs::p3::wasi::sockets::types::{
-    IpAddress, IpAddressFamily, IpSocketAddress, TcpSocket,
-};
+use test_programs::p3::sockets::*;
 use test_programs::sockets::supports_ipv6;
-
-struct Component;
-
-test_programs::p3::export!(Component);
+use wasip3::sockets::types::{IpAddress, IpAddressFamily, IpSocketAddress, TcpSocket};
 
 /// Listen should perform implicit bind.
 fn test_tcp_listen_without_bind(family: IpAddressFamily) {
@@ -25,11 +20,14 @@ fn test_tcp_listen_with_bind(family: IpAddressFamily) {
     let local_addr = sock.get_local_address().unwrap();
 
     assert!(matches!(sock.listen(), Ok(_)));
-    assert_eq!(sock.get_local_address().unwrap(), local_addr);
+    assert_eq!(
+        sock.get_local_address().unwrap().to_std(),
+        local_addr.to_std()
+    );
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         test_tcp_listen_without_bind(IpAddressFamily::Ipv4);
         test_tcp_listen_with_bind(IpAddressFamily::Ipv4);
 
@@ -38,8 +36,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
             test_tcp_listen_with_bind(IpAddressFamily::Ipv6);
         }
 
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

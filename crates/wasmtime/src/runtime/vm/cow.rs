@@ -387,6 +387,11 @@ pub struct MemoryImageSlot {
     /// `self.accessible` and `self.static_size` is inaccessible.
     dirty: bool,
 
+    /// Set when a failed `set_heap_limit` may have left pages beyond
+    /// `self.accessible` read/write, breaking the invariant documented on
+    /// `dirty`. Such a slot can't be reset, only replaced.
+    reuse_disallowed: bool,
+
     /// The MPK protection key that this slot's stripe was colored with, if the
     /// pooling allocator is striping memory with protection keys.
     ///
@@ -432,6 +437,7 @@ impl MemoryImageSlot {
             accessible,
             image: None,
             dirty: false,
+            reuse_disallowed: false,
             pkey,
         }
     }
@@ -452,9 +458,57 @@ impl MemoryImageSlot {
         }
 
         // Otherwise use `mprotect` to make the new pages read/write.
-        self.set_protection(self.accessible..size_bytes_aligned, true)?;
+        //
+        // If this operation fails then the state of memory is indeterminate and
+        // we don't actually know if the operation partially succeeded or
+        // atomically failed. On Linux for example it's possible for this to
+        // partially succeed yet report an error. To handle this (expected to be
+        // rare) case the slot here is flagged as disallowed for reuse and then
+        // an error is returned. Note that the error here shows up as -1 to wasm
+        // so wasm keeps running. This also means that wasm can possibly now
+        // reach beyond the end of memory, but the bytes should be guaranteed
+        // zero so no data leakage is possible and it's just slight spec
+        // non-conformance. The main thing to do is to disallow reuse of the
+        // slot which `reuse_disallowed` is in control of.
+        if let Err(e) = self.set_protection(self.accessible..size_bytes_aligned, true) {
+            self.reuse_disallowed = true;
+            return Err(e);
+        }
         self.accessible = size_bytes_aligned;
 
+        Ok(())
+    }
+
+    /// Shrinks the accessible heap to `size_bytes`, zeroing the rest of its
+    /// last host page and discarding the host pages beyond it so that they
+    /// read as zero once accessible again.
+    #[cfg(feature = "rr")]
+    pub(crate) fn rr_shrink_heap_limit(&mut self, size_bytes: usize) -> Result<()> {
+        let size_bytes_aligned = HostAlignedByteCount::new_rounded_up(size_bytes)?;
+        let page_end = size_bytes_aligned
+            .byte_count()
+            .min(self.accessible.byte_count());
+        if size_bytes < page_end {
+            // SAFETY: `size_bytes..page_end` is accessible memory of this
+            // slot, and nothing borrows it.
+            unsafe {
+                self.base
+                    .as_mut_ptr()
+                    .add(size_bytes)
+                    .write_bytes(0, page_end - size_bytes);
+            }
+        }
+        if let Ok(rest) = self.accessible.checked_sub(size_bytes_aligned) {
+            // SAFETY: these pages are part of this slot and nothing borrows
+            // them.
+            unsafe {
+                vm::erase_existing_mapping(
+                    self.base.as_mut_ptr().add(size_bytes_aligned.byte_count()),
+                    rest.byte_count(),
+                )?;
+            }
+            self.accessible = size_bytes_aligned;
+        }
         Ok(())
     }
 
@@ -592,7 +646,14 @@ impl MemoryImageSlot {
     ///
     /// Returns the number of bytes still resident in memory after this function
     /// has returned.
-
+    ///
+    /// # Errors
+    ///
+    /// If this function fails then this slot is in an indeterminate state. The
+    /// only safe thing to do is to throw away the slot entirely and never reuse
+    /// it until the contents are forcibly reset back to a known deterministic
+    /// pattern (e.g. mmap'ing anonymous pages successfully over the whole
+    /// slot).
     #[cfg_attr(
         not(feature = "pooling-allocator"),
         expect(dead_code, reason = "only used by the pooling allocator")
@@ -604,6 +665,10 @@ impl MemoryImageSlot {
         decommit: impl FnMut(*mut u8, usize),
     ) -> Result<usize> {
         assert!(self.dirty);
+
+        if self.reuse_disallowed {
+            bail!("memory slot is in an unknown state after a failed grow");
+        }
 
         let bytes_resident =
             unsafe { self.reset_all_memory_contents(pagemap, keep_resident, decommit)? };

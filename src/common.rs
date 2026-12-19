@@ -5,8 +5,7 @@ use std::net::TcpListener;
 use std::num::NonZeroUsize;
 use std::{fs::File, path::Path, time::Duration};
 use wasmtime::{
-    Engine, Module, Precompiled, Result, Store, StoreLimits, StoreLimitsBuilder, bail,
-    error::Context as _, format_err,
+    Engine, Module, Precompiled, Result, Store, StoreLimits, bail, error::Context as _, format_err,
 };
 use wasmtime_cli_flags::{CommonOptions, opt::WasmtimeOptionValue};
 use wasmtime_wasi::WasiCtxBuilder;
@@ -44,7 +43,7 @@ impl RunTarget {
 }
 
 /// Common command line arguments for run commands.
-#[derive(Parser)]
+#[derive(Parser, Default)]
 pub struct RunCommon {
     #[command(flatten)]
     pub common: CommonOptions,
@@ -99,6 +98,19 @@ pub struct RunCommon {
     #[arg(long = "env", number_of_values = 1, value_name = "NAME[=VAL]", value_parser = parse_env_var)]
     pub vars: Vec<(String, Option<String>)>,
 
+    #[command(flatten)]
+    pub gdbstub: GdbstubOption,
+
+    /// The modules of the Wasm compiled by `load_module`, by checksum, which
+    /// `-R bundle` includes in trace bundles.
+    #[arg(skip)]
+    pub(crate) bundle_modules: crate::rr::BundleModules,
+}
+
+/// The option to attach the built-in gdbstub debugger, which the commands that
+/// can be debugged share.
+#[derive(Parser, Default, Clone)]
+pub struct GdbstubOption {
     /// Attach the built-in gdbstub debugger component, listening on
     /// the given TCP address. Accepts a port number (e.g. `1234`) or
     /// a full `address:port`. A bare port number will bind on
@@ -108,8 +120,13 @@ pub struct RunCommon {
     /// A debugger (e.g. LLDB) can then connect via `process connect
     /// --plugin=wasm connect://<ADDR>:<PORT>`.
     #[cfg(feature = "gdbstub")]
-    #[arg(short = 'g', long = "gdbstub", value_name = "[ADDR:]PORT")]
-    pub gdbstub: Option<String>,
+    #[arg(
+        id = "gdbstub",
+        short = 'g',
+        long = "gdbstub",
+        value_name = "[ADDR:]PORT"
+    )]
+    pub addr: Option<String>,
 }
 
 fn parse_env_var(s: &str) -> Result<(String, Option<String>)> {
@@ -153,31 +170,8 @@ impl std::fmt::Display for RunCommon {
 }
 
 impl RunCommon {
-    pub fn store_limits(&self) -> StoreLimits {
-        let mut limits = StoreLimitsBuilder::new();
-        if let Some(max) = self.common.wasm.max_memory_size {
-            limits = limits.memory_size(max);
-        }
-        if let Some(max) = self.common.wasm.max_table_elements {
-            limits = limits.table_elements(max);
-        }
-        if let Some(max) = self.common.wasm.max_instances {
-            limits = limits.instances(max);
-        }
-        if let Some(max) = self.common.wasm.max_tables {
-            limits = limits.tables(max);
-        }
-        if let Some(max) = self.common.wasm.max_memories {
-            limits = limits.memories(max);
-        }
-        if let Some(enable) = self.common.wasm.trap_on_grow_failure {
-            limits = limits.trap_on_grow_failure(enable);
-        }
-
-        limits.build()
-    }
-
     pub fn ensure_allow_precompiled(&self) -> Result<()> {
+        self.check_bundle_precompiled()?;
         if self.allow_precompiled {
             Ok(())
         } else {
@@ -195,7 +189,7 @@ impl RunCommon {
     }
 
     pub fn load_module(
-        &self,
+        &mut self,
         engine: &Engine,
         path: &Path,
         preloaded_bytes: Option<&[u8]>,
@@ -262,7 +256,7 @@ impl RunCommon {
     }
 
     pub fn load_module_contents(
-        &self,
+        &mut self,
         engine: &Engine,
         path: &Path,
         bytes: &[u8],
@@ -289,6 +283,7 @@ impl RunCommon {
                 let mut code = wasmtime::CodeBuilder::new(engine);
                 code.wasm_binary_or_text(bytes, Some(path))?;
                 crate::code_builder::configure_code_builder(&self.common, &mut code)?;
+                self.add_bundle_modules(&code)?;
                 match code.hint() {
                     Some(wasmtime::CodeHint::Component) => {
                         #[cfg(feature = "component-model")]
@@ -527,7 +522,7 @@ impl RunCommon {
         }
         self.common.configure_store(store)?;
 
-        *limits(store.data_mut()) = self.store_limits();
+        *limits(store.data_mut()) = self.common.store_limits();
         store.limiter(move |t| limits(t));
         Ok(())
     }

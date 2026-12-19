@@ -7,7 +7,7 @@ pub use self::vm_host_func_context::VMArrayCallHostFuncContext;
 use crate::prelude::*;
 use crate::runtime::vm::{InterpreterRef, VMGcRef, VmPtr, VmSafe, f32x4, f64x2, i8x16};
 use crate::store::StoreOpaque;
-use crate::vm::stack_switching::{VMContinuationStack, VMStackChain, VMStackState};
+use crate::vm::stack_switching::{VMContinuationStack, VMStackState};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt;
@@ -791,7 +791,28 @@ mod test_vmtag_definition {
 // `VmSafe` fields.
 unsafe impl VmSafe for VMFuncRef {}
 
+/// The identity of a function within its store; see [`VMFuncRef::hash_key`].
+#[cfg(feature = "rr")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct VMFuncRefHashKey {
+    vmctx: usize,
+    array_call: usize,
+}
+
 impl VMFuncRef {
+    /// Get a stable hash key for this function.
+    ///
+    /// This is consistent across all of the `VMFuncRef`s of a function: host
+    /// functions may have store-local copies with a filled-in `wasm_call`
+    /// trampoline, while the original `VMFuncRef` has none.
+    #[cfg(feature = "rr")]
+    pub(crate) fn hash_key(&self) -> VMFuncRefHashKey {
+        VMFuncRefHashKey {
+            vmctx: self.vmctx.addr().get(),
+            array_call: self.array_call.addr().get(),
+        }
+    }
+
     /// Invokes the `array_call` field of this `VMFuncRef` with the supplied
     /// arguments.
     ///
@@ -1032,7 +1053,6 @@ impl Default for VMStoreContext {
         VMStoreContext {
             fuel_consumed: UnsafeCell::new(0),
             epoch_deadline: UnsafeCell::new(0),
-            execution_version: 0,
             stack_limit: UnsafeCell::new(usize::MAX),
             gc_heap: UnsafeCell::new(VMMemoryDefinition {
                 base: NonNull::dangling().into(),
@@ -1043,13 +1063,16 @@ impl Default for VMStoreContext {
             last_wasm_entry_fp: UnsafeCell::new(0),
             last_wasm_entry_sp: UnsafeCell::new(0),
             last_wasm_entry_trap_handler: UnsafeCell::new(0),
-            stack_chain: UnsafeCell::new(VMStackChain::Absent),
+            stack_chain: UnsafeCell::new(None),
             async_guard_range: ptr::null_mut()..ptr::null_mut(),
             store_data: VmPtr::dangling(),
             component_context: UnsafeCell::new([0; NUM_COMPONENT_CONTEXT_SLOTS]),
             current_thread: UnsafeCell::new(VMLazyThread::none()),
             lazy_lenders: VmPtr::dangling(),
             lazy_lenders_len: UnsafeCell::new(0),
+            replay_control: None,
+            activation_count: UnsafeCell::new(0),
+            recording: 0,
         }
     }
 }

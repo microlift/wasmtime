@@ -473,6 +473,11 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     }
 
     #[inline]
+    fn has_avx512bw(&mut self) -> bool {
+        self.backend.x64_flags.has_avx512bw()
+    }
+
+    #[inline]
     fn has_avx512dq(&mut self) -> bool {
         self.backend.x64_flags.has_avx512dq()
     }
@@ -534,8 +539,16 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         self.backend.x64_flags.has_avx() && self.backend.x64_flags.has_avx_vnni()
     }
 
+    fn use_avx_vnni_int8(&mut self) -> bool {
+        self.backend.x64_flags.has_avx() && self.backend.x64_flags.has_avx_vnni_int8()
+    }
+
     fn use_avx512vnni(&mut self) -> bool {
         self.backend.x64_flags.has_avx512vl() && self.backend.x64_flags.has_avx512vnni()
+    }
+
+    fn use_gfni(&mut self) -> bool {
+        self.backend.x64_flags.has_gfni()
     }
 
     #[inline]
@@ -1034,6 +1047,19 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             &I8X16_ISHL_MASKS[mask_offset..mask_offset + 16],
         ));
         SyntheticAmode::ConstantOffset(mask_constant)
+    }
+
+    fn sshr_i8x16_gfni_matrix(&mut self, amt: u32) -> u128 {
+        // Row `7 - i` of the matrix selects which input bit becomes output bit
+        // `i`; for an arithmetic shift that's bit `i + amt`, saturating at the
+        // sign bit.
+        let amt = amt & 7;
+        let mut matrix = 0u64;
+        for i in 0..8 {
+            let src = (i + amt).min(7);
+            matrix |= (1 << src) << ((7 - i) * 8);
+        }
+        (u128::from(matrix) << 64) | u128::from(matrix)
     }
 
     fn ishl_i8x16_mask_table(&mut self) -> SyntheticAmode {
@@ -1607,6 +1633,41 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         }
     }
 
+    fn psrldq_imm(&mut self, imm: Immediate, base: u8) -> Option<u8> {
+        let bytes = self.lower_ctx.get_immediate_data(imm).as_slice();
+        // The first byte determines the shift amount.
+        let n = byte_from_operand(*bytes.first()?, base).filter(|n| *n > 0)?;
+        bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| byte_from_operand(*b, base) == Some(i as u8 + n).filter(|j| *j < 16))
+            .then_some(n)
+    }
+
+    fn pslldq_imm(&mut self, imm: Immediate, base: u8) -> Option<u8> {
+        let bytes = self.lower_ctx.get_immediate_data(imm).as_slice();
+        // The last byte determines the shift amount.
+        let n = 15 - byte_from_operand(*bytes.last()?, base)?;
+        if n == 0 {
+            return None;
+        }
+        bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| byte_from_operand(*b, base) == (i as u8).checked_sub(n))
+            .then_some(n)
+    }
+
+    fn insertps_lhs_imm(&mut self, imm: Immediate) -> Option<u8> {
+        let (a, b, c, d) = self.shuffle32_from_imm(imm)?;
+        insertps_imm([a, b, c, d], 0)
+    }
+
+    fn insertps_rhs_imm(&mut self, imm: Immediate) -> Option<u8> {
+        let (a, b, c, d) = self.shuffle32_from_imm(imm)?;
+        insertps_imm([a, b, c, d], 4)
+    }
+
     fn shufps_imm(&mut self, imm: Immediate) -> Option<u8> {
         // The `shufps` instruction selects the first two elements from the
         // first vector and the second two elements from the second vector, so
@@ -1708,6 +1769,41 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         } else {
             None
         }
+    }
+
+    fn vpermi2w_mask(&mut self, imm: Immediate) -> Option<u128> {
+        let (a, b, c, d, e, f, g, h) = self.shuffle16_from_imm(imm)?;
+        Some(
+            u128::from(a)
+                | (u128::from(b) << 16)
+                | (u128::from(c) << 32)
+                | (u128::from(d) << 48)
+                | (u128::from(e) << 64)
+                | (u128::from(f) << 80)
+                | (u128::from(g) << 96)
+                | (u128::from(h) << 112),
+        )
+    }
+
+    fn vpermi2d_mask(&mut self, imm: Immediate) -> Option<u128> {
+        let (a, b, c, d) = self.shuffle32_from_imm(imm)?;
+        Some(u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96))
+    }
+
+    fn vpblendd_imm(&mut self, imm: Immediate) -> Option<u8> {
+        // First make sure that the shuffle immediate is selecting 32-bit lanes.
+        let (a, b, c, d) = self.shuffle32_from_imm(imm)?;
+
+        // Each bit of the `vpblendd` immediate selects the corresponding
+        // 32-bit lane from the first operand (0) or the second operand (1).
+        // This means that the Nth lane selection must be either `N`, the Nth
+        // lane of the first operand, or `N + 4`, the Nth lane of the second.
+        let bit = |x: u8, i: u8| match x.checked_sub(i)? {
+            0 => Some(0),
+            4 => Some(1 << i),
+            _ => None,
+        };
+        Some(bit(a, 0)? | bit(b, 1)? | bit(c, 2)? | bit(d, 3)?)
     }
 
     fn pblendw_imm(&mut self, imm: Immediate) -> Option<u8> {
@@ -1942,18 +2038,18 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     // instruction which generates two distinct temporary registers for output
     // which calculates both the high and low halves of the result.
 
-    fn x64_mulxl_rvm_hi(&mut self, src1: &GprMem, src2: Gpr) -> Gpr {
+    fn x64_mulx_rvm32_hi(&mut self, src1: &GprMem, src2: Gpr) -> Gpr {
         let ret = self.temp_writable_gpr();
         let src1 = self.convert_gpr_mem_to_assembler_read_gpr_mem(src1);
-        let inst = asm::inst::mulxl_rvm::new(ret, ret, src1, src2);
+        let inst = asm::inst::mulx_rvm32::new(ret, ret, src1, src2);
         self.emit(&MInst::External { inst: inst.into() });
         ret.to_reg()
     }
 
-    fn x64_mulxq_rvm_hi(&mut self, src1: &GprMem, src2: Gpr) -> Gpr {
+    fn x64_mulx_rvm64_hi(&mut self, src1: &GprMem, src2: Gpr) -> Gpr {
         let ret = self.temp_writable_gpr();
         let src1 = self.convert_gpr_mem_to_assembler_read_gpr_mem(src1);
-        let inst = asm::inst::mulxq_rvm::new(ret, ret, src1, src2);
+        let inst = asm::inst::mulx_rvm64::new(ret, ret, src1, src2);
         self.emit(&MInst::External { inst: inst.into() });
         ret.to_reg()
     }
@@ -2121,3 +2217,37 @@ const I8X16_USHR_MASKS: [u8; 128] = [
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
 ];
+
+/// Returns the `insertps` immediate, if applicable, for a 32-bit shuffle whose
+/// `lanes` all come, in order, from the operand whose lanes start at `base`
+/// except for one lane which comes from the other operand.
+fn insertps_imm(lanes: [u8; 4], base: u8) -> Option<u8> {
+    let other = 4 - base;
+    let mut imm = None;
+    for (i, lane) in lanes.iter().copied().enumerate() {
+        let i = i as u8;
+        // This lane is from the `base` operand, so ignore it.
+        if lane == base + i {
+            continue;
+        }
+        // This lane is not coming from `base`. If a prior lane come from
+        // somewhere else, `insertps` is inapplicable. If this lane doesn't come
+        // from `other`, it's also inapplicable.
+        if imm.is_some() || !(other..other + 4).contains(&lane) {
+            return None;
+        }
+
+        // `imm[7:6]` is the lane of the "other" operand copied over, and
+        // `imm[5:4]` is the destination lane.
+        imm = Some(((lane - other) << 6) | (i << 4));
+    }
+    imm
+}
+
+/// For a shuffle byte `b`, and an operand starting at byte `base`, returns the
+/// index of `b` within the `base` operand.
+///
+/// Returns `None` if `b` points to the other operand.
+fn byte_from_operand(b: u8, base: u8) -> Option<u8> {
+    b.checked_sub(base).filter(|b| *b < 16)
+}

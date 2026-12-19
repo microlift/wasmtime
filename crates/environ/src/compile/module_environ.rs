@@ -116,6 +116,10 @@ pub struct ModuleTranslation<'data> {
     /// themselves.
     pub wasm: &'data [u8],
 
+    /// Whether Wasmtime generated this module itself (e.g., a
+    /// component's adapter module).
+    pub generated: bool,
+
     /// The byte offset of this module's Wasm binary within the outer
     /// binary (e.g. a component). For standalone modules this is 0.
     /// This is used to convert component-relative source locations to
@@ -336,6 +340,7 @@ impl<'data> ModuleTranslation<'data> {
         Self {
             module: Module::new(module_index),
             wasm: &[],
+            generated: false,
             wasm_module_offset: 0,
             function_body_inputs: PrimaryMap::default(),
             known_imported_functions: SecondaryMap::default(),
@@ -1275,6 +1280,13 @@ impl ModuleTranslation<'_> {
         // before reaching the memory initializers.
         if tunables.memory_init_cow && !self.table_initialization_may_trap() {
             self.try_static_init(page_size, max_image_size_always_allowed);
+        }
+
+        // Record/replay records every instance's startup as an activation,
+        // so whether a module has one must not depend on how its memories
+        // are initialized, which differs between engine configurations.
+        if tunables.rr.is_some() {
+            self.require_startup_func(types);
         }
 
         // If any memory is statically initialized, and if that memory has an

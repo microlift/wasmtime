@@ -64,7 +64,7 @@
 use crate::cli::WasiCliView as _;
 use crate::clocks::WasiClocksView as _;
 use crate::filesystem::WasiFilesystemView as _;
-use crate::filesystem::sys;
+use crate::filesystem::primitives;
 use crate::p2::bindings::{
     cli::{
         stderr::Host as _, stdin::Host as _, stdout::Host as _, terminal_input, terminal_output,
@@ -279,6 +279,14 @@ impl BlockingMode {
         input_stream: Resource<streams::InputStream>,
         max_size: usize,
     ) -> Result<Vec<u8>, types::Error> {
+        // For zero-length reads, the `read` man page says that it may or may
+        // not check for errors, and `pread` apparently just immediately returns
+        // zero while maybe validating things like an offset. Just return 0 here
+        // for now. Note that this doesn't naturally fall out of falling-through
+        // due to the `Intr`-return below.
+        if max_size == 0 {
+            return Ok(Vec::new());
+        }
         let max_size = max_size.try_into().unwrap_or(u64::MAX);
         match streams::HostInputStream::blocking_read(host, input_stream, max_size).await {
             Ok(r) if r.is_empty() => Err(types::Errno::Intr.into()),
@@ -656,9 +664,13 @@ impl WasiP1Ctx {
                     // Note that this is implementing Linux semantics of
                     // `pwrite` where the offset is ignored if the file was
                     // opened in append mode.
-                    (true, _) => sys::append_cursor_unspecified(f, &buf),
-                    (false, FdWrite::At(pos)) => sys::write_at_cursor_unspecified(f, &buf, pos),
-                    (false, FdWrite::AtCur) => sys::write_at_cursor_unspecified(f, &buf, pos),
+                    (true, _) => primitives::append_cursor_unspecified(f, &buf),
+                    (false, FdWrite::At(pos)) => {
+                        primitives::write_at_cursor_unspecified(f, &buf, pos)
+                    }
+                    (false, FdWrite::AtCur) => {
+                        primitives::write_at_cursor_unspecified(f, &buf, pos)
+                    }
                 };
 
                 let nwritten = match f.as_blocking_file() {
@@ -850,49 +862,11 @@ pub fn add_to_linker_sync<T: Send + 'static>(
     sync::add_wasi_snapshot_preview1_to_linker(linker, f)
 }
 
-// Generate the wasi_snapshot_preview1::WasiSnapshotPreview1 trait,
-// and the module types.
-// None of the generated modules, traits, or types should be used externally
-// to this module.
-wiggle::from_witx!({
-    witx: ["witx/p1/wasi_snapshot_preview1.witx"],
-    async: {
-        wasi_snapshot_preview1::{
-            fd_advise, fd_close, fd_datasync, fd_fdstat_get, fd_filestat_get, fd_filestat_set_size,
-            fd_filestat_set_times, fd_read, fd_pread, fd_seek, fd_sync, fd_readdir, fd_write,
-            fd_pwrite, poll_oneoff, path_create_directory, path_filestat_get,
-            path_filestat_set_times, path_link, path_open, path_readlink, path_remove_directory,
-            path_rename, path_symlink, path_unlink_file, fd_renumber
-        }
-    },
-    errors: { errno => trappable Error },
-});
-
-pub(crate) mod sync {
-    use std::future::Future;
-    use wasmtime::Result;
-
-    wiggle::wasmtime_integration!({
-        witx: ["witx/p1/wasi_snapshot_preview1.witx"],
-        target: super,
-        block_on[in_tokio]: {
-            wasi_snapshot_preview1::{
-                fd_advise, fd_close, fd_datasync, fd_fdstat_get, fd_filestat_get, fd_filestat_set_size,
-                fd_filestat_set_times, fd_read, fd_pread, fd_seek, fd_sync, fd_readdir, fd_write,
-                fd_pwrite, poll_oneoff, path_create_directory, path_filestat_get,
-                path_filestat_set_times, path_link, path_open, path_readlink, path_remove_directory,
-                path_rename, path_symlink, path_unlink_file, fd_renumber
-            }
-        },
-        errors: { errno => trappable Error },
-    });
-
-    // Small wrapper around `in_tokio` to add a `Result` layer which is always
-    // `Ok`
-    fn in_tokio<F: Future>(future: F) -> Result<F::Output> {
-        Ok(crate::runtime::in_tokio(future))
-    }
-}
+// The WasiSnapshotPreview1 trait and witx types. None of these should be used
+// externally to this module.
+pub(crate) mod sync;
+pub mod types;
+pub mod wasi_snapshot_preview1;
 
 impl wiggle::GuestErrorType for types::Errno {
     fn success() -> Self {
@@ -1690,7 +1664,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                     // when the current thread can block and additionally wasm
                     // memory isn't shared.
                     (Some(file), Some(mut buf)) => {
-                        sys::read_at_cursor_unspecified(file, &mut buf, pos)
+                        primitives::read_at_cursor_unspecified(file, &mut buf, pos)
                             .map_err(|e| StreamError::LastOperationFailed(e.into()))?
                     }
                     // ... otherwise fall back to performing the read on a
@@ -1702,7 +1676,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                         let buf = file
                             .run_blocking(move |file| -> Result<_, types::Error> {
                                 let bytes_read =
-                                    sys::read_at_cursor_unspecified(file, &mut buf, pos)
+                                    primitives::read_at_cursor_unspecified(file, &mut buf, pos)
                                         .map_err(|e| StreamError::LastOperationFailed(e.into()))?;
                                 buf.truncate(bytes_read);
                                 Ok(buf)

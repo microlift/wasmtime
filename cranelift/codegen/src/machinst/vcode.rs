@@ -213,6 +213,10 @@ pub struct EmitResult {
     /// The MachBuffer containing the machine code.
     pub buffer: MachBufferFinalized,
 
+    /// The constants of the function, if the `separate_constant_pool` setting is
+    /// on and the function has any.
+    pub constants: Option<MachConstantsFinalized>,
+
     /// Offset of each basic block, recorded during emission. Computed
     /// only if `machine_code_cfg_info` is enabled.
     pub bb_offsets: Vec<CodeOffset>,
@@ -820,17 +824,23 @@ impl<I: VCodeInst> VCode<I> {
         I: VCodeInst,
     {
         let _tt = timing::vcode_emit();
-        let mut buffer = MachBuffer::new();
-        buffer.set_log2_min_function_alignment(self.log2_min_function_alignment);
+        let mut text = MachBuffer::new();
+        text.set_log2_min_function_alignment(self.log2_min_function_alignment);
         let mut bb_starts: Vec<Option<CodeOffset>> = vec![];
 
         // The first M MachLabels are reserved for block indices.
-        buffer.reserve_labels_for_blocks(self.num_blocks());
+        text.reserve_labels_for_blocks(self.num_blocks());
 
         // Register all allocated constants with the `MachBuffer` to ensure that
         // any references to the constants during instructions can be handled
-        // correctly.
-        buffer.register_constants(&self.constants);
+        // correctly. With `separate_constant_pool` the constants go in a second
+        // buffer.
+        let mut rodata = flags.separate_constant_pool().then(MachBuffer::new);
+        match &mut rodata {
+            Some(rodata) => rodata.register_constants(&self.constants),
+            None => text.register_constants(&self.constants),
+        }
+        let mut buffer = MachBuffers::new(&mut text, rodata.as_mut());
 
         // Construct the final order we emit code in: cold blocks at the end.
         let mut final_order: SmallVec<[BlockIndex; 16]> = smallvec![];
@@ -915,7 +925,7 @@ impl<I: VCodeInst> VCode<I> {
             // after each instruction, ensure that the worst-case end of any
             // island the buffer might emit lies before the soonest deadline,
             // even after the next instruction.
-            let emit_island_if_needed = |buffer: &mut MachBuffer<I>, state: &mut I::State| {
+            let emit_island_if_needed = |buffer: &mut MachBuffers<I>, state: &mut I::State| {
                 let lookahead = I::worst_case_size() + I::worst_case_island_growth();
                 if buffer.island_needed(lookahead) {
                     let jump_around = buffer.get_label();
@@ -926,19 +936,27 @@ impl<I: VCodeInst> VCode<I> {
             };
             let emit_inst = |inst: &I,
                              disasm: &mut String,
-                             buffer: &mut MachBuffer<I>,
+                             buffer: &mut MachBuffers<I>,
                              state: &mut I::State| {
                 if want_disasm && !inst.is_args() {
                     let mut s = state.clone();
                     writeln!(disasm, "  {}", inst.pretty_print_inst(&mut s)).unwrap();
                 }
                 inst.emit(buffer, &self.emit_info, state);
+                if inst.is_safepoint() {
+                    state.stack_map_emitter().assert_consumed();
+                }
             };
-            let do_emit = |inst: &I,
-                           disasm: &mut String,
-                           buffer: &mut MachBuffer<I>,
-                           state: &mut I::State| {
+            let do_aux_emit = |inst: &I,
+                               disasm: &mut String,
+                               buffer: &mut MachBuffers<I>,
+                               state: &mut I::State| {
                 emit_inst(inst, disasm, buffer, state);
+                // Instructions emitted this way (prologue, epilogue,
+                // regalloc moves) never carry debug tags, but may
+                // include calls (e.g. stack probes); discard any
+                // post-call debug tag offset they recorded.
+                let _ = state.post_call_debug_tag_offset_mut().take();
                 emit_island_if_needed(buffer, state);
             };
 
@@ -947,7 +965,7 @@ impl<I: VCodeInst> VCode<I> {
                 trace!(" -> entry block");
                 buffer.start_srcloc(Default::default());
                 for inst in &self.abi.gen_prologue() {
-                    do_emit(&inst, &mut disasm, &mut buffer, &mut state);
+                    do_aux_emit(&inst, &mut disasm, &mut buffer, &mut state);
                 }
                 buffer.end_srcloc();
             }
@@ -976,11 +994,24 @@ impl<I: VCodeInst> VCode<I> {
                 last_offset = Some(cur_offset);
             }
 
+            // Attribute any regalloc edits preceding the block's first
+            // instruction to that instruction, rather than to whichever
+            // unrelated block happened to be emitted just before this one
+            // (e.g. when cold blocks are sunk to the end of the function).
+            let first_srcloc = self.srclocs[self.block_ranges.get(block.index()).start];
+            if cur_srcloc != Some(first_srcloc) {
+                if cur_srcloc.is_some() {
+                    buffer.end_srcloc();
+                }
+                buffer.start_srcloc(first_srcloc);
+                cur_srcloc = Some(first_srcloc);
+            }
+
             if let Some(block_start) = I::gen_block_start(
                 self.block_order.is_indirect_branch_target(block),
                 is_forward_edge_cfi_enabled,
             ) {
-                do_emit(&block_start, &mut disasm, &mut buffer, &mut state);
+                do_aux_emit(&block_start, &mut disasm, &mut buffer, &mut state);
             }
 
             for inst_or_edit in regalloc.block_insts_and_edits(&self, block) {
@@ -1034,7 +1065,7 @@ impl<I: VCodeInst> VCode<I> {
                                 (user_stack_map, user_stack_map_disasm)
                             };
 
-                            state.pre_safepoint(user_stack_map);
+                            state.stack_map_emitter().pre_safepoint(user_stack_map);
 
                             user_stack_map_disasm
                         } else {
@@ -1043,13 +1074,16 @@ impl<I: VCodeInst> VCode<I> {
 
                         // Place debug tags in the emission buffer
                         // either at the offset prior to the
-                        // instruction or after the instruction,
-                        // depending on whether this is a call. See
-                        // the documentation on [`MachDebugTagPos`]
+                        // instruction or at the return address of the
+                        // call, depending on whether this is a call.
+                        // See the documentation on [`MachDebugTagPos`]
                         // for details on why.
                         let mut debug_tag_disasm = None;
                         let mut place_debug_tags =
-                            |this: &VCode<I>, pos: MachDebugTagPos, buffer: &mut MachBuffer<I>| {
+                            |this: &VCode<I>,
+                             pos: MachDebugTagPos,
+                             offset: CodeOffset,
+                             buffer: &mut MachBuffer<I>| {
                                 // As above, translate the forward instruction
                                 // index to a backward index for the lookup.
                                 let debug_tag_range = {
@@ -1065,18 +1099,19 @@ impl<I: VCodeInst> VCode<I> {
                                         debug_tag_disasm =
                                             Some(format!("  ; ^-- debug @ {pos:?}: {tags:?}"));
                                     }
-                                    buffer.push_debug_tags(pos, tags);
+                                    buffer.push_debug_tags_at(offset, pos, tags);
                                 }
                             };
                         let debug_tag_pos =
                             if self.insts[iix.index()].call_type() == CallType::Regular {
-                                MachDebugTagPos::Post
+                                MachDebugTagPos::PostCall
                             } else {
                                 MachDebugTagPos::Pre
                             };
 
                         if debug_tag_pos == MachDebugTagPos::Pre {
-                            place_debug_tags(&self, debug_tag_pos, &mut buffer);
+                            let offset = buffer.cur_offset();
+                            place_debug_tags(&self, debug_tag_pos, offset, &mut buffer);
                         }
 
                         // If the instruction we are about to emit is
@@ -1086,7 +1121,7 @@ impl<I: VCodeInst> VCode<I> {
                         if self.insts[iix.index()].is_term() == MachTerminator::Ret {
                             log::trace!("emitting epilogue");
                             for inst in self.abi.gen_epilogue() {
-                                do_emit(&inst, &mut disasm, &mut buffer, &mut state);
+                                do_aux_emit(&inst, &mut disasm, &mut buffer, &mut state);
                             }
                         } else {
                             // Update the operands for this inst using the
@@ -1121,10 +1156,21 @@ impl<I: VCodeInst> VCode<I> {
                                 &mut state,
                             );
 
-                            // Place post-position tags at the instruction's
-                            // end, before any island that follows it.
-                            if debug_tag_pos == MachDebugTagPos::Post {
-                                place_debug_tags(&self, debug_tag_pos, &mut buffer);
+                            // Place post-call tags at the call's return
+                            // address, as recorded by the backend while
+                            // emitting the call.
+                            let post_call_offset = state.post_call_debug_tag_offset_mut().take();
+                            if debug_tag_pos == MachDebugTagPos::PostCall {
+                                let offset = post_call_offset.expect(
+                                    "emission of a call instruction must record its post-call \
+                                     debug tag offset",
+                                );
+                                place_debug_tags(&self, debug_tag_pos, offset, &mut buffer);
+                            } else {
+                                debug_assert!(
+                                    post_call_offset.is_none(),
+                                    "post-call debug tag offset recorded by a non-call instruction"
+                                );
                             }
                             emit_island_if_needed(&mut buffer, &mut state);
 
@@ -1150,21 +1196,21 @@ impl<I: VCodeInst> VCode<I> {
                                 debug_assert_eq!(from.class(), to.class());
                                 let ty = I::canonical_type_for_rc(from.class());
                                 let mv = I::gen_move(to_rreg, from_rreg, ty);
-                                do_emit(&mv, &mut disasm, &mut buffer, &mut state);
+                                do_aux_emit(&mv, &mut disasm, &mut buffer, &mut state);
                             }
                             (Some(from), None) => {
                                 // Spill from register to spillslot.
                                 let to = to.as_stack().unwrap();
                                 let from_rreg = RealReg::from(from);
                                 let spill = self.abi.gen_spill(to, from_rreg);
-                                do_emit(&spill, &mut disasm, &mut buffer, &mut state);
+                                do_aux_emit(&spill, &mut disasm, &mut buffer, &mut state);
                             }
                             (None, Some(to)) => {
                                 // Load from spillslot to register.
                                 let from = from.as_stack().unwrap();
                                 let to_rreg = Writable::from_reg(RealReg::from(to));
                                 let reload = self.abi.gen_reload(to_rreg, from);
-                                do_emit(&reload, &mut disasm, &mut buffer, &mut state);
+                                do_aux_emit(&reload, &mut disasm, &mut buffer, &mut state);
                             }
                             (None, None) => {
                                 panic!("regalloc2 should have eliminated stack-to-stack moves!");
@@ -1252,8 +1298,18 @@ impl<I: VCodeInst> VCode<I> {
         // Store metadata about frame layout in the MachBuffer.
         buffer.set_frame_layout(self.abi.frame_slot_metadata());
 
+        let (offsets, refs) = buffer.finish(ctrl_plane);
+        let constants = rodata
+            .filter(|_| !refs.is_empty())
+            .map(|rodata| MachConstantsFinalized {
+                buffer: rodata.finish(&self.constants, ctrl_plane),
+                offsets,
+                refs,
+            });
+
         Ok(EmitResult {
-            buffer: buffer.finish(&self.constants, ctrl_plane),
+            buffer: text.finish(&self.constants, ctrl_plane),
+            constants,
             bb_offsets,
             bb_edges,
             disasm: if want_disasm { Some(disasm) } else { None },
@@ -1701,6 +1757,10 @@ impl<I: VCodeInst> RegallocFunction for VCode<I> {
         // `Loop` pseudo-instruction aggregates all Operands so pinned
         // vregs (RealRegs) may occur more than once.
         true
+    }
+
+    fn is_block_cold(&self, block: BlockIndex) -> bool {
+        self.block_order.is_cold(block)
     }
 }
 

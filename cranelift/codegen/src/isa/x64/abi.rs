@@ -35,8 +35,11 @@ impl X64ABIMachineSpec {
             // Touch the current page by storing an immediate zero.
             // mov  [rsp], 0
             insts.push(Inst::External {
-                inst: asm::inst::movl_mi::new(Amode::imm_reg(0, regs::rsp()), 0i32.cast_unsigned())
-                    .into(),
+                inst: asm::inst::mov_mi32::new(
+                    Amode::imm_reg(0, regs::rsp()),
+                    0i32.cast_unsigned(),
+                )
+                .into(),
             });
         }
 
@@ -115,12 +118,13 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             next_stack = 32;
         }
 
-        let ret_area_ptr = if add_ret_area_ptr {
+        // In the SystemV and WindowsFastcall ABIs, the return area pointer is the first
+        // argument, and for the Winch ABI we do the same for simplicity's sake. In the Tail
+        // ABI, it instead comes *after* all other arguments (see below).
+        let ret_area_ptr = if add_ret_area_ptr && !is_tail {
             debug_assert_eq!(args_or_rets, ArgsOrRets::Args);
             next_gpr += 1;
             next_param_idx += 1;
-            // In the SystemV and WindowsFastcall ABIs, the return area pointer is the first
-            // argument. For the Tail and Winch ABIs we do the same for simplicity sake.
             Some(ABIArg::reg(
                 get_intreg_for_arg(call_conv, 0, 0)
                     .unwrap()
@@ -398,6 +402,34 @@ impl ABIMachineSpec for X64ABIMachineSpec {
                 }
             }
         }
+        // In the Tail ABI, the return area pointer is passed after all other
+        // arguments.
+        let ret_area_ptr = if add_ret_area_ptr && is_tail {
+            debug_assert_eq!(args_or_rets, ArgsOrRets::Args);
+            Some(
+                match get_intreg_for_arg(call_conv, next_gpr, next_param_idx) {
+                    Some(reg) => ABIArg::reg(
+                        reg.to_real_reg().unwrap(),
+                        types::I64,
+                        ir::ArgumentExtension::None,
+                        ir::ArgumentPurpose::Normal,
+                    ),
+                    None => {
+                        next_stack = align_to(next_stack, 8);
+                        let offset = next_stack as i64;
+                        next_stack += 8;
+                        ABIArg::stack(
+                            offset,
+                            types::I64,
+                            ir::ArgumentExtension::None,
+                            ir::ArgumentPurpose::Normal,
+                        )
+                    }
+                },
+            )
+        } else {
+            ret_area_ptr
+        };
         let extra_arg_idx = if let Some(ret_area_ptr) = ret_area_ptr {
             args.push_non_formal(ret_area_ptr);
             Some(args.args().len() - 1)
@@ -492,7 +524,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
     fn gen_stack_lower_bound_trap(limit_reg: Reg) -> SmallInstVec<Self::I> {
         smallvec![
             Inst::External {
-                inst: asm::inst::cmpq_rm::new(Gpr::unwrap_new(limit_reg), Gpr::RSP,).into(),
+                inst: asm::inst::cmp_rm64::new(Gpr::unwrap_new(limit_reg), Gpr::RSP,).into(),
             },
             Inst::TrapIf {
                 // NBE == "> unsigned"; args above are reversed; this tests limit_reg > rsp.
@@ -502,10 +534,17 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         ]
     }
 
+    fn gen_stack_lower_bound_jump(limit_reg: Reg, handler: &ExternalName) -> SmallInstVec<Self::I> {
+        smallvec![Inst::StackLimitJump {
+            limit: limit_reg,
+            handler: Box::new(handler.clone()),
+        }]
+    }
+
     fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Self::I {
         let mem: SyntheticAmode = mem.into();
         Inst::External {
-            inst: asm::inst::leaq_rm::new(into_reg, mem).into(),
+            inst: asm::inst::lea_rm64::new(into_reg, mem).into(),
         }
     }
 
@@ -519,22 +558,32 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         regs::r10()
     }
 
-    fn gen_load_base_offset(into_reg: Writable<Reg>, base: Reg, offset: i32, ty: Type) -> Self::I {
+    fn gen_load_base_offset(
+        into_reg: Writable<Reg>,
+        base: Reg,
+        offset: i32,
+        ty: Type,
+    ) -> SmallInstVec<Self::I> {
         // Only ever used for I64s, F128s and vectors; if that changes, see if
         // the ExtKind below needs to be changed.
         assert!(ty == I64 || ty.is_vector() || ty == F128);
         let mem = Amode::imm_reg(offset, base);
-        Inst::load(ty, mem, into_reg, ExtKind::None)
+        smallvec![Inst::load(ty, mem, into_reg, ExtKind::None)]
     }
 
-    fn gen_store_base_offset(base: Reg, offset: i32, from_reg: Reg, ty: Type) -> Self::I {
+    fn gen_store_base_offset(
+        base: Reg,
+        offset: i32,
+        from_reg: Reg,
+        ty: Type,
+    ) -> SmallInstVec<Self::I> {
         let ty = match ty {
             // See `gen_load_stack`.
             types::F16 | types::I8X2 => types::F32,
             _ => ty,
         };
         let mem = Amode::imm_reg(offset, base);
-        Inst::store(ty, from_reg, mem)
+        smallvec![Inst::store(ty, from_reg, mem)]
     }
 
     fn gen_sp_reg_adjust(amount: i32) -> SmallInstVec<Self::I> {
@@ -560,7 +609,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // `push %rbp`
         // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
         insts.push(Inst::External {
-            inst: asm::inst::pushq_o::new(r_rbp).into(),
+            inst: asm::inst::push_o64::new(r_rbp).into(),
         });
 
         if flags.unwind_info() {
@@ -574,7 +623,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // `mov %rsp, %rbp`
         // RSP is now 0 % 16
         insts.push(Inst::External {
-            inst: asm::inst::movq_mr::new(w_rbp, r_rsp).into(),
+            inst: asm::inst::mov_mr64::new(w_rbp, r_rsp).into(),
         });
 
         insts
@@ -587,16 +636,12 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         _frame_layout: &FrameLayout,
     ) -> SmallInstVec<Self::I> {
         let rbp = Gpr::RBP;
-        let rsp = Gpr::RSP;
 
+        // RSP was already restored from RBP in `gen_clobber_restore`.
         let mut insts = SmallVec::new();
-        // `mov %rbp, %rsp`
-        insts.push(Inst::External {
-            inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
-        });
         // `pop %rbp`
         insts.push(Inst::External {
-            inst: asm::inst::popq_o::new(Writable::from_reg(rbp)).into(),
+            inst: asm::inst::pop_o64::new(Writable::from_reg(rbp)).into(),
         });
         insts
     }
@@ -613,10 +658,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             _ => 0,
         };
         let inst = if stack_bytes_to_pop == 0 {
-            asm::inst::retq_zo::new().into()
+            asm::inst::ret_zo::new().into()
         } else {
             let stack_bytes_to_pop = u16::try_from(stack_bytes_to_pop).unwrap();
-            asm::inst::retq_i::new(stack_bytes_to_pop).into()
+            asm::inst::ret_i::new(stack_bytes_to_pop).into()
         };
         smallvec![Inst::External { inst }]
     }
@@ -680,9 +725,8 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // This is emitted before the incoming argument area is resized below so
         // that the CFA is defined in terms of RBP while the saved RBP and return
         // address are being moved: RBP keeps pointing at the original copies
-        // until both have been moved, and then points at the new copies. In both
-        // cases the caller's frame is `setup_area_size` above RBP, and the
-        // clobbers are just below RBP.
+        // until both have been moved. Once RBP points at the new copies, the
+        // distance from RBP to the caller's stack pointer increases.
         if flags.unwind_info() && frame_layout.setup_area_size > 0 {
             insts.push(Inst::Unwind {
                 inst: UnwindInst::DefineNewFrame {
@@ -709,16 +753,18 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             // Move the saved frame pointer down by `incoming_args_diff`.
             let addr = Amode::imm_reg(incoming_args_diff, regs::rsp());
             let r11 = Writable::from_reg(Gpr::R11);
-            let inst = asm::inst::movq_rm::new(r11, addr).into();
+            let inst = asm::inst::mov_rm64::new(r11, addr).into();
             insts.push(Inst::External { inst });
-            let inst = asm::inst::movq_mr::new(Amode::imm_reg(0, regs::rsp()), r11.to_reg()).into();
+            let inst =
+                asm::inst::mov_mr64::new(Amode::imm_reg(0, regs::rsp()), r11.to_reg()).into();
             insts.push(Inst::External { inst });
 
             // Move the saved return address down by `incoming_args_diff`.
             let addr = Amode::imm_reg(incoming_args_diff + 8, regs::rsp());
-            let inst = asm::inst::movq_rm::new(r11, addr).into();
+            let inst = asm::inst::mov_rm64::new(r11, addr).into();
             insts.push(Inst::External { inst });
-            let inst = asm::inst::movq_mr::new(Amode::imm_reg(8, regs::rsp()), r11.to_reg()).into();
+            let inst =
+                asm::inst::mov_mr64::new(Amode::imm_reg(8, regs::rsp()), r11.to_reg()).into();
             insts.push(Inst::External { inst });
 
             // Now that the saved frame pointer and return address have been
@@ -726,8 +772,15 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             let rbp = Gpr::RBP;
             let rsp = Gpr::RSP;
             insts.push(Inst::External {
-                inst: asm::inst::movq_mr::new(Writable::from_reg(rbp), rsp).into(),
+                inst: asm::inst::mov_mr64::new(Writable::from_reg(rbp), rsp).into(),
             });
+            if flags.unwind_info() {
+                insts.push(Inst::Unwind {
+                    inst: UnwindInst::FrameRecordMoved {
+                        size: incoming_args_diff as u32,
+                    },
+                });
+            }
         }
 
         // Adjust the stack pointer downward for clobbers and the function fixed
@@ -812,17 +865,13 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             cur_offset += ty.bytes();
         }
 
-        let stack_size = frame_layout.fixed_frame_storage_size
-            + frame_layout.clobber_size
-            + frame_layout.outgoing_args_size;
-
-        // Adjust RSP back upward.
-        if stack_size > 0 {
-            let rsp = Writable::from_reg(regs::rsp());
-            let stack_size = i32::try_from(stack_size)
-                .expect("`stack_size` is too large to fit in a 32-bit immediate");
-            insts.push(Inst::addq_mi(rsp, stack_size));
-        }
+        // Pop the clobber area and the fixed frame by restoring RSP from RBP.
+        // x64 always sets up a frame pointer (see `compute_frame_layout`), so
+        // this is cheaper than adding the frame size back to RSP.
+        // `mov %rbp, %rsp`
+        insts.push(Inst::External {
+            inst: asm::inst::mov_mr64::new(Writable::from_reg(Gpr::RSP), Gpr::RBP).into(),
+        });
 
         insts
     }

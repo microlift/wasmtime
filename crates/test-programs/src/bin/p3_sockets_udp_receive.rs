@@ -1,8 +1,4 @@
-use test_programs::p3::wasi::sockets::types::{ErrorCode, IpAddressFamily, UdpSocket};
-
-struct Component;
-
-test_programs::p3::export!(Component);
+use wasip3::sockets::types::{ErrorCode, IpAddressFamily, UdpSocket};
 
 // Receive requires the socket to be bound.
 async fn test_udp_receive_without_bind_or_connect(family: IpAddressFamily) {
@@ -16,13 +12,12 @@ async fn test_udp_receive_without_bind_or_connect(family: IpAddressFamily) {
     assert!(matches!(sock.get_remote_address(), Err(_)));
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         test_udp_receive_without_bind_or_connect(IpAddressFamily::Ipv4).await;
         test_udp_receive_without_bind_or_connect(IpAddressFamily::Ipv6).await;
 
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

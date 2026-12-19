@@ -279,3 +279,9 @@ pub fn pretty_print_vreg_vector(reg: Reg, size: VectorSize) -> String {
 pub fn pretty_print_vreg_element(reg: Reg, idx: usize, size: ScalarSize) -> String {
     show_vreg_element(reg, idx as u8, size)
 }
+
+/// Tail conventions pass arguments in x9 but leave x1 free. Matching-signature
+/// tail calls in platform conventions can use x1 for an argument instead.
+pub(crate) fn return_call_dest_reg(call_conv: crate::isa::CallConv) -> u8 {
+    if call_conv.is_tail() { 1 } else { 9 }
+}

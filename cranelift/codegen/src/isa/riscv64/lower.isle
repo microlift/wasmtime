@@ -104,14 +104,7 @@
 
 ;; I128 cases
 (rule 7 (lower (iadd $I128 x y))
-  (let ((low XReg (rv_add (value_regs_get x 0) (value_regs_get y 0)))
-        ;; compute carry.
-        (carry XReg (rv_sltu low (value_regs_get y 0)))
-        ;;
-        (high_tmp XReg (rv_add (value_regs_get x 1) (value_regs_get y 1)))
-        ;; add carry.
-        (high XReg (rv_add high_tmp carry)))
-    (value_regs low high)))
+  (add_i128 x y))
 
 ;; SIMD Vectors
 (rule 8 (lower (iadd (ty_supported_vec ty) x y))
@@ -320,37 +313,157 @@
         (_ InstOutput (gen_trapif (cmp_ltu tmp x) tc)))
     tmp))
 
-;;;; Rules for uadd_overflow ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; Add with carry-in and subtract with borrow-in ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;; For i64, we can use the fact that if a + b < a, then overflow occurred
-(rule 0 (lower (uadd_overflow $I64 x y))
-  (let ((sum XReg (rv_add x y))
-        (overflow XReg (rv_sltu sum x)))
-    (output_pair sum overflow)))
+;; The incoming CLIF boolean is an i8. Ignore its undefined upper bits.
+(decl carry_bit (Value) XReg)
+(rule (carry_bit c) (rv_snez (zext c)))
 
-;; i32 case (on RV64 use addw to detect 32-bit overflow correctly)
-(rule 1 (lower (uadd_overflow $I32 x y))
-  (let ((x64 XReg (zext x))
-        (y64 XReg (zext y))
-        (sum XReg (rv_add x64 y64))
-        (overflow XReg (rv_srli sum (imm12_const 32))))
-    (output_pair sum overflow)))
+(decl carry_result (AluOPRRR XReg XReg XReg) XReg)
+(rule (carry_result op x y c) (alu_rrr op (alu_rrr op x y) c))
 
-;; For i128, we need to handle the high and low parts separately
-(rule 2 (lower (uadd_overflow $I128 x y))
-  (let ((x_regs ValueRegs x)
-        (y_regs ValueRegs y)
-        (x_lo XReg (value_regs_get x_regs 0))
-        (x_hi XReg (value_regs_get x_regs 1))
-        (y_lo XReg (value_regs_get y_regs 0))
-        (y_hi XReg (value_regs_get y_regs 1))
-        (sum_lo XReg (rv_add x_lo y_lo))
-        (carry XReg (rv_sltu sum_lo x_lo))
-        (sum_hi XReg (rv_add x_hi y_hi))
-        (sum_hi_with_carry XReg (rv_add sum_hi carry))
-        (overflow XReg (rv_or (rv_sltu sum_hi_with_carry x_hi)
-                              (rv_and carry (rv_seqz (rv_xor sum_hi_with_carry x_hi))))))
-    (output_pair (value_regs sum_lo sum_hi_with_carry) overflow)))
+(decl lower_carry (bool Type AluOPRRR ExtendOp Value Value XReg) InstOutput)
+(rule (lower_carry false _ op _ x y c)
+      (output_pair (carry_result op x y c) (value_regs_invalid)))
+
+;; The sum of two zero-extended narrow inputs and a carry fits in XLEN.
+;; For subtraction, the wide result is negative exactly when a borrow occurred.
+(rule (lower_carry true (fits_in_32 ty) (AluOPRRR.Add) (ExtendOp.Zero) x y c)
+      (let ((r XReg (carry_result (AluOPRRR.Add) (zext x) (zext y) c)))
+        (output_pair r (rv_srli r (imm_from_bits (ty_bits ty))))))
+(rule (lower_carry true (fits_in_32 _) (AluOPRRR.Sub) (ExtendOp.Zero) x y b)
+      (let ((r XReg (carry_result (AluOPRRR.Sub) (zext x) (zext y) b)))
+        (output_pair r (rv_slt r (zero_reg)))))
+
+;; At XLEN either step can produce carry or borrow.
+(rule 1 (lower_carry true $I64 (AluOPRRR.Add) (ExtendOp.Zero) x y c)
+      (let ((sum XReg (rv_add x y))
+            (r XReg (rv_add sum c)))
+        (output_pair r (rv_or (rv_sltu sum x) (rv_sltu r sum)))))
+(rule 1 (lower_carry true $I64 (AluOPRRR.Sub) (ExtendOp.Zero) x y b)
+      (let ((diff XReg (rv_sub x y))
+            (r XReg (rv_sub diff b)))
+        (output_pair r (rv_or (rv_sltu x y) (rv_sltu diff b)))))
+
+;; Signed overflow is determined by the input signs and the final result sign,
+;; even when carry-in cancels overflow in the intermediate sum or difference.
+(decl carry_sign_bit (Type XReg) XReg)
+(rule 1 (carry_sign_bit $I64 bits) (rv_srli bits (imm12_const 63)))
+(rule (carry_sign_bit (fits_in_32 ty) bits)
+      (rv_andi (rv_srli bits (imm_from_bits (ty_shift_mask ty))) (imm12_const 1)))
+
+(decl signed_overflow_bit (Type AluOPRRR XReg XReg XReg) XReg)
+(rule (signed_overflow_bit ty (AluOPRRR.Add) x y r)
+      (carry_sign_bit ty (rv_and (rv_xor x r) (rv_xor y r))))
+(rule (signed_overflow_bit ty (AluOPRRR.Sub) x y r)
+      (carry_sign_bit ty (rv_and (rv_xor x r) (rv_xor x y))))
+
+(rule (lower_carry true ty op (ExtendOp.Signed) x y c)
+      (let ((r XReg (carry_result op x y c)))
+        (output_pair r (signed_overflow_bit ty op x y r))))
+
+(rule (lower i @ (uadd_overflow_cin (fits_in_64 ty) x y c))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Add) (ExtendOp.Zero) x y (carry_bit c)))
+(rule (lower i @ (sadd_overflow_cin (fits_in_64 ty) x y c))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Add) (ExtendOp.Signed) x y (carry_bit c)))
+(rule (lower i @ (usub_overflow_bin (fits_in_64 ty) x y b))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Sub) (ExtendOp.Zero) x y (carry_bit b)))
+(rule (lower i @ (ssub_overflow_bin (fits_in_64 ty) x y b))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Sub) (ExtendOp.Signed) x y (carry_bit b)))
+
+;;;; Rules for `{u,s}{add,sub}_overflow` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl add_i128 (ValueRegs ValueRegs) ValueRegs)
+(rule (add_i128 x y)
+      (let ((low XReg (rv_add (value_regs_get x 0) (value_regs_get y 0)))
+            (carry XReg (rv_sltu low (value_regs_get y 0)))
+            (high_tmp XReg (rv_add (value_regs_get x 1) (value_regs_get y 1)))
+            (high XReg (rv_add high_tmp carry)))
+        (value_regs low high)))
+
+(decl lower_overflow (bool Type AluOPRRR ExtendOp Value Value) InstOutput)
+
+(rule (lower_overflow false (fits_in_64 _) op _ x y)
+      (output_pair (alu_rrr op x y) (value_regs_invalid)))
+(rule 1 (lower_overflow false $I128 (AluOPRRR.Add) _ x y)
+      (output_pair (add_i128 x y) (value_regs_invalid)))
+(rule 1 (lower_overflow false $I128 (AluOPRRR.Sub) _ x y)
+      (output_pair (sub_i128 x y) (value_regs_invalid)))
+
+;; Zero-extend narrow inputs to clear undefined upper bits; the sum or
+;; difference fits in XLEN.
+(rule (lower_overflow true (fits_in_32 ty) (AluOPRRR.Add) (ExtendOp.Zero) x y)
+      (let ((r XReg (rv_add (zext x) (zext y))))
+        (output_pair r (rv_srli r (imm_from_bits (ty_bits ty))))))
+(rule (lower_overflow true (fits_in_32 _) (AluOPRRR.Sub) (ExtendOp.Zero) x y)
+      (let ((r XReg (rv_sub (zext x) (zext y))))
+        (output_pair r (rv_slt r (zero_reg)))))
+
+(rule 1 (lower_overflow true $I64 (AluOPRRR.Add) (ExtendOp.Zero) x y)
+      (let ((r XReg (rv_add x y)))
+        (output_pair r (rv_sltu r x))))
+(rule 1 (lower_overflow true $I64 (AluOPRRR.Sub) (ExtendOp.Zero) x y)
+      (let ((r XReg (rv_sub x y)))
+        (output_pair r (rv_sltu x y))))
+
+;; Either high-word step can overflow when folding in the low-word carry or
+;; borrow.
+(rule 1 (lower_overflow true $I128 (AluOPRRR.Add) (ExtendOp.Zero) x y)
+      (let ((x_regs ValueRegs x)
+            (y_regs ValueRegs y)
+            (x_lo XReg (value_regs_get x_regs 0))
+            (x_hi XReg (value_regs_get x_regs 1))
+            (y_lo XReg (value_regs_get y_regs 0))
+            (y_hi XReg (value_regs_get y_regs 1))
+            (r_lo XReg (rv_add x_lo y_lo))
+            (carry XReg (rv_sltu r_lo x_lo))
+            (sum_hi XReg (rv_add x_hi y_hi))
+            (r_hi XReg (rv_add sum_hi carry))
+            (of XReg (rv_or (rv_sltu sum_hi x_hi) (rv_sltu r_hi sum_hi))))
+        (output_pair (value_regs r_lo r_hi) of)))
+(rule 1 (lower_overflow true $I128 (AluOPRRR.Sub) (ExtendOp.Zero) x y)
+      (let ((x_regs ValueRegs x)
+            (y_regs ValueRegs y)
+            (x_lo XReg (value_regs_get x_regs 0))
+            (x_hi XReg (value_regs_get x_regs 1))
+            (y_lo XReg (value_regs_get y_regs 0))
+            (y_hi XReg (value_regs_get y_regs 1))
+            (r_lo XReg (rv_sub x_lo y_lo))
+            (borrow XReg (rv_sltu x_lo y_lo))
+            (diff_hi XReg (rv_sub x_hi y_hi))
+            (r_hi XReg (rv_sub diff_hi borrow))
+            (of XReg (rv_or (rv_sltu x_hi y_hi) (rv_sltu diff_hi borrow))))
+        (output_pair (value_regs r_lo r_hi) of)))
+
+;; Narrow signed addition and subtraction can operate directly on unextended
+;; registers because upper bits do not propagate into the sign bit. For i128,
+;; signed overflow depends only on the high-word input and final result signs.
+(rule (lower_overflow true (fits_in_64 ty) op (ExtendOp.Signed) x y)
+      (let ((r XReg (alu_rrr op x y)))
+        (output_pair r (signed_overflow_bit ty op x y r))))
+(rule 1 (lower_overflow true $I128 (AluOPRRR.Add) (ExtendOp.Signed) x y)
+      (let ((x_regs ValueRegs x)
+            (y_regs ValueRegs y)
+            (r ValueRegs (add_i128 x_regs y_regs))
+            (of XReg (signed_overflow_bit $I64 (AluOPRRR.Add)
+                       (value_regs_get x_regs 1) (value_regs_get y_regs 1) (value_regs_get r 1))))
+        (output_pair r of)))
+(rule 1 (lower_overflow true $I128 (AluOPRRR.Sub) (ExtendOp.Signed) x y)
+      (let ((x_regs ValueRegs x)
+            (y_regs ValueRegs y)
+            (r ValueRegs (sub_i128 x_regs y_regs))
+            (of XReg (signed_overflow_bit $I64 (AluOPRRR.Sub)
+                       (value_regs_get x_regs 1) (value_regs_get y_regs 1) (value_regs_get r 1))))
+        (output_pair r of)))
+
+(rule (lower i @ (uadd_overflow ty x y))
+      (lower_overflow (second_result_used i) ty (AluOPRRR.Add) (ExtendOp.Zero) x y))
+(rule (lower i @ (sadd_overflow ty x y))
+      (lower_overflow (second_result_used i) ty (AluOPRRR.Add) (ExtendOp.Signed) x y))
+(rule (lower i @ (usub_overflow ty x y))
+      (lower_overflow (second_result_used i) ty (AluOPRRR.Sub) (ExtendOp.Zero) x y))
+(rule (lower i @ (ssub_overflow ty x y))
+      (lower_overflow (second_result_used i) ty (AluOPRRR.Sub) (ExtendOp.Signed) x y))
 
 ;;;; Rules for `isub` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Base case, simply subtracting things in registers.
@@ -573,6 +686,41 @@
 
 (rule 4 (lower (umulhi (ty_supported_vec ty) x (splat _ y)))
   (rv_vmulhu_vx x y (unmasked) ty))
+
+;;;; Rules for `{u,s}mul_overflow` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl lower_umul_overflow (bool Type Value Value) InstOutput)
+(rule (lower_umul_overflow false (fits_in_64 _) x y)
+  (output_pair (rv_mul x y) (value_regs_invalid)))
+(rule (lower_umul_overflow true (fits_in_32 ty) x y)
+  (let ((r XReg (rv_mul (zext x) (zext y)))
+        (of XReg (rv_snez (rv_srli r (imm_from_bits (ty_bits ty))))))
+    (output_pair r of)))
+(rule 1 (lower_umul_overflow true $I64 x y)
+  (let ((lo XReg (rv_mul x y))
+        (hi XReg (rv_mulhu x y)))
+    (output_pair lo (rv_snez hi))))
+
+(decl lower_smul_overflow (bool Type Value Value) InstOutput)
+(rule (lower_smul_overflow false (fits_in_64 _) x y)
+  (output_pair (rv_mul x y) (value_regs_invalid)))
+(rule (lower_smul_overflow true (fits_in_32 ty) x y)
+  (let ((r XReg (rv_mul (sext x) (sext y)))
+        (shift Imm12 (imm_from_bits (u64_wrapping_sub 64 (ty_bits ty))))
+        (trunc_sext XReg (rv_srai (rv_slli r shift) shift))
+        (of XReg (rv_snez (rv_xor r trunc_sext))))
+    (output_pair r of)))
+(rule 1 (lower_smul_overflow true $I64 x y)
+  (let ((lo XReg (rv_mul x y))
+        (hi XReg (rv_mulh x y))
+        (sign XReg (rv_srai lo (imm12_const 63)))
+        (of XReg (rv_snez (rv_xor hi sign))))
+    (output_pair lo of)))
+
+(rule (lower i @ (umul_overflow ty x y))
+  (lower_umul_overflow (second_result_used i) ty x y))
+(rule (lower i @ (smul_overflow ty x y))
+  (lower_smul_overflow (second_result_used i) ty x y))
 
 ;;;; Rules for `udiv` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -3005,34 +3153,42 @@
 
 ;;;; Rules for `swizzle` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule 0 (lower (swizzle (ty_supported_vec ty) x y))
-  (rv_vrgather_vv x y (unmasked) ty))
+;; `vrgather` only zeroes lanes whose index is `>= VLMAX`, whereas `swizzle`
+;; requires `0` for indices `>= 16` even when `VLEN >= 256` (`VLMAX >= 32`).
+(rule 0 (lower (swizzle (ty_supported_vec ty @ $I8X16) x y))
+  (if-let zero (i8_to_imm5 0))
+  (if-let max_lane (i8_to_imm5 15))
+  (let ((gathered VReg (rv_vrgather_vv x y (unmasked) ty))
+        (oob VReg (rv_vmsgtu_vi y max_lane (unmasked) ty)))
+    (rv_vmerge_vim gathered zero oob ty)))
 
-(rule 1 (lower (swizzle (ty_supported_vec ty) x (splat _ y)))
-  ;; The upper bits of an `i8`/`i16`/`i32` value are not guaranteed to be
-  ;; zero, and `vrgather.vx` uses the full scalar register as the index.
-  ;; Zero-extend the index first so out-of-range upper bits can't change the
-  ;; result.
-  (rv_vrgather_vx x (zext y) (unmasked) ty))
+(rule 1 (lower (swizzle (ty_supported_vec ty @ $I8X16) x (splat _ y)))
+  ;; Zero-extend `y` because `i8` upper bits are undefined, and zero the result
+  ;; when `y >= 16`.
+  (let ((idx XReg (zext y))
+        (in_bounds XReg (rv_sltiu idx (imm12_const 16)))
+        (mask XReg (rv_neg in_bounds))
+        (gathered VReg (rv_vrgather_vx x idx (unmasked) ty)))
+    (rv_vand_vx gathered mask (unmasked) ty)))
 
-(rule 2 (lower (swizzle (ty_supported_vec ty) x y))
+(rule 2 (lower (swizzle (ty_supported_vec ty @ $I8X16) x y))
   (if-let y_imm (replicated_uimm5 y))
+  (if-let true (u8_lt (uimm5_bits y_imm) 16))
   (rv_vrgather_vi x y_imm (unmasked) ty))
 
 ;;;; Rules for `shuffle` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;; Use a vrgather to load all 0-15 lanes from x. And then modify the mask to load all
-;; 16-31 lanes from y. Finally, use a vor to combine the two vectors.
-;;
-;; vrgather will insert a 0 for lanes that are out of bounds, so we can let it load
-;; negative and out of bounds indexes.
+;; Immediate shuffle indices are in `0..31`; `idx & 15` gives the source lane in
+;; `0..15` for both `x` and `y` (`idx - 16 == idx & 15` on `16..31`), and
+;; `vmsgtu.vi` selects `y` when `idx > 15`.
 (rule (lower (shuffle (ty_supported_vec ty @ $I8X16) x y (vconst_from_immediate mask)))
-  (if-let neg16 (i8_to_imm5 -16))
-  (let ((x_mask VReg (gen_constant ty mask))
-        (x_lanes VReg (rv_vrgather_vv x x_mask (unmasked) ty))
-        (y_mask VReg (rv_vadd_vi x_mask neg16 (unmasked) ty))
-        (y_lanes VReg (rv_vrgather_vv y y_mask (unmasked) ty)))
-    (rv_vor_vv x_lanes y_lanes (unmasked) ty)))
+  (if-let max_lane (i8_to_imm5 15))
+  (let ((raw_mask VReg (gen_constant ty mask))
+        (idx VReg (rv_vand_vi raw_mask max_lane (unmasked) ty))
+        (x_lanes VReg (rv_vrgather_vv x idx (unmasked) ty))
+        (y_lanes VReg (rv_vrgather_vv y idx (unmasked) ty))
+        (sel_y VReg (rv_vmsgtu_vi raw_mask max_lane (unmasked) ty)))
+    (rv_vmerge_vvm x_lanes y_lanes sel_y ty)))
 
 ;;;; Rules for `swiden_high` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

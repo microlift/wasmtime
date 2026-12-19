@@ -1,8 +1,4 @@
-use test_programs::p3::wasi::sockets::types::{ErrorCode, IpAddressFamily, UdpSocket};
-
-struct Component;
-
-test_programs::p3::export!(Component);
+use wasip3::sockets::types::{ErrorCode, IpAddressFamily, UdpSocket};
 
 fn test_udp_sockopt_defaults(family: IpAddressFamily) {
     let sock = UdpSocket::create(family).unwrap();
@@ -51,8 +47,8 @@ fn test_udp_sockopt_readback(family: IpAddressFamily) {
     assert_eq!(sock.get_send_buffer_size().unwrap(), 0x10000);
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         test_udp_sockopt_defaults(IpAddressFamily::Ipv4);
         test_udp_sockopt_defaults(IpAddressFamily::Ipv6);
 
@@ -61,8 +57,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
 
         test_udp_sockopt_readback(IpAddressFamily::Ipv4);
         test_udp_sockopt_readback(IpAddressFamily::Ipv6);
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

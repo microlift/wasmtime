@@ -1,6 +1,14 @@
+mod bindings {
+    wit_bindgen::generate!({
+        path: "../wasi-http/src/p3/wit",
+        world: "wasi:http/service",
+        generate_all,
+    });
+}
+
 use {
-    test_programs::p3::{
-        service::exports::wasi::http::handler::Guest as Handler,
+    bindings::{
+        exports::wasi::http::handler::Guest as Handler,
         wasi::http::types::{ErrorCode, Request, Response},
         wit_future, wit_stream,
     },
@@ -9,7 +17,7 @@ use {
 
 struct Component;
 
-test_programs::p3::service::export!(Component);
+bindings::export!(Component with_types_in bindings);
 
 impl Handler for Component {
     /// Return a response which echoes the request headers, body, and trailers.

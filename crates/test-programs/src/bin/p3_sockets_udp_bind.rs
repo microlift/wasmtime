@@ -1,12 +1,6 @@
-use test_programs::p3::sockets::attempt_random_port;
-use test_programs::p3::wasi::sockets::types::{
-    ErrorCode, IpAddress, IpAddressFamily, IpSocketAddress, UdpSocket,
-};
+use test_programs::p3::sockets::*;
 use test_programs::sockets::supports_ipv6;
-
-struct Component;
-
-test_programs::p3::export!(Component);
+use wasip3::sockets::types::{ErrorCode, IpAddress, IpAddressFamily, IpSocketAddress, UdpSocket};
 
 /// Bind a socket and let the system determine a port.
 fn test_udp_bind_ephemeral_port(ip: IpAddress) {
@@ -17,7 +11,7 @@ fn test_udp_bind_ephemeral_port(ip: IpAddress) {
 
     let bound_addr = sock.get_local_address().unwrap();
 
-    assert_eq!(bind_addr.ip(), bound_addr.ip());
+    assert_eq!(bind_addr.ip().to_std(), bound_addr.ip().to_std());
     assert_ne!(bind_addr.port(), bound_addr.port());
 }
 
@@ -29,7 +23,7 @@ fn test_udp_bind_specific_port(ip: IpAddress) {
 
     let bound_addr = sock.get_local_address().unwrap();
 
-    assert_eq!(bind_addr.ip(), bound_addr.ip());
+    assert_eq!(bind_addr.ip().to_std(), bound_addr.ip().to_std());
     assert_eq!(bind_addr.port(), bound_addr.port());
 }
 
@@ -82,8 +76,8 @@ fn test_udp_bind_dual_stack() {
     assert!(matches!(sock.bind(addr), Err(ErrorCode::InvalidArgument)));
 }
 
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         const RESERVED_IPV4_ADDRESS: IpAddress = IpAddress::Ipv4((192, 0, 2, 0)); // Reserved for documentation and examples.
         const RESERVED_IPV6_ADDRESS: IpAddress =
             IpAddress::Ipv6((0x2001, 0x0db8, 0, 0, 0, 0, 0, 0)); // Reserved for documentation and examples.
@@ -109,8 +103,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
             test_udp_bind_dual_stack();
         }
 
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

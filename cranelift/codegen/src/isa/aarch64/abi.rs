@@ -627,6 +627,29 @@ impl ABIMachineSpec for AArch64MachineDeps {
         insts
     }
 
+    fn gen_stack_lower_bound_jump(limit_reg: Reg, handler: &ExternalName) -> SmallInstVec<Inst> {
+        smallvec![Inst::StackLimitJump {
+            limit: limit_reg,
+            handler: Box::new(handler.clone()),
+        }]
+    }
+
+    fn gen_entry_landing_pad(
+        _call_conv: isa::CallConv,
+        isa_flags: &aarch64_settings::Flags,
+    ) -> SmallInstVec<Inst> {
+        // A stack-limit check emitted before frame setup would otherwise
+        // precede the `bti c` (or `paci*sp`) landing pad that frame setup
+        // starts with, so make sure the function still starts with one.
+        if isa_flags.use_bti() {
+            smallvec![Inst::Bti {
+                targets: BranchTargetType::C,
+            }]
+        } else {
+            smallvec![]
+        }
+    }
+
     fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Inst {
         // FIXME: Do something different for dynamic types?
         let mem = mem.into();
@@ -637,20 +660,30 @@ impl ABIMachineSpec for AArch64MachineDeps {
         spilltmp_reg()
     }
 
-    fn gen_load_base_offset(into_reg: Writable<Reg>, base: Reg, offset: i32, ty: Type) -> Inst {
+    fn gen_load_base_offset(
+        into_reg: Writable<Reg>,
+        base: Reg,
+        offset: i32,
+        ty: Type,
+    ) -> SmallInstVec<Inst> {
         let mem = AMode::RegOffset {
             rn: base,
             off: offset as i64,
         };
-        Inst::gen_load(into_reg, mem, ty, MemFlagsData::trusted())
+        smallvec![Inst::gen_load(into_reg, mem, ty, MemFlagsData::trusted())]
     }
 
-    fn gen_store_base_offset(base: Reg, offset: i32, from_reg: Reg, ty: Type) -> Inst {
+    fn gen_store_base_offset(
+        base: Reg,
+        offset: i32,
+        from_reg: Reg,
+        ty: Type,
+    ) -> SmallInstVec<Inst> {
         let mem = AMode::RegOffset {
             rn: base,
             off: offset as i64,
         };
-        Inst::gen_store(mem, from_reg, ty, MemFlagsData::trusted())
+        smallvec![Inst::gen_store(mem, from_reg, ty, MemFlagsData::trusted())]
     }
 
     fn gen_sp_reg_adjust(amount: i32) -> SmallInstVec<Inst> {
@@ -910,13 +943,6 @@ impl ABIMachineSpec for AArch64MachineDeps {
         if incoming_args_diff > 0 {
             // Decrement SP to account for the additional space required by a tail call.
             insts.extend(Self::gen_sp_reg_adjust(-(incoming_args_diff as i32)));
-            if flags.unwind_info() {
-                insts.push(Inst::Unwind {
-                    inst: UnwindInst::StackAlloc {
-                        size: incoming_args_diff,
-                    },
-                });
-            }
 
             // Move fp and lr down.
             if setup_frame {
@@ -948,6 +974,13 @@ impl ABIMachineSpec for AArch64MachineDeps {
                     regs::stack_reg(),
                     types::I64,
                 ));
+                if flags.unwind_info() {
+                    insts.push(Inst::Unwind {
+                        inst: UnwindInst::FrameRecordMoved {
+                            size: incoming_args_diff,
+                        },
+                    });
+                }
             }
         }
 

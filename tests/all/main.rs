@@ -53,6 +53,21 @@ mod piped_tests;
 mod pooling_allocator;
 mod profiling;
 mod pulley;
+// Replay requires a native compiler backend for use of raw fibers, and
+// also raw fibers don't support asan. Miri runs Wasm with Pulley, which is not
+// native.
+#[cfg(all(
+    feature = "rr",
+    not(asan),
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    )
+))]
+mod record_replay;
 mod relocs;
 mod stack_creator;
 mod stack_overflow;
@@ -69,6 +84,7 @@ mod tags;
 mod threads;
 mod traps;
 mod types;
+mod unrooted;
 mod wait_notify;
 mod winch_engine_features;
 mod winch_tail_calls;

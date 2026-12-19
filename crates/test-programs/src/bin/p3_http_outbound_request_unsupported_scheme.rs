@@ -1,11 +1,7 @@
-use test_programs::p3::wasi::http::types::{ErrorCode, Method, Scheme};
+use wasip3::http::types::{ErrorCode, Method, Scheme};
 
-struct Component;
-
-test_programs::p3::export!(Component);
-
-impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
-    async fn run() -> Result<(), ()> {
+fn main() {
+    wit_bindgen::block_on(async {
         let (transmit, _response) = test_programs::p3::http::request_with_transmit_result(
             Method::Get,
             Scheme::Other("WS".to_owned()),
@@ -27,8 +23,7 @@ impl test_programs::p3::exports::wasi::cli::run::Guest for Component {
                 .expect("expected a wasi-http ErrorCode"),
             ErrorCode::HttpProtocolError,
         ));
-        Ok(())
-    }
+        Ok::<(), ()>(())
+    })
+    .unwrap()
 }
-
-fn main() {}

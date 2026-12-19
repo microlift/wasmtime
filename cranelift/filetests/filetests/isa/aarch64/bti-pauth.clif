@@ -97,3 +97,4 @@ function %tail_call(i64) -> i64 tail {
 ;   udf #0
 ;   mov x16, x1
 ;   br x16
+

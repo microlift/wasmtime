@@ -21,7 +21,7 @@ fn main() -> Result<()> {
 
     println!("Creating new `anyref` from i31...");
     let i31 = I31::wrapping_u32(1234);
-    let anyref = AnyRef::from_i31(&mut store, i31);
+    let anyref = AnyRef::from_i31(&mut store, i31).to_rooted(&mut store)?;
     assert!(anyref.is_i31(&store)?);
     assert_eq!(anyref.as_i31(&store)?, Some(i31));
 
@@ -33,13 +33,19 @@ fn main() -> Result<()> {
         .unwrap() // assert in bounds
         .unwrap_any() // assert it's an anyref table
         .copied()
-        .unwrap(); // assert the anyref isn't null
+        .unwrap() // assert the anyref isn't null
+        .to_rooted(&mut store)?; // root it, since getters return unrooted references
     assert!(Rooted::ref_eq(&store, &elem, &anyref)?);
 
     println!("Touching `anyref` global...");
     let global = instance.get_global(&mut store, "global").unwrap();
     global.set(&mut store, Some(anyref).into())?;
-    let global_val = global.get(&mut store).unwrap_anyref().copied().unwrap();
+    let global_val = global
+        .get(&mut store)
+        .unwrap_anyref()
+        .copied()
+        .unwrap()
+        .to_rooted(&mut store)?;
     assert!(Rooted::ref_eq(&store, &global_val, &anyref)?);
 
     println!("Passing `anyref` into func...");

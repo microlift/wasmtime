@@ -71,7 +71,7 @@ use crate::vm::component::{
     InstanceState,
 };
 use crate::vm::{
-    AlwaysMut, SendSyncPtr, UncaughtException, VMFuncRef, VMLazyThread, VMMemoryDefinition, VMStore,
+    AlwaysMut, CallKind, SendSyncPtr, VMFuncRef, VMLazyThread, VMMemoryDefinition, VMStore,
 };
 use crate::{AsContext, AsContextMut, Result, StoreContext, StoreContextMut, ValRaw, bail};
 use crate::{Instance as ModuleInstance, bail_bug};
@@ -597,24 +597,43 @@ where
     }
 
     /// Poll to see if the component instance corresponding to the specified
-    /// function is ready to run a concurrent call without queuing it (i.e. does
-    /// not have backpressure enabled and does not have a sync call in
-    /// progress).
+    /// function is ready to run a concurrent call without queuing it.
     ///
-    /// Returns `Poll::Ready(())` if the component instance is ready to run a
-    /// concurrent call, and otherwise returns `Poll::Pending`.  If pending is
-    /// returned then whenever the instance becomes ready for a call the
-    /// provided context's waker will be notified.  Note that only the waker
-    /// passed to the last call to `poll_ready_for_concurrent_call` for the
-    /// store will be notified (regardless of whether the same or different
-    /// `Func` is specified relative to earlier calls), so this is only
-    /// appropriate to use once-at-a-time per store.  Also note that the waker
-    /// may be notified when _any_ instance becomes callable (i.e. not
-    /// necessarily the last one polled), so this function must be called again
-    /// to determine if the instance of interest is ready.
+    /// This will return `Poll::Ready(())` only if all of the following are true:
+    ///
+    /// - The store to which the instance belongs has no work items queued
+    ///   (e.g. events to deliver to the guest, etc.)
+    ///
+    /// - The instance does not have backpressure enabled.
+    ///
+    /// - The instance does not have a sync call in progress (which implicitly
+    ///   enables backpressure).
+    ///
+    /// Otherwise, it will return `Poll::Pending`.  If pending is returned then
+    /// whenever _any_ instance becomes ready for a call the provided context's
+    /// waker will be notified.  Note that only the waker passed to the last
+    /// call to `poll_ready_for_concurrent_call` for the store will be notified
+    /// (regardless of whether the same or different `Func` is specified
+    /// relative to earlier calls), so this is only appropriate to use
+    /// once-at-a-time per store.  Again, note that the waker may be notified
+    /// when _any_ instance becomes callable (i.e. not necessarily the last one
+    /// polled), so this function must be called again to determine if the
+    /// instance of interest is ready.
     pub fn poll_ready_for_concurrent_call(&self, func: Func, cx: &mut Context<'_>) -> Poll<()> {
         self.with(|mut access| {
             let store = access.as_context_mut().0;
+
+            {
+                let state = store.concurrent_state_mut_without_forcing_current_thread();
+                if state.switch_item.is_some()
+                    || !state.high_priority.is_empty()
+                    || !state.low_priority.is_empty()
+                {
+                    state.idle_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            }
+
             let (_, _, _, raw_options) = func.abi_info(store);
             let instance = func.instance().runtime_instance(raw_options.instance);
             let state = store.instance_state(instance).concurrent_state();
@@ -623,7 +642,7 @@ where
             } else {
                 store
                     .concurrent_state_mut_without_forcing_current_thread()
-                    .ready_for_concurrent_call_waker = Some(cx.waker().clone());
+                    .backpressure_waker = Some(cx.waker().clone());
                 Poll::Pending
             }
         })
@@ -715,9 +734,15 @@ enum SuspendReason {
         set: TableId<WaitableSet>,
         thread: QualifiedThreadId,
     },
-    /// The fiber is waiting for a subtask to suspend or exit, e.g. for a
+    /// The fiber is waiting for a guest subtask to suspend or exit, e.g. for a
     /// guest-to-guest call or a `subtask.cancel`.
-    YieldingToSubtask { thread: QualifiedThreadId },
+    YieldingToGuestSubtask { thread: QualifiedThreadId },
+    /// The fiber is waiting for a host subtask to complete in response to a
+    /// `subtask.cancel`.
+    YieldingToHostSubtask {
+        thread: QualifiedThreadId,
+        task: TableId<HostTask>,
+    },
     /// The fiber has finished handling its most recent work item and is waiting
     /// for another (or to be dropped if it is no longer needed).
     NeedWork,
@@ -744,7 +769,12 @@ enum GuestCallKind {
     },
     /// Indicates that a new guest task call is pending and may be executed
     /// using the specified closure.
-    StartImplicit(Box<dyn FnOnce(&mut dyn VMStore) -> Result<()> + Send + Sync>),
+    StartImplicit {
+        /// The closure to call.
+        closure: Box<dyn FnOnce(&mut dyn VMStore) -> Result<()> + Send + Sync>,
+        /// Whether the task was previously pending due to e.g. backpressure.
+        was_pending: bool,
+    },
     StartExplicit(Box<dyn FnOnce(&mut dyn VMStore) -> Result<()> + Send + Sync>),
 }
 
@@ -756,7 +786,10 @@ impl fmt::Debug for GuestCallKind {
                 .field("instance", instance)
                 .field("set", set)
                 .finish(),
-            Self::StartImplicit(_) => f.debug_tuple("StartImplicit").finish(),
+            Self::StartImplicit { was_pending, .. } => f
+                .debug_struct("StartImplicit")
+                .field("was_pending", was_pending)
+                .finish(),
             Self::StartExplicit(_) => f.debug_tuple("StartExplicit").finish(),
         }
     }
@@ -795,7 +828,8 @@ impl GuestCall {
     ///   requires the exclusive lock
     ///
     /// - the call is for a not-yet started task and the (sub-)component
-    ///   instance to be called has backpressure enabled
+    ///   instance to be called has backpressure enabled _or_ there are pending
+    ///   tasks waiting in front of this task
     fn is_ready(&self, store: &mut StoreOpaque) -> Result<bool> {
         let task = store.concurrent_state_mut()?.get_mut(self.thread.task)?;
         let async_typed = task.async_typed;
@@ -806,12 +840,30 @@ impl GuestCall {
 
         let ready = match &self.kind {
             GuestCallKind::DeliverEvent { .. } => !state.do_not_enter,
-            GuestCallKind::StartImplicit(_) => {
+            GuestCallKind::StartImplicit { was_pending, .. } => {
                 if async_typed {
                     // Sync- and callback-lifted exports need the instance's
                     // exclusive lock to start, but stackful ones don't.
                     let needs_exclusive = !async_lifted || has_callback;
-                    !((needs_exclusive && state.do_not_enter) || state.backpressure > 0)
+
+                    // This task may enter the instance if (a) there's no
+                    // backpressure enabled, and (b) either the exclusive lock
+                    // is free or we can bypass the lock per the
+                    // `needs_exclusive` logic above.
+                    let may_enter =
+                        !((needs_exclusive && state.do_not_enter) || state.backpressure > 0);
+
+                    // If this task is already waiting in line (or was
+                    // previously in line before getting the go-ahead) or there
+                    // is no line to wait in, we can skip that.  Otherwise, we
+                    // need to get in line to avoid barging ahead of others that
+                    // have been waiting for backpressure to clear, even if
+                    // backpressure is no longer enabled.
+                    let skip_wait = *was_pending || state.pending_start_count == 0;
+
+                    // This task is ready if it may enter the instance _and_
+                    // there's no need to get in line first.
+                    may_enter && skip_wait
                 } else {
                     true
                 }
@@ -819,9 +871,10 @@ impl GuestCall {
             GuestCallKind::StartExplicit(_) => true,
         };
         log::trace!(
-            "call {self:?} ready? {ready} (do_not_enter: {}; backpressure: {})",
+            "call {self:?} ready? {ready} (do_not_enter: {}; backpressure: {}; pending_start_count: {})",
             state.do_not_enter,
-            state.backpressure
+            state.backpressure,
+            state.pending_start_count,
         );
         Ok(ready)
     }
@@ -837,7 +890,10 @@ enum WorkerItem {
 /// component instance.
 enum WorkItem {
     /// A host task to be pushed to `ConcurrentState::futures`.
-    PushFuture(AlwaysMut<HostTaskFuture>),
+    PushFuture {
+        task: Option<TableId<HostTask>>,
+        future: AlwaysMut<HostTaskFuture>,
+    },
     /// A fiber to resume.
     ResumeFiber {
         instance: RuntimeInstance,
@@ -879,7 +935,9 @@ impl Drop for ResumingFiber<'_> {
 impl fmt::Debug for WorkItem {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::PushFuture(_) => f.debug_tuple("PushFuture").finish(),
+            Self::PushFuture { task, .. } => {
+                f.debug_struct("PushFuture").field("task", task).finish()
+            }
             Self::ResumeFiber {
                 instance, thread, ..
             } => f
@@ -977,7 +1035,7 @@ pub(crate) fn poll_and_block<R: Send + Sync + 'static>(
             store.switch_or_trap_if_may_not_suspend(caller_instance)?;
 
             let state = store.concurrent_state_mut()?;
-            state.push_future(future);
+            state.push_future(Some(task), future);
 
             let set = state.get_mut(caller.thread)?.sync_call_set;
             Waitable::Host(task).join(state, Some(set))?;
@@ -1027,11 +1085,7 @@ fn handle_guest_call(store: &mut dyn VMStore, call: GuestCall) -> Result<()> {
                             "event for {:?} on {set:?} no longer present; waiting again",
                             call.thread
                         );
-                        return instance.wait_with_callback(
-                            store.store_opaque_mut(),
-                            call.thread,
-                            set,
-                        );
+                        return instance.wait_with_callback(&mut **store, call.thread, set);
                     }
                     // When a thread yields it doesn't wait on a set and the
                     // event to be delivered isn't stored anywhere, and this is
@@ -1064,8 +1118,8 @@ fn handle_guest_call(store: &mut dyn VMStore, call: GuestCall) -> Result<()> {
                 invoke_callback(store, call.thread.task, event, handle)
             })?;
         }
-        GuestCallKind::StartImplicit(fun) => {
-            fun(store)?;
+        GuestCallKind::StartImplicit { closure, .. } => {
+            closure(store)?;
         }
         GuestCallKind::StartExplicit(fun) => {
             fun(store)?;
@@ -1115,6 +1169,12 @@ impl<T> Store<T> {
     #[doc(hidden)]
     pub fn concurrent_state_table_size(&mut self) -> usize {
         self.as_context_mut().concurrent_state_table_size()
+    }
+
+    #[doc(hidden)]
+    pub fn set_max_concurrent_state_table_capacity(&mut self, max: usize) {
+        self.as_context_mut()
+            .set_max_concurrent_state_table_capacity(max)
     }
 
     /// Convenience wrapper for [`StoreContextMut::spawn`].
@@ -1173,6 +1233,20 @@ impl<T> StoreContextMut<'_, T> {
         self.0.concurrent_state_mut().unwrap().table.get_mut().len()
     }
 
+    /// Helper function to set the maximum size of the table used to store
+    /// e.g. tasks, threads, waitables, etc.
+    ///
+    /// This is currently only intended for use in Wasmtime's own testing, but
+    /// could potentially be made part of the official public API if desired.
+    #[doc(hidden)]
+    pub fn set_max_concurrent_state_table_capacity(&mut self, max: usize) {
+        self.0
+            .concurrent_state_mut_without_forcing_current_thread()
+            .table
+            .get_mut()
+            .set_max_capacity(max);
+    }
+
     /// Spawn a background task to run as part of this instance's event loop.
     ///
     /// The task will receive an `&Accessor<U>` and run concurrently with
@@ -1205,9 +1279,10 @@ impl<T> StoreContextMut<'_, T> {
         // hook calls to poll and possibly spawn more background tasks on each
         // iteration.
         let (handle, future) = JoinHandle::run(async move { task.run(&accessor).await });
-        self.0
-            .concurrent_state_mut()?
-            .push_future(Box::pin(async move { future.await.unwrap_or(Ok(())) }));
+        self.0.concurrent_state_mut()?.push_future(
+            None,
+            Box::pin(async move { future.await.unwrap_or(Ok(())) }),
+        );
         Ok(handle)
     }
 
@@ -1319,6 +1394,13 @@ impl<T> StoreContextMut<'_, T> {
     ) -> Result<R> {
         debug_assert!(self.0.concurrency_support());
         self.0.check_event_loop_not_running()?;
+
+        // Deferred host tasks are generally not expected when running an event
+        // loop itself. This only happens in odd situations like manually
+        // calling `poll` in a sync host function, but nevertheless just put
+        // things into a defined state for the event loop itself.
+        self.0.concurrent_state_mut()?.materialize_host_task()?;
+
         let token = StoreToken::new(self.as_context_mut());
 
         struct Dropper<'a, T: 'static, V> {
@@ -1412,7 +1494,9 @@ impl<T> StoreContextMut<'_, T> {
             };
             let mut next = match reset.futures.as_mut() {
                 Some(f) => pin!(f.next()),
-                None => bail_bug!("concurrent state missing futures field"),
+                // The futures are taken out while the store is being torn
+                // down, at which point it can no longer be entered.
+                None => bail!(Trap::CannotEnterComponent),
             };
 
             enum PollResult<R> {
@@ -1428,18 +1512,6 @@ impl<T> StoreContextMut<'_, T> {
                 // return immediately if it's ready.
                 if let Poll::Ready(value) = tls::set(reset.store.0, || future.as_mut().poll(cx)) {
                     return Poll::Ready(Ok(PollResult::Complete(value)));
-                }
-
-                // If the store has been poisoned by a trap, either before this
-                // event loop started or while it was running, then refuse to
-                // make any further progress. Any work items, suspended fibers,
-                // or pending futures left over from the trap might otherwise
-                // resume guest code or observe scheduler state which was never
-                // unwound. Note that this is checked after polling `future`
-                // above so that it can observe the original error, e.g. a
-                // trap delivered over a oneshot channel by a work item.
-                if reset.store.0.component_trapped() {
-                    return Poll::Ready(Err(Trap::CannotEnterComponent.into()));
                 }
 
                 // Next, poll `ConcurrentState::futures` (which includes any
@@ -1486,6 +1558,10 @@ impl<T> StoreContextMut<'_, T> {
                         ready,
                         low_priority,
                     }));
+                }
+
+                if let Some(waker) = state.idle_waker.take() {
+                    waker.wake();
                 }
 
                 // Finally, if we have nothing else to do right now, determine what to do
@@ -1634,7 +1710,7 @@ impl<T> StoreContextMut<'_, T> {
         futures::future::Either::Right(async move {
             log::trace!("handle work item {item:?}");
             match item {
-                WorkItem::PushFuture(future) => {
+                WorkItem::PushFuture { future, .. } => {
                     self.0
                         .concurrent_state_mut()?
                         .futures_mut()?
@@ -1653,19 +1729,33 @@ impl<T> StoreContextMut<'_, T> {
                     };
                     self.0.resume_fiber(fiber).await?;
                 }
-                WorkItem::GuestCall { call, .. } => {
+                WorkItem::GuestCall { mut call, .. } => {
                     if call.is_ready(self.0)? {
+                        if let GuestCallKind::StartImplicit {
+                            was_pending: true, ..
+                        } = &call.kind
+                        {
+                            let instance = self
+                                .0
+                                .concurrent_state_mut()?
+                                .get_mut(call.thread.task)?
+                                .instance;
+
+                            self.0.decrement_pending_start_count(instance, 1)?;
+                        }
+
                         self.0
                             .concurrent_state_mut()?
                             .get_mut(call.thread.thread)?
                             .wake_on_cancel = WakeOnCancel::None;
+
                         self.run_on_worker(WorkerItem::GuestCall(call)).await?;
                     } else {
                         let state = self.0.concurrent_state_mut()?;
                         let task = state.get_mut(call.thread.task)?;
                         if !task.starting_sent {
                             task.starting_sent = true;
-                            if let GuestCallKind::StartImplicit(_) = &call.kind {
+                            if let GuestCallKind::StartImplicit { .. } = &call.kind {
                                 Waitable::Guest(call.thread.task).set_event(
                                     state,
                                     Some(Event::Subtask {
@@ -1674,6 +1764,17 @@ impl<T> StoreContextMut<'_, T> {
                                 )?;
                             }
                         }
+
+                        let increment = if let GuestCallKind::StartImplicit {
+                            was_pending, ..
+                        } = &mut call.kind
+                        {
+                            let increment = !*was_pending;
+                            *was_pending = true;
+                            increment
+                        } else {
+                            false
+                        };
 
                         let instance = state.get_mut(call.thread.task)?.instance;
                         // If this call is for a callback-lifted task waiting on a
@@ -1685,21 +1786,52 @@ impl<T> StoreContextMut<'_, T> {
                         // for it. Whichever thread runs first takes the event, and
                         // the other goes back to waiting if none is left.
                         if let GuestCallKind::DeliverEvent { set: Some(set), .. } = &call.kind {
-                            let state = self.0.concurrent_state_mut()?;
                             if !state.get_mut(*set)?.ready.is_empty() {
                                 state.wake_waiter(*set)?;
                             }
                         }
-                        self.0
-                            .instance_state(instance)
-                            .concurrent_state()
-                            .pending
-                            .insert(call.thread, call.kind);
 
                         // Switch back to the caller (or canceller) immediately if
                         // applicable since we aren't yet able to run the subtask it
                         // yielded to.
-                        self.0.concurrent_state_mut()?.take_next_switch_item()?;
+                        state.take_next_switch_item()?;
+
+                        // Per the spec (`Task.enter_implicit_thread`), getting
+                        // in line only forces a task to suspend once; after
+                        // that, its own backpressure check decides when it
+                        // runs. If that check already passes (e.g. for a
+                        // stackful task, which doesn't need the exclusive
+                        // lock, queued behind one that does), nothing would
+                        // re-examine `pending` for it, so requeue it at high
+                        // priority instead, which is where `partition_pending`
+                        // puts the calls it releases. This happens at most
+                        // once per call, and only after the call has already
+                        // been dispatched from where it was first queued (low
+                        // priority, for host-initiated calls), so it doesn't
+                        // let new host calls starve yielding tasks.
+                        //
+                        // Note that `was_pending` is now set, so `is_ready`
+                        // doesn't depend on `pending_start_count` here.
+                        let requeue = increment && call.is_ready(self.0)?;
+
+                        if increment {
+                            self.0
+                                .instance_state(instance)
+                                .concurrent_state()
+                                .pending_start_count += 1;
+                        }
+
+                        if requeue {
+                            self.0
+                                .concurrent_state_mut()?
+                                .push_high_priority(WorkItem::GuestCall { instance, call });
+                        } else {
+                            self.0
+                                .instance_state(instance)
+                                .concurrent_state()
+                                .pending
+                                .insert(call.thread, call.kind);
+                        }
                     }
                 }
                 WorkItem::WorkerFunction(fun) => {
@@ -1992,7 +2124,16 @@ impl StoreOpaque {
         match self.current_thread()? {
             CurrentThread::Host(id) => Ok(Some(id)),
             CurrentThread::DeferredHost(_) | CurrentThread::None => Ok(None),
-            _ => bail_bug!("current thread is not a host thread"),
+            CurrentThread::Guest(_) => {
+                // If a trap happened then `?` short-circuits cleanup in most of
+                // this file, so it's expected that the current thread state may
+                // be a bit off in which case that's not a `bail_bug!`
+                if self.component_trapped() {
+                    bail!(Trap::CannotEnterComponent)
+                } else {
+                    bail_bug!("current thread is not a host thread")
+                }
+            }
         }
     }
 
@@ -2354,16 +2495,17 @@ impl StoreOpaque {
     /// Iterate over `InstanceState::pending`, moving any ready items into the
     /// "high priority" work item queue.
     ///
-    /// Also, notify `ConcurrentState::ready_for_concurrent_call_waker` if
-    /// present.
+    /// Also, notify `ConcurrentState::backpressure_waker` if present.
     ///
     /// See `GuestCall::is_ready` for details.
     fn partition_pending(&mut self, instance: RuntimeInstance) -> Result<()> {
+        let mut any_ready = false;
         for (thread, kind) in
-            mem::take(&mut self.instance_state(instance).concurrent_state().pending).into_iter()
+            mem::take(&mut self.instance_state(instance).concurrent_state().pending)
         {
             let call = GuestCall { thread, kind };
             if call.is_ready(self)? {
+                any_ready = true;
                 self.concurrent_state_mut()?
                     .push_high_priority(WorkItem::GuestCall { instance, call });
             } else {
@@ -2374,12 +2516,10 @@ impl StoreOpaque {
             }
         }
 
-        if let Some(waker) = self
-            .concurrent_state_mut()?
-            .ready_for_concurrent_call_waker
-            .take()
-        {
-            waker.wake();
+        if any_ready {
+            if let Some(waker) = self.concurrent_state_mut()?.backpressure_waker.take() {
+                waker.wake();
+            }
         }
 
         Ok(())
@@ -2395,6 +2535,8 @@ impl StoreOpaque {
         let old = state.backpressure;
         let new = modify(old).ok_or_else(|| Trap::BackpressureOverflow)?;
         state.backpressure = new;
+
+        log::trace!("backpressure update for {caller_instance:?} from {old} to {new}");
 
         if old > 0 && new == 0 {
             // Backpressure was previously enabled and is now disabled; move any
@@ -2468,7 +2610,7 @@ impl StoreOpaque {
                             }
                         }
                     }
-                    SuspendReason::YieldingToSubtask { thread } => {
+                    SuspendReason::YieldingToGuestSubtask { thread } => {
                         // In this case, the thread has either invoked or sent a
                         // cancel request to a subtask, and is now yielding to that
                         // subtask.  According to the CM spec, that subtask may only
@@ -2492,6 +2634,15 @@ impl StoreOpaque {
                             fiber: resuming.fiber.take().unwrap(),
                         });
                         log::trace!("set next switch item to {item:?}");
+                    }
+                    SuspendReason::YieldingToHostSubtask { thread, task } => {
+                        let instance = state.get_mut(thread.task)?.instance;
+                        state.get_mut(task)?.state =
+                            HostTaskState::CalleeCancelling(Some(WorkItem::ResumeFiber {
+                                instance,
+                                thread,
+                                fiber: resuming.fiber.take().unwrap(),
+                            }));
                     }
                 };
             } else {
@@ -2536,7 +2687,8 @@ impl StoreOpaque {
 
                 (true, false)
             }
-            SuspendReason::YieldingToSubtask { .. } => (true, true),
+            SuspendReason::YieldingToGuestSubtask { .. } => (true, true),
+            SuspendReason::YieldingToHostSubtask { .. } => (true, true),
             SuspendReason::NeedWork => (false, false),
         };
 
@@ -2622,10 +2774,6 @@ impl StoreOpaque {
     ///
     /// * This will perform conditional cleanup of the `GuestTask` that owns
     ///   this thread if `cleanup_task` is `CleanupTask::Yes`.
-    /// * If there are no more threads in the `GuestTask` that this thread is
-    ///   associated with, and if the task hasn't produced a result (e.g. it's not
-    ///   returned or cancelled), then a trap will be raised that a result
-    ///   wasn't ever produced.
     /// * If this task is finished, meaning the top-level thread exited and
     ///   additionally it's been returned or cancelled, then this will handle
     ///   management of the store's "active interesting tasks" counter.
@@ -2665,8 +2813,18 @@ impl StoreOpaque {
         let task = state.get_mut(guest_thread.task)?;
         task.threads.remove(&guest_thread.thread);
 
+        // Intentionally leak the task into the store upon all threads exiting
+        // without having returned or cancelled. In such a situation it's
+        // possible that there are still pending tasks that this one started
+        // which could point back to this one, for example to track active
+        // borrows in `CallContext` and such. The guest never completed this
+        // anyway so having a leaked thing isn't so bad.
+        //
+        // Note that this notably skips the interesting-task-related bits below
+        // too intentionally. This isn't resolved so it's permanently left in th
+        // instance.
         if task.threads.is_empty() && !task.returned_or_cancelled() {
-            bail!(Trap::NoAsyncResult);
+            return Ok(());
         }
 
         if !task.decremented_interesting_task_count && task.exited && task.returned_or_cancelled() {
@@ -2732,21 +2890,44 @@ impl StoreOpaque {
         // Not yet started; cancel and remove from pending
         let pending = &mut self.instance_state(instance).concurrent_state().pending;
         let pending_count = pending.len();
-        pending.retain(|thread, _| thread.task != guest_task);
+        let mut decrement = 0;
+        let mut consume = |kind: &GuestCallKind| {
+            if let GuestCallKind::StartImplicit {
+                was_pending: true, ..
+            } = kind
+            {
+                decrement += 1;
+            }
+        };
+        pending.retain(|thread, kind| {
+            if thread.task == guest_task {
+                consume(kind);
+                false
+            } else {
+                true
+            }
+        });
 
         if pending.len() == pending_count {
             // If it wasn't found in the pending set, it might be waiting in one
             // of the task queues or switch items:
-            let matches = |item: &WorkItem| match item {
-                WorkItem::ResumeThread { thread, .. }
-                | WorkItem::GuestCall {
-                    call: GuestCall { thread, .. },
+            let mut matches = |item: &WorkItem| match item {
+                WorkItem::ResumeThread { thread, .. } => thread.task == guest_task,
+                WorkItem::GuestCall {
+                    call: GuestCall { thread, kind },
                     ..
-                } => thread.task == guest_task,
+                } => {
+                    if thread.task == guest_task {
+                        consume(kind);
+                        true
+                    } else {
+                        false
+                    }
+                }
                 _ => false,
             };
 
-            let remove = |queue: &mut VecDeque<WorkItem>| {
+            let mut remove = |queue: &mut VecDeque<WorkItem>| {
                 let count = queue.len();
                 queue.retain(|item| !matches(item));
                 count != queue.len()
@@ -2767,6 +2948,33 @@ impl StoreOpaque {
                 bail!(Trap::SubtaskCancelAfterTerminal);
             }
         }
+
+        self.decrement_pending_start_count(instance, decrement)?;
+
+        Ok(())
+    }
+
+    fn decrement_pending_start_count(
+        &mut self,
+        instance: RuntimeInstance,
+        decrement: usize,
+    ) -> Result<()> {
+        if decrement > 0 {
+            let count = &mut self
+                .instance_state(instance)
+                .concurrent_state()
+                .pending_start_count;
+
+            if *count < decrement {
+                bail_bug!("`ConcurrentInstantState::pending_start_count` underflow");
+            }
+
+            *count -= decrement;
+
+            // Give the next tasks in line, if any, a chance to start:
+            self.partition_pending(instance)?;
+        }
+
         Ok(())
     }
 
@@ -2818,7 +3026,7 @@ impl StoreOpaque {
             .get_mut()
             .iter_mut()
             .filter_map(|(_, entry)| {
-                if let Some(task) = entry.downcast_ref::<GuestTask>() {
+                if let Some(task) = entry.entry().downcast_ref::<GuestTask>() {
                     Some(task.instance)
                 } else {
                     None
@@ -2935,7 +3143,7 @@ impl Instance {
         store.set_thread(old_thread)?;
         log::trace!("callback-lifted call: restored {old_thread:?} as current thread");
 
-        let store = store.store_opaque_mut();
+        let store = &mut **store;
         let (code, set) = unpack_callback_code(code);
 
         log::trace!("received callback code from {guest_thread:?}: {code} (set: {set})");
@@ -3148,7 +3356,7 @@ impl Instance {
                                 as *mut [MaybeUninit<ValRaw>] as _,
                         )
                         .unwrap(),
-                        UncaughtException::Trap,
+                        CallKind::Component,
                     )?;
                 }
 
@@ -3314,11 +3522,19 @@ impl Instance {
                 instance: callee_instance,
                 call: GuestCall {
                     thread: guest_thread,
-                    kind: GuestCallKind::StartImplicit(fun),
+                    kind: GuestCallKind::StartImplicit {
+                        closure: fun,
+                        was_pending: false,
+                    },
                 },
             },
             if host_caller {
-                Priority::High
+                // We put host-initiated calls in the low priority queue so that
+                // they're in line behind any existing, yielding tasks.  This
+                // helps avoid starvation situations when the host is making new
+                // calls faster than old ones can complete.  See issue #14769
+                // for an example.
+                Priority::Low
             } else {
                 Priority::Switch
             },
@@ -3444,7 +3660,7 @@ impl Instance {
                             &mut src[..count.max(dst.len())] as *mut [MaybeUninit<ValRaw>] as _,
                         )
                         .unwrap(),
-                        UncaughtException::Trap,
+                        CallKind::Component,
                     )?;
                 }
                 dst.copy_from_slice(&src[..dst.len()]);
@@ -3479,7 +3695,7 @@ impl Instance {
                             &mut store,
                             return_.as_non_null(),
                             my_src.as_mut_slice().into(),
-                            UncaughtException::Trap,
+                            CallKind::Component,
                         )?;
                     }
 
@@ -3547,7 +3763,7 @@ impl Instance {
                 &mut store,
                 function.as_non_null(),
                 params.as_mut_slice().into(),
-                UncaughtException::Trap,
+                CallKind::Component,
             )?;
         }
         Ok(params[0].get_u32())
@@ -3693,7 +3909,7 @@ impl Instance {
                 }
             } else {
                 yielded = true;
-                SuspendReason::YieldingToSubtask { thread: caller }
+                SuspendReason::YieldingToGuestSubtask { thread: caller }
             })?;
 
             if let Some(old_do_not_suspend) = old_do_not_suspend {
@@ -3858,6 +4074,7 @@ impl Instance {
                 Some(result) => Some(result?),
                 None => None,
             };
+            let result_is_some = result.is_some();
             let on_complete = move |store: &mut dyn VMStore| {
                 // Restore the `current_thread` to be the host so `lower` knows
                 // how to manipulate borrows and knows which scope of borrows
@@ -3873,16 +4090,29 @@ impl Instance {
 
                 lower(store.as_context_mut(), result, false, Some(task))?;
                 let state = store.0.concurrent_state_mut()?;
-                match &mut state.get_mut(task)?.state {
+                let resume_item = match &mut state.get_mut(task)?.state {
                     // Cancellation is only complete once lowering has finished
                     // and the terminal event can be published.
-                    pending @ HostTaskState::CalleeCancelling => {
-                        *pending = HostTaskState::CalleeDone { cancelled: true };
+                    pending @ HostTaskState::CalleeCancelling(_) => {
+                        let HostTaskState::CalleeCancelling(resume_item) =
+                            mem::replace(pending, HostTaskState::CalleeDone { cancelled: true })
+                        else {
+                            unreachable!()
+                        };
+                        resume_item
                     }
 
                     // Otherwise transition this task to the done state.
-                    other => *other = HostTaskState::CalleeDone { cancelled: false },
+                    other => {
+                        *other = HostTaskState::CalleeDone { cancelled: false };
+                        None
+                    }
+                };
+
+                if let Some(resume_item) = resume_item {
+                    state.set_switch_item(resume_item)?;
                 }
+
                 Waitable::Host(task).set_event(state, Some(Event::Subtask { status }))?;
 
                 store.0.set_thread(old)?;
@@ -3890,7 +4120,7 @@ impl Instance {
             };
 
             tls::get(move |store| {
-                if result_may_require_realloc {
+                if result_is_some && result_may_require_realloc {
                     // Lowering may call the guest's realloc function, so run
                     // it on a worker fiber. This is required because the guest
                     // might try to suspend the fiber which is unsound when it's
@@ -3916,7 +4146,7 @@ impl Instance {
             None => bail_bug!("host task wasn't created but should have been"),
         };
         let state = store.0.concurrent_state_mut()?;
-        state.push_future(future);
+        state.push_future(Some(task), future);
         let instance = state.get_mut(caller.task)?.instance;
         let handle = store
             .0
@@ -4149,7 +4379,7 @@ impl Instance {
             let id = TableId::<HostTask>::new(rep);
             let task = concurrent_state.get_mut(id)?;
             match &task.state {
-                HostTaskState::CalleeRunning(_) | HostTaskState::CalleeCancelling => {
+                HostTaskState::CalleeRunning(_) | HostTaskState::CalleeCancelling(_) => {
                     bail!(Trap::SubtaskDropNotResolved)
                 }
                 HostTaskState::CalleeDone { .. } => {}
@@ -4289,9 +4519,18 @@ impl Instance {
 
                 let mut store = token.as_context_mut(store);
                 let mut params = [ValRaw::i32(context)];
-                // Use call_unchecked rather than call or call_async, as we don't want to run the function
-                // on a separate fiber if we're running in an async store.
-                unsafe { callee.call_unchecked(store.as_context_mut(), &mut params)? };
+                // Use call_unchecked_raw rather than call or call_async, as we
+                // don't want to run the function on a separate fiber if we're
+                // running in an async store.
+                let func_ref = callee.vm_func_ref(store.0);
+                unsafe {
+                    crate::Func::call_unchecked_raw(
+                        &mut store,
+                        func_ref,
+                        NonNull::from(&mut params[..]),
+                        CallKind::Component,
+                    )?;
+                }
 
                 store.0.set_thread(old_thread)?;
 
@@ -4380,11 +4619,11 @@ impl Instance {
                                     // Technically shouldn't be possible since
                                     // if this hasn't started nothing could get
                                     // its id...
-                                    GuestCallKind::StartImplicit(_) => false,
+                                    GuestCallKind::StartImplicit { .. } => false,
                                 }
                         }
 
-                        WorkItem::PushFuture(_) | WorkItem::WorkerFunction(_) => false,
+                        WorkItem::PushFuture { .. } | WorkItem::WorkerFunction(_) => false,
                     },
                 );
             }
@@ -4596,8 +4835,9 @@ impl Instance {
         async_: bool,
         task_id: u32,
     ) -> Result<u32> {
+        let caller_instance = self.runtime_instance(caller_instance);
         let (rep, is_host) = store
-            .instance_state(self.runtime_instance(caller_instance))
+            .instance_state(caller_instance)
             .handle_table()
             .subtask_rep(task_id)?;
         let waitable = if is_host {
@@ -4611,6 +4851,25 @@ impl Instance {
 
         waitable.trap_if_in_waitable_set(concurrent_state)?;
 
+        let yield_with_reason = |store: &mut StoreOpaque, reason: SuspendReason| {
+            let caller = store.current_guest_thread()?;
+
+            // Temporarily add the waitable to the caller's
+            // `sync_call_set` to ensure that (1) it isn't already
+            // part of a different set and (2) it can't be added to
+            // a different set while we yield to the subtask.
+            let state = store.concurrent_state_mut()?;
+            let set = state.get_mut(caller.thread)?.sync_call_set;
+            waitable.join(state, Some(set))?;
+
+            store.suspend(reason)?;
+
+            let state = store.concurrent_state_mut()?;
+            waitable.join(state, None)?;
+
+            Ok::<(), crate::Error>(())
+        };
+
         let needs_block;
         if let Waitable::Host(host_task) = waitable {
             let state = &mut concurrent_state.get_mut(host_task)?.state;
@@ -4623,13 +4882,43 @@ impl Instance {
                 // with the task actually getting cancelled or finishing.
                 HostTaskState::CalleeRunning(handle) => {
                     handle.abort();
-                    *state = HostTaskState::CalleeCancelling;
-                    needs_block = true;
+                    *state = HostTaskState::CalleeCancelling(None);
+
+                    // If we're being called on a fiber from the guest, yield to
+                    // the subtask to give it a chance to finish; otherwise,
+                    // block.
+                    if store.current_thread()?.guest().is_some() {
+                        // If the host task is queued as a
+                        // `WorkItem::PushFuture`, ensure it runs now:
+                        store.concurrent_state_mut()?.promote_host_task(host_task)?;
+
+                        // Yield to the subtask, which will resume this thread
+                        // once the `on_complete` closure in
+                        // `Instance::first_poll` has run.
+                        let caller = store.current_guest_thread()?;
+                        yield_with_reason(
+                            store,
+                            SuspendReason::YieldingToHostSubtask {
+                                thread: caller,
+                                task: host_task,
+                            },
+                        )?;
+
+                        match &store.concurrent_state_mut()?.get_mut(host_task)?.state {
+                            HostTaskState::CalleeDone { .. } => {}
+                            state => bail_bug!("unexpected host task state: {state:?}"),
+                        }
+
+                        needs_block = false;
+                    } else {
+                        needs_block = true;
+                    }
                 }
 
                 // Cancellation was already requested, so fail as the task can't
                 // be cancelled twice.
-                HostTaskState::CalleeCancelling | HostTaskState::CalleeDone { cancelled: true } => {
+                HostTaskState::CalleeCancelling(_)
+                | HostTaskState::CalleeDone { cancelled: true } => {
                     bail!(Trap::SubtaskCancelAfterTerminal);
                 }
                 HostTaskState::CalleeDone { cancelled: false } => {
@@ -4656,10 +4945,8 @@ impl Instance {
             }
 
             if !task.already_lowered_parameters() {
-                store.cancel_guest_subtask_without_lowered_parameters(
-                    self.runtime_instance(caller_instance),
-                    guest_task,
-                )?;
+                store
+                    .cancel_guest_subtask_without_lowered_parameters(caller_instance, guest_task)?;
                 return Ok(Status::StartCancelled as u32);
             } else if !task.returned_or_cancelled() {
                 // Started, but not yet returned or cancelled; send the
@@ -4689,19 +4976,10 @@ impl Instance {
                         state.do_not_suspend = false;
 
                         let caller = store.current_guest_thread()?;
-
-                        // Temporarily add the waitable to the caller's
-                        // `sync_call_set` to ensure that (1) it isn't already
-                        // part of a different set and (2) it can't be added to
-                        // a different set while we yield to the subtask.
-                        let state = store.concurrent_state_mut()?;
-                        let set = state.get_mut(caller.thread)?.sync_call_set;
-                        waitable.join(state, Some(set))?;
-
-                        store.suspend(SuspendReason::YieldingToSubtask { thread: caller })?;
-
-                        let state = store.concurrent_state_mut()?;
-                        waitable.join(state, None)?;
+                        yield_with_reason(
+                            store,
+                            SuspendReason::YieldingToGuestSubtask { thread: caller },
+                        )?;
 
                         store
                             .instance_state(runtime_instance)
@@ -4714,18 +4992,27 @@ impl Instance {
                     match thread_mut.wake_on_cancel.take() {
                         WakeOnCancel::Waiting(set) => {
                             // The thread is in a cancellable wait, so wake it up:
-                            let instance = concurrent_state.take_callback_waiter(set, thread)?;
-                            let item = WorkItem::GuestCall {
-                                instance: runtime_instance,
-                                call: GuestCall {
-                                    thread,
-                                    kind: GuestCallKind::DeliverEvent {
-                                        instance,
-                                        set: Some(set),
+                            if let Some(instance) =
+                                concurrent_state.take_callback_waiter(set, thread)?
+                            {
+                                // No work item has yet been queued for the
+                                // thread; we'll add one now.
+                                let item = WorkItem::GuestCall {
+                                    instance: runtime_instance,
+                                    call: GuestCall {
+                                        thread,
+                                        kind: GuestCallKind::DeliverEvent {
+                                            instance,
+                                            set: Some(set),
+                                        },
                                     },
-                                },
-                            };
-                            concurrent_state.set_switch_item(item)?;
+                                };
+                                concurrent_state.set_switch_item(item)?;
+                            } else {
+                                // A work item has already been queued for the
+                                // thread; promote it.
+                                concurrent_state.promote_thread_work_item(thread)?;
+                            }
 
                             yield_(store)?;
 
@@ -4798,7 +5085,7 @@ impl Instance {
 
             // Wait for this waitable to get signaled with its terminal
             // status. Once that's done fall through to the shared code.
-            store.wait_for_event(self.runtime_instance(caller_instance), waitable)?;
+            store.wait_for_event(caller_instance, waitable)?;
 
             if let Some(item) = old_next_switch_item {
                 let state = store.concurrent_state_mut()?;
@@ -5319,7 +5606,7 @@ enum HostTaskState {
     /// Cancellation was requested, but the completion worker has not finished
     /// lowering the result and publishing the terminal event. The task must
     /// remain in the table until that worker completes.
-    CalleeCancelling,
+    CalleeCancelling(Option<WorkItem>),
 
     /// Terminal state used for tasks in `poll_and_block` to store the result of
     /// their computation. Note that this state is not used for tasks in
@@ -5329,6 +5616,21 @@ enum HostTaskState {
     /// Terminal state for host tasks meaning that the task was cancelled or the
     /// result was taken.
     CalleeDone { cancelled: bool },
+}
+
+impl fmt::Debug for HostTaskState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CalleeStarted => f.debug_tuple("CalleeStarted").finish(),
+            Self::CalleeRunning(_) => f.debug_tuple("CalleeRunning").finish(),
+            Self::CalleeCancelling(_) => f.debug_tuple("CalleeCancelling").finish(),
+            Self::CalleeFinished(_) => f.debug_tuple("CalleeFinished").finish(),
+            Self::CalleeDone { cancelled } => f
+                .debug_struct("CalleeDone")
+                .field("cancelled", cancelled)
+                .finish(),
+        }
+    }
 }
 
 impl HostTask {
@@ -5947,6 +6249,9 @@ pub struct ConcurrentInstanceState {
     /// Pending calls for this instance which require `Self::backpressure` to be
     /// zero and/or `Self::do_not_enter` to be false before they can proceed.
     pending: BTreeMap<QualifiedThreadId, GuestCallKind>,
+    /// Number of pending `GuestCallKind::StartImplicit` calls which have not
+    /// yet been started.
+    pending_start_count: usize,
 }
 
 impl ConcurrentInstanceState {
@@ -6004,12 +6309,20 @@ impl From<TableId<HostTask>> for CurrentThread {
 
 enum Priority {
     Switch,
+    #[expect(
+        dead_code,
+        reason = "Here for completeness and in case we need it later"
+    )]
     High,
     Low,
 }
 
 /// Represents the Component Model Async state of a store.
 pub struct ConcurrentState {
+    /// Whether a component instance in this store has trapped, poisoning the
+    /// store.
+    trapped: bool,
+
     /// The currently running thread, if any.
     ///
     /// Note that we lazily materialize threads on-demand and this field is not
@@ -6098,7 +6411,13 @@ pub struct ConcurrentState {
     /// not-concurrently-callable to concurrently-callable.
     ///
     /// Used in the implementation of `Accessor::poll_ready_for_concurrent_call`.
-    ready_for_concurrent_call_waker: Option<Waker>,
+    backpressure_waker: Option<Waker>,
+
+    /// Single waker to notify when the store goes idle (i.e. has no queued work
+    /// items).
+    ///
+    /// Used in the implementation of `Accessor::poll_ready_for_concurrent_call`.
+    idle_waker: Option<Waker>,
 
     /// Whether the `StoreContextMut::poll_until` event loop is running.
     event_loop_running: bool,
@@ -6115,6 +6434,7 @@ pub struct ConcurrentState {
 impl Default for ConcurrentState {
     fn default() -> Self {
         Self {
+            trapped: false,
             unforced_current_thread: CurrentThread::None,
             deferred_host_call_context: None,
             table: AlwaysMut::new(ResourceTable::new()),
@@ -6129,7 +6449,8 @@ impl Default for ConcurrentState {
             global_error_context_ref_counts: BTreeMap::new(),
             interesting_tasks: 0,
             interesting_tasks_empty_waker: None,
-            ready_for_concurrent_call_waker: None,
+            backpressure_waker: None,
+            idle_waker: None,
             event_loop_running: false,
             saved_next_switch_items: Vec::new(),
             #[cfg(feature = "task-group-hook")]
@@ -6170,13 +6491,15 @@ impl ConcurrentState {
             saved_next_switch_items,
             futures: pending_futures,
             worker_item: _,
+            trapped: _,
             unforced_current_thread: _,
             deferred_host_call_context: _,
             suspend_reason: _,
             global_error_context_ref_counts: _,
             interesting_tasks: _,
             interesting_tasks_empty_waker: _,
-            ready_for_concurrent_call_waker: _,
+            idle_waker: _,
+            backpressure_waker: _,
             event_loop_running: _,
             #[cfg(feature = "task-group-hook")]
                 task_group_hook: _,
@@ -6184,6 +6507,7 @@ impl ConcurrentState {
 
         let mut items = Vec::new();
         for (_, entry) in table.get_mut().iter_mut() {
+            let entry = entry.into_entry_mut();
             if let Some(set) = entry.downcast_mut::<WaitableSet>() {
                 for mode in mem::take(&mut set.waiting).into_values() {
                     match mode {
@@ -6207,6 +6531,18 @@ impl ConcurrentState {
                 if let Some(item) = item.take() {
                     items.push(item);
                 }
+            } else if let Some(task) = entry.downcast_mut::<HostTask>() {
+                match mem::replace(
+                    &mut task.state,
+                    HostTaskState::CalleeDone { cancelled: true },
+                ) {
+                    HostTaskState::CalleeCancelling(Some(item)) => items.push(item),
+                    HostTaskState::CalleeStarted
+                    | HostTaskState::CalleeRunning(_)
+                    | HostTaskState::CalleeCancelling(_)
+                    | HostTaskState::CalleeFinished(_)
+                    | HostTaskState::CalleeDone { .. } => {}
+                }
             }
         }
 
@@ -6218,7 +6554,7 @@ impl ConcurrentState {
             WorkItem::ResumeFiber { fiber, .. } => {
                 fibers.push(fiber);
             }
-            WorkItem::PushFuture(future) => {
+            WorkItem::PushFuture { future, .. } => {
                 pending_futures
                     .get_mut()
                     .as_mut()
@@ -6263,7 +6599,7 @@ impl ConcurrentState {
         modules: &ModuleRegistry,
         unwind: &dyn Unwind,
         gc_roots_list: &mut GcRootsList,
-    ) {
+    ) -> Result<(), crate::OutOfMemory> {
         let ConcurrentState {
             table,
             worker,
@@ -6280,24 +6616,27 @@ impl ConcurrentState {
 
             // These fields do not contain GC references.
             worker_item: _,
+            trapped: _,
             unforced_current_thread: _,
             deferred_host_call_context: _,
             suspend_reason: _,
             global_error_context_ref_counts: _,
             interesting_tasks: _,
             interesting_tasks_empty_waker: _,
-            ready_for_concurrent_call_waker: _,
+            idle_waker: _,
+            backpressure_waker: _,
             event_loop_running: _,
             #[cfg(feature = "task-group-hook")]
                 task_group_hook: _,
         } = self;
 
         for (_, entry) in table.get_mut().iter_mut() {
+            let entry = entry.into_entry_mut();
             if let Some(set) = entry.downcast_mut::<WaitableSet>() {
                 for mode in set.waiting.values_mut() {
                     match mode {
                         WaitMode::Fiber(fiber) => {
-                            fiber.trace_gc_roots(modules, unwind, gc_roots_list);
+                            fiber.trace_gc_roots(modules, unwind, gc_roots_list)?;
                         }
                         WaitMode::Callback(_) => {}
                     }
@@ -6305,7 +6644,7 @@ impl ConcurrentState {
             } else if let Some(thread) = entry.downcast_mut::<GuestThread>() {
                 match &mut thread.state {
                     GuestThreadState::Suspended(fiber) | GuestThreadState::Ready { fiber } => {
-                        fiber.trace_gc_roots(modules, unwind, gc_roots_list);
+                        fiber.trace_gc_roots(modules, unwind, gc_roots_list)?;
                     }
                     GuestThreadState::NotStartedImplicit
                     | GuestThreadState::NotStartedExplicit(_)
@@ -6315,45 +6654,49 @@ impl ConcurrentState {
             } else if let Some(Some(WorkItem::ResumeFiber { fiber, .. })) =
                 entry.downcast_mut::<Option<WorkItem>>()
             {
-                fiber.trace_gc_roots(modules, unwind, gc_roots_list);
+                fiber.trace_gc_roots(modules, unwind, gc_roots_list)?;
             }
         }
 
         if let Some(fiber) = worker {
-            fiber.trace_gc_roots(modules, unwind, gc_roots_list);
+            fiber.trace_gc_roots(modules, unwind, gc_roots_list)?;
         }
 
-        let mut handle_item = |item: &mut WorkItem| match item {
-            WorkItem::ResumeFiber { fiber, .. } => {
-                fiber.trace_gc_roots(modules, unwind, gc_roots_list);
+        let mut handle_item = |item: &mut WorkItem| -> Result<(), crate::OutOfMemory> {
+            match item {
+                WorkItem::ResumeFiber { fiber, .. } => {
+                    fiber.trace_gc_roots(modules, unwind, gc_roots_list)?;
+                }
+                WorkItem::PushFuture { .. } => {
+                    // TODO(cm-gc): once futures can contain GC roots, we will
+                    // need to trace them.
+                }
+                WorkItem::ResumeThread { .. }
+                | WorkItem::GuestCall { .. }
+                | WorkItem::WorkerFunction(_) => {}
             }
-            WorkItem::PushFuture(_future) => {
-                // TODO(cm-gc): once futures can contain GC roots, we will need
-                // to trace them.
-            }
-            WorkItem::ResumeThread { .. }
-            | WorkItem::GuestCall { .. }
-            | WorkItem::WorkerFunction(_) => {}
+            Ok(())
         };
 
         if let Some(item) = switch_item {
-            handle_item(item);
+            handle_item(item)?;
         }
         if let Some(item) = next_switch_item {
-            handle_item(item);
+            handle_item(item)?;
         }
         for item in high_priority {
-            handle_item(item);
+            handle_item(item)?;
         }
         for item in low_priority {
-            handle_item(item);
+            handle_item(item)?;
         }
         for item in saved_next_switch_items
             .iter_mut()
             .filter_map(|v| v.as_mut())
         {
-            handle_item(item);
+            handle_item(item)?;
         }
+        Ok(())
     }
 
     fn schedule_suspended_thread(
@@ -6415,14 +6758,15 @@ impl ConcurrentState {
         &mut self,
         set: TableId<WaitableSet>,
         thread: QualifiedThreadId,
-    ) -> Result<Instance> {
+    ) -> Result<Option<Instance>> {
         let waiting = &mut self.get_mut(set)?.waiting;
         let instance = match waiting.get(&thread) {
             Some(WaitMode::Callback(instance)) => *instance,
-            other => bail_bug!("expected `Some(WaitMode::Callback(_))`; got `{other:?}`"),
+            Some(other) => bail_bug!("expected `Some(WaitMode::Callback(_))`; got `{other:?}`"),
+            None => return Ok(None),
         };
         waiting.remove(&thread);
-        Ok(instance)
+        Ok(Some(instance))
     }
 
     fn push<V: Send + Sync + 'static>(
@@ -6460,14 +6804,17 @@ impl ConcurrentState {
         self.table.get_mut().delete(Resource::from(id))
     }
 
-    fn push_future(&mut self, future: HostTaskFuture) {
+    fn push_future(&mut self, task: Option<TableId<HostTask>>, future: HostTaskFuture) {
         // Note that we can't directly push to `ConcurrentState::futures` here
         // since this may be called from a future that's being polled inside
         // `Self::poll_until`, which temporarily removes the `FuturesUnordered`
         // so it has exclusive access while polling it.  Therefore, we push a
         // work item to the "high priority" queue, which will actually push to
         // `ConcurrentState::futures` later.
-        self.push_high_priority(WorkItem::PushFuture(AlwaysMut::new(future)));
+        self.push_high_priority(WorkItem::PushFuture {
+            task,
+            future: AlwaysMut::new(future),
+        });
     }
 
     fn set_switch_item(&mut self, item: WorkItem) -> Result<()> {
@@ -6504,7 +6851,6 @@ impl ConcurrentState {
             bail_bug!("thread {thread:?} has unexpected wake_on_cancel value {wake_on_cancel:?}");
         }
         let instance = self.get_mut(thread.task)?.instance;
-        self.get_mut(thread.thread)?.wake_on_cancel.take();
         let (_, mode) = self.get_mut(set)?.waiting.pop_first().unwrap();
 
         let item = match mode {
@@ -6587,6 +6933,16 @@ impl ConcurrentState {
                     },
                 ..
             } => *item_thread == thread,
+            _ => false,
+        })
+    }
+
+    fn promote_host_task(&mut self, task: TableId<HostTask>) -> Result<bool> {
+        self.promote_work_item_matching(|item: &WorkItem| match item {
+            WorkItem::PushFuture {
+                task: Some(item_task),
+                ..
+            } => *item_task == task,
             _ => false,
         })
     }
@@ -6675,12 +7031,28 @@ impl ConcurrentState {
         Ok(CurrentThread::Host(task))
     }
 
+    #[inline]
+    pub(crate) fn trapped(&self) -> bool {
+        self.trapped
+    }
+
+    #[inline]
+    pub(crate) fn set_trapped(&mut self) {
+        self.trapped = true;
+    }
+
     fn materialize_current_host_task_id(&mut self) -> Result<Option<TableId<HostTask>>> {
         match self.materialize_host_task()? {
             CurrentThread::Host(id) => Ok(Some(id)),
             CurrentThread::None => Ok(None),
             CurrentThread::Guest(_) => {
-                bail_bug!("tried to materialize a host task id from a guest thread")
+                // See `current_materialized_host_task` for why the error
+                // differs here.
+                if self.trapped {
+                    bail!(Trap::CannotEnterComponent)
+                } else {
+                    bail_bug!("tried to materialize a host task id from a guest thread")
+                }
             }
             CurrentThread::DeferredHost(_) => {
                 bail_bug!(
@@ -6885,13 +7257,6 @@ pub(crate) fn prepare_call<T, R>(
     + Sync
     + 'static,
 ) -> Result<PreparedCall<R>> {
-    // This check should be redundant, but leave it here so that there is a
-    // clear error when trying to execute wasm in a poisoned store instead of
-    // possibly hitting some other `bail_bug!` because of inconsistent state.
-    if !store.0.may_enter() {
-        bail!(Trap::CannotEnterComponent);
-    }
-
     let (options, _flags, ty, raw_options) = handle.abi_info(store.0);
 
     let instance = handle.instance().id().get(store.0);
@@ -7020,7 +7385,7 @@ where
                 Ok(r) => Ok(*r),
                 Err(_) => bail_bug!("wrong type of value produced"),
             },
-            Err(oneshot::Canceled) => bail_bug!("channel erroneously dropped"),
+            Err(oneshot::Canceled) => Err(Trap::NoAsyncResult.into()),
         })
     }
 }

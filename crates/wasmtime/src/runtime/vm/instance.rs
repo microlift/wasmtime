@@ -14,8 +14,8 @@ use crate::runtime::vm::vmcontext::{
     VMTableDefinition, VMTableImport, VMTagDefinition, VMTagImport,
 };
 use crate::runtime::vm::{
-    GcStore, HostResult, Imports, ModuleRuntimeInfo, SendSyncPtr, UncaughtException, VMGcRef,
-    VMGlobalKind, VMStore, VMStoreRawPtr, VmPtr, VmSafe, WasmFault, catch_unwind_and_record_trap,
+    CallKind, GcStore, HostResult, Imports, ModuleRuntimeInfo, SendSyncPtr, VMGcRef, VMGlobalKind,
+    VMStore, VMStoreRawPtr, VmPtr, VmSafe, WasmFault, catch_unwind_and_record_trap,
 };
 use crate::store::{InstanceId, StoreId, StoreInstanceId, StoreOpaque, StoreResourceLimiter};
 use crate::vm::{VMWasmCallFunction, ValRaw};
@@ -235,7 +235,7 @@ impl Instance {
     pub(crate) unsafe fn trace_element_segment_roots(
         self: Pin<&mut Self>,
         gc_roots: &mut crate::vm::GcRootsList,
-    ) {
+    ) -> Result<(), OutOfMemory> {
         for segment in self.passive_elements_mut().iter_mut() {
             if segment.needs_gc_rooting {
                 for e in segment.elements_mut() {
@@ -248,11 +248,12 @@ impl Instance {
                     // Safety: We know this is a type that needs GC rooting and
                     // the lifetime is implied by our safety contract.
                     unsafe {
-                        gc_roots.add_val_raw_root(root, "passive element segment");
+                        gc_roots.add_val_raw_root(root, "passive element segment")?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Converts a raw `VMContext` pointer into a raw `Instance` pointer.
@@ -316,6 +317,11 @@ impl Instance {
     /// wasm-provided value and this is the first function called after entering
     /// the host. Otherwise this could unsafely alias the store with a mutable
     /// pointer, for example.
+    ///
+    /// Additionally this can only be invoked in a situation where it's suitable
+    /// to suspend a fiber computation (e.g. on a fiber and only `Send` local
+    /// variables) because async hooks like limiters and call hooks may be
+    /// invoked.
     #[inline]
     pub(crate) unsafe fn enter_host_from_wasm<R>(
         vmctx: NonNull<VMContext>,
@@ -337,9 +343,10 @@ impl Instance {
 
         // Thread the `store` and `instance` through panic/trap infrastructure
         // back into `f`.
-        catch_unwind_and_record_trap(store, UncaughtException::Propagate, |store| {
-            f(store, instance)
-        })
+        //
+        // SAFETY: the safety requirement of `catch_unwind_and_record_trap` is
+        // additionally a requirement of this function itself.
+        unsafe { catch_unwind_and_record_trap(store, CallKind::Core, |store| f(store, instance)) }
     }
 
     /// Converts the provided `*mut VMContext` to an `Instance` pointer and
@@ -579,7 +586,8 @@ impl Instance {
 
     unsafe fn set_gc_heap(self: Pin<&mut Self>, gc_store: Option<&GcStore>) {
         if let Some(gc_store) = gc_store {
-            *self.gc_heap_data() = Some(unsafe { gc_store.gc_heap.vmctx_gc_heap_data().into() });
+            *self.gc_heap_data() =
+                Some(unsafe { gc_store.gc_heap.get().vmctx_gc_heap_data().into() });
         } else {
             *self.gc_heap_data() = None;
         }
@@ -796,25 +804,51 @@ impl Instance {
         result
     }
 
-    /// Performs a grow operation on the `table_index` specified using `grow`.
-    ///
-    /// This will handle updating the VMTableDefinition internally as necessary.
+    /// Resizes a defined memory, for record/replay checkpoints, updating
+    /// this instance's `VMMemoryDefinition`.
+    #[cfg(feature = "rr")]
+    pub(crate) fn rr_resize_memory(
+        mut self: Pin<&mut Self>,
+        idx: DefinedMemoryIndex,
+        len: usize,
+    ) -> Result<()> {
+        let memory = &mut self.as_mut().memories_mut()[idx].1;
+        memory.rr_resize(len)?;
+        let vmmemory = memory.vmmemory();
+        self.set_memory(idx, vmmemory);
+        Ok(())
+    }
+
+    /// Same as [`Table::grow_check`] for the defined table `table_index`.
+    pub(crate) async fn defined_table_grow_check(
+        self: Pin<&mut Self>,
+        table_index: DefinedTableIndex,
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
+        amt: u64,
+    ) -> Result<Option<usize>> {
+        self.get_defined_table(table_index)
+            .grow_check(limiter, amt)
+            .await
+    }
+
+    /// Same as [`Table::grow_unchecked`] for the defined table `table_index`,
+    /// additionally updating this instance's `VMContext`.
     ///
     /// # Safety
     ///
     /// This function requires that the caller, on success, fills in the table
     /// elements with an appropriately typed value.
-    pub(crate) async unsafe fn defined_table_grow(
+    pub(crate) unsafe fn defined_table_grow_unchecked(
         mut self: Pin<&mut Self>,
         table_index: DefinedTableIndex,
         limiter: Option<&mut StoreResourceLimiter<'_>>,
-        amt: u64,
+        new_size: usize,
     ) -> Result<Option<usize>> {
-        let table = self.as_mut().get_defined_table(table_index);
+        let table = self.as_mut().get_defined_table_mut(table_index);
         // SAFETY: updating the `VMContext` table pointers and such is done
         // below, and the responsibility of filling in the new table elements
         // is forwarded to the caller.
-        let result = unsafe { table.grow(limiter, amt).await? };
+        let result = unsafe { table.grow_unchecked(limiter, new_size)? };
         let element = table.vmtable();
         self.set_table(table_index, element);
         Ok(result)
@@ -1090,7 +1124,7 @@ impl Instance {
 
         if elt_ty == TableElementType::Func {
             for i in range {
-                match self.tables[idx].1.get_func_maybe_init(i) {
+                match self.tables[idx].1.get_func(i) {
                     // Uninitialized table element.
                     Ok(None) => {}
                     // Initialized table element, move on to the next.
@@ -1121,11 +1155,19 @@ impl Instance {
             }
         }
 
-        self.get_defined_table(idx)
+        self.get_defined_table_mut(idx)
     }
 
-    /// Get a locally-defined table.
-    pub(crate) fn get_defined_table(self: Pin<&mut Self>, index: DefinedTableIndex) -> &mut Table {
+    /// Get a locally-defined table, without lazily initializing it.
+    pub(crate) fn get_defined_table(&self, index: DefinedTableIndex) -> &Table {
+        &self.tables[index].1
+    }
+
+    /// Get a locally-defined table mutably, without lazily initializing it.
+    pub(crate) fn get_defined_table_mut(
+        self: Pin<&mut Self>,
+        index: DefinedTableIndex,
+    ) -> &mut Table {
         &mut self.tables_mut()[index].1
     }
 
@@ -1517,6 +1559,17 @@ impl Instance {
             EntityIndex::Function(i) => {
                 Export::Function(unsafe { self.get_exported_func(registry, store, i) })
             }
+            _ => self.get_export_by_index(store, export).unwrap(),
+        }
+    }
+
+    /// Like `get_export_by_index_mut`, but with only shared access to the
+    /// instance, so it returns `None` for functions: looking up a function
+    /// may need to lazily initialize its `VMFuncRef`, which needs mutable
+    /// access.
+    pub fn get_export_by_index(&self, store: StoreId, export: EntityIndex) -> Option<Export> {
+        Some(match export {
+            EntityIndex::Function(_) => return None,
             EntityIndex::Global(i) => Export::Global(self.get_exported_global(store, i)),
             EntityIndex::Table(i) => Export::Table(self.get_exported_table(store, i)),
             EntityIndex::Memory(i) => match self.get_exported_memory(store, i) {
@@ -1524,7 +1577,7 @@ impl Instance {
                 ExportMemory::Shared(m, i) => Export::SharedMemory(m, i),
             },
             EntityIndex::Tag(i) => Export::Tag(self.get_exported_tag(store, i)),
-        }
+        })
     }
 
     fn store_mut(self: Pin<&mut Self>) -> &mut Option<VMStoreRawPtr> {
