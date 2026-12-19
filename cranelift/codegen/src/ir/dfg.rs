@@ -18,6 +18,7 @@ use core::mem;
 use core::ops::{Index, IndexMut};
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 #[cfg(feature = "enable-serde")]
 use serde_derive::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -502,9 +503,29 @@ impl DataFlowGraph {
         // - `signatures` and `ext_funcs` have no values.
 
         if let Some(values_labels) = &mut self.values_labels {
-            // Debug info is best-effort. If any is attached to value aliases,
-            // just discard it.
-            values_labels.retain(|&k, _| !matches!(self.values[k].into(), ValueData::Alias { .. }));
+            // An alias's labels name the value it stands for, so they move there.
+            let aliased: Vec<Value> = values_labels
+                .keys()
+                .copied()
+                .filter(|&k| matches!(self.values[k].into(), ValueData::Alias { .. }))
+                .collect();
+            for alias in aliased {
+                let ValueData::Alias { original, .. } = self.values[alias].into() else {
+                    unreachable!("filtered to aliases above");
+                };
+                let moved = values_labels.remove(&alias);
+                if let Some(ValueLabelAssignments::Starts(starts)) = moved {
+                    match values_labels
+                        .entry(original)
+                        .or_insert_with(|| ValueLabelAssignments::Starts(Vec::new()))
+                    {
+                        ValueLabelAssignments::Starts(existing) => existing.extend(starts),
+                        // Debug info is best-effort: an original that only repeats
+                        // another value's labels keeps doing so.
+                        ValueLabelAssignments::Alias { .. } => {}
+                    }
+                }
+            }
 
             // If debug-info says a value should have the same labels as another
             // value, then make sure that target is not a value alias.
