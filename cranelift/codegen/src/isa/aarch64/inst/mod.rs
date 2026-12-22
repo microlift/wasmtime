@@ -35,10 +35,10 @@ mod emit_tests;
 
 pub use crate::isa::aarch64::lower::isle::generated_code::{
     ALUOp, ALUOp3, AMode, APIKey, AtomicRMWLoopOp, AtomicRMWOp, BfmOp, BitOp, BranchTargetType,
-    FPUOp1, FPUOp2, FPUOp3, FpuRoundMode, FpuToIntOp, IntToFpuOp, MInst as Inst, MoveWideOp,
-    VecALUModOp, VecALUOp, VecAesMixOp, VecAesRoundOp, VecExtendOp, VecLanesOp, VecMisc2,
-    VecPairOp, VecRRLongOp, VecRRNarrowOp, VecRRPairLongOp, VecRRRLongModOp, VecRRRLongOp,
-    VecShiftImmModOp, VecShiftImmOp,
+    FPUOp1, FPUOp2, FPUOp3, FpEnvReg, FpuRoundEnvOp, FpuRoundMode, FpuToIntOp, IntToFpuOp,
+    MInst as Inst, MoveWideOp, VecALUModOp, VecALUOp, VecAesMixOp, VecAesRoundOp, VecExtendOp,
+    VecLanesOp, VecMisc2, VecPairOp, VecRRLongOp, VecRRNarrowOp, VecRRPairLongOp, VecRRRLongModOp,
+    VecRRRLongOp, VecShiftImmModOp, VecShiftImmOp,
 };
 
 /// A floating-point unit (FPU) operation with two args, a register and an immediate.
@@ -357,6 +357,28 @@ impl Inst {
             Inst::FpuStore64 { .. } => Some(F64),
             Inst::FpuStore128 { .. } => Some(I8X16),
             _ => None,
+        }
+    }
+}
+
+impl FpEnvReg {
+    fn name(self) -> &'static str {
+        match self {
+            FpEnvReg::Fpcr => "fpcr",
+            FpEnvReg::Fpsr => "fpsr",
+        }
+    }
+}
+
+impl FpuRoundEnvOp {
+    fn name(self) -> &'static str {
+        match self {
+            FpuRoundEnvOp::Frinti => "frinti",
+            FpuRoundEnvOp::Frintx => "frintx",
+            FpuRoundEnvOp::Frint32x => "frint32x",
+            FpuRoundEnvOp::Frint32z => "frint32z",
+            FpuRoundEnvOp::Frint64x => "frint64x",
+            FpuRoundEnvOp::Frint64z => "frint64z",
         }
     }
 }
@@ -770,9 +792,21 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_use(rn);
             collector.reg_use(rm);
         }
-        Inst::FpuCmp { rn, rm, .. } => {
+        Inst::FpuCmp { rn, rm, .. } | Inst::FpuCmpE { rn, rm, .. } => {
             collector.reg_use(rn);
             collector.reg_use(rm);
+        }
+        Inst::MovFromFpEnv { rd, .. } => {
+            collector.reg_def(rd);
+        }
+        Inst::SwapFpEnv { rd, rn, .. } => {
+            // `rn` is read after `rd` is written.
+            collector.reg_early_def(rd);
+            collector.reg_use(rn);
+        }
+        Inst::FpuRoundEnv { rd, rn, .. } | Inst::VecRoundEnv { rd, rn, .. } => {
+            collector.reg_def(rd);
+            collector.reg_use(rn);
         }
         Inst::FpuLoad16 { rd, mem, .. } => {
             collector.reg_def(rd);
@@ -2142,6 +2176,31 @@ impl Inst {
                 let rn = pretty_print_vreg_scalar(rn, size);
                 let rm = pretty_print_vreg_scalar(rm, size);
                 format!("fcmp {rn}, {rm}")
+            }
+            &Inst::FpuCmpE { size, rn, rm } => {
+                let rn = pretty_print_vreg_scalar(rn, size);
+                let rm = pretty_print_vreg_scalar(rm, size);
+                format!("fcmpe {rn}, {rm}")
+            }
+            &Inst::MovFromFpEnv { reg, rd } => {
+                let rd = pretty_print_ireg(rd.to_reg(), OperandSize::Size64);
+                format!("mrs {rd}, {}", reg.name())
+            }
+            &Inst::SwapFpEnv { reg, rd, rn } => {
+                let rd = pretty_print_ireg(rd.to_reg(), OperandSize::Size64);
+                let rn = pretty_print_ireg(rn, OperandSize::Size64);
+                let reg = reg.name();
+                format!("mrs {rd}, {reg} ; cmp {rd}, {rn} ; b.eq 8 ; msr {reg}, {rn}")
+            }
+            &Inst::FpuRoundEnv { op, size, rd, rn } => {
+                let rd = pretty_print_vreg_scalar(rd.to_reg(), size);
+                let rn = pretty_print_vreg_scalar(rn, size);
+                format!("{} {rd}, {rn}", op.name())
+            }
+            &Inst::VecRoundEnv { op, size, rd, rn } => {
+                let rd = pretty_print_vreg_vector(rd.to_reg(), size);
+                let rn = pretty_print_vreg_vector(rn, size);
+                format!("{} {rd}, {rn}", op.name())
             }
             &Inst::FpuLoad16 { rd, ref mem, .. } => {
                 let rd = pretty_print_vreg_scalar(rd.to_reg(), ScalarSize::Size16);

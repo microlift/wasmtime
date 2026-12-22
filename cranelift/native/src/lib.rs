@@ -160,6 +160,14 @@ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'st
             isa_builder.enable("has_crc32").unwrap();
         }
 
+        if std::arch::is_aarch64_feature_detected!("frintts") {
+            isa_builder.enable("has_frintts").unwrap();
+        }
+
+        if has_afp() {
+            isa_builder.enable("has_afp").unwrap();
+        }
+
         #[cfg(target_os = "macos")]
         {
             // Describing return addresses as signed when macOS has disabled
@@ -246,6 +254,25 @@ fn has_apx() -> bool {
     // SAFETY: OSXSAVE is set, so `xgetbv` is supported.
     let xcr0 = unsafe { _xgetbv(0) };
     xcr0 & (1 << 19) != 0
+}
+
+/// Whether FEAT_AFP is present, which `is_aarch64_feature_detected!` does not cover.
+#[cfg(target_arch = "aarch64")]
+fn has_afp() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::sysctl_flag(c"hw.optional.arm.FEAT_AFP")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const HWCAP2_AFP: libc::c_ulong = 1 << 20;
+        // SAFETY: `getauxval` only reads the auxiliary vector.
+        unsafe { libc::getauxval(libc::AT_HWCAP2) & HWCAP2_AFP != 0 }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
 }
 
 /// Version number of this crate.

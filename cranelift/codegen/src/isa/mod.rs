@@ -430,6 +430,19 @@ pub trait TargetIsa: fmt::Display + Send + Sync {
     /// this ISA.
     fn has_x86_crc32_lowering(&self) -> bool;
 
+    /// Returns whether the CLIF instructions that read and swap the floating-point
+    /// control and status registers, and `rint`, `nearbyint`, `fcmp_raise` and
+    /// `fcmp_raise_signaling`, are implemented for this ISA.
+    fn has_fp_environment_lowering(&self) -> bool;
+
+    /// Returns whether the CLIF `x86_rint_*` and `x86_trunc_*` instructions are
+    /// implemented for this ISA.
+    fn has_x86_round_to_int_lowering(&self) -> bool;
+
+    /// Returns whether the CLIF `x86_fmin` and `x86_fmax` instructions are
+    /// implemented for this ISA.
+    fn has_x86_fmin_fmax_lowering(&self) -> bool;
+
     /// Returns the mode of extension used for integer arguments smaller than
     /// the pointer width in function signatures.
     ///

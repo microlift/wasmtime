@@ -96,6 +96,7 @@ pub(crate) struct Elaborator<'a> {
     ctrl_plane: &'a mut ControlPlane,
     /// Whether loop-invariant code motion is enabled.
     enable_licm: bool,
+    preserve_fp_environment: bool,
 }
 
 /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
@@ -184,6 +185,7 @@ impl<'a> Elaborator<'a> {
         stats: &'a mut Stats,
         ctrl_plane: &'a mut ControlPlane,
         enable_licm: bool,
+        preserve_fp_environment: bool,
     ) -> Self {
         let num_values = func.dfg.num_values();
         let mut value_to_best_value =
@@ -207,6 +209,7 @@ impl<'a> Elaborator<'a> {
             stats,
             ctrl_plane,
             enable_licm,
+            preserve_fp_environment,
         }
     }
 
@@ -806,7 +809,7 @@ impl<'a> Elaborator<'a> {
 
                     // Place the inst just before `before`.
                     assert!(
-                        is_pure_for_egraph(self.func, inst),
+                        is_pure_for_egraph(self.func, inst, self.preserve_fp_environment),
                         "something has gone very wrong if we are elaborating effectful \
                          instructions, they should have remained in the skeleton"
                     );

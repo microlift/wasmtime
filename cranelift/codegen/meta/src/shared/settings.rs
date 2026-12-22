@@ -130,6 +130,31 @@ pub(crate) fn define() -> SettingGroup {
     );
 
     settings.add_bool(
+        "preserve_fp_environment",
+        "Respect the dynamic floating-point environment.",
+        r#"
+            By default the optimizer assumes that floating-point code runs in the
+            default environment (round to nearest, no flushing of subnormals) and
+            that nothing observes the sticky exception flags. It evaluates
+            floating-point instructions at compile time, and merges, moves and
+            deletes them freely.
+
+            With this setting, every floating-point instruction that rounds or
+            that can raise an exception instead reads and updates the environment
+            in program order: it is evaluated at run time, and is not merged,
+            hoisted or deleted. The exception is an `fcmp` whose result is unused,
+            which may still be dropped; `fcmp_raise` is not.
+
+            Conditions decided by a floating-point comparison do not move across
+            an instruction or call that may change the environment.
+
+            This is required to use `swap_fp_control` and `swap_fp_status`
+            meaningfully.
+        "#,
+        false,
+    );
+
+    settings.add_bool(
         "enable_pinned_reg",
         "Enable the use of the pinned register.",
         r#"

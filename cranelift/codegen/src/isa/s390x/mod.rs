@@ -229,6 +229,18 @@ impl TargetIsa for S390xBackend {
         false
     }
 
+    fn has_fp_environment_lowering(&self) -> bool {
+        false
+    }
+
+    fn has_x86_round_to_int_lowering(&self) -> bool {
+        false
+    }
+
+    fn has_x86_fmin_fmax_lowering(&self) -> bool {
+        false
+    }
+
     fn default_argument_extension(&self) -> ir::ArgumentExtension {
         // This is copied/carried over from a historical piece of code in
         // Wasmtime:

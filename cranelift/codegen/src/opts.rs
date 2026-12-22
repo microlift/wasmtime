@@ -206,6 +206,11 @@ where
 impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     isle_common_prelude_methods!();
 
+    #[inline]
+    fn def_inst(&mut self, val: Value) -> Option<Inst> {
+        self.dfg().value_def(val).inst()
+    }
+
     fn zero_constant(&mut self, ty: Type) -> Constant {
         let data = vec![0; ty.bytes() as usize];
         self.ctx.func.dfg.constants.insert(data.into())

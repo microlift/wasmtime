@@ -497,6 +497,22 @@ fn enc_fpurrrr(top17: u32, rd: Writable<Reg>, rn: Reg, rm: Reg, ra: Reg) -> u32 
         | machreg_to_vec(rd.to_reg())
 }
 
+/// The register field of `mrs` and `msr` for a floating-point environment register.
+fn enc_fp_env_reg(reg: FpEnvReg) -> u32 {
+    match reg {
+        FpEnvReg::Fpcr => 0b1_1_011_0100_0100_000 << 5,
+        FpEnvReg::Fpsr => 0b1_1_011_0100_0100_001 << 5,
+    }
+}
+
+fn enc_mrs_fp_env(rd: Writable<Reg>, reg: FpEnvReg) -> u32 {
+    0b1101_0101_0011 << 20 | enc_fp_env_reg(reg) | machreg_to_gpr(rd.to_reg())
+}
+
+fn enc_msr_fp_env(reg: FpEnvReg, rn: Reg) -> u32 {
+    0b1101_0101_0001 << 20 | enc_fp_env_reg(reg) | machreg_to_gpr(rn)
+}
+
 fn enc_fcmp(size: ScalarSize, rn: Reg, rm: Reg) -> u32 {
     0b000_11110_00_1_00000_00_1000_00000_00000
         | (size.ftype() << 22)
@@ -2708,6 +2724,30 @@ impl MachInstEmit for Inst {
             &Inst::FpuCmp { size, rn, rm } => {
                 sink.put4(enc_fcmp(size, rn, rm));
             }
+            &Inst::FpuCmpE { size, rn, rm } => {
+                const SIGNALING: u32 = 1 << 4;
+                sink.put4(enc_fcmp(size, rn, rm) | SIGNALING);
+            }
+            &Inst::MovFromFpEnv { reg, rd } => {
+                sink.put4(enc_mrs_fp_env(rd, reg));
+            }
+            &Inst::SwapFpEnv { reg, rd, rn } => {
+                sink.put4(enc_mrs_fp_env(rd, reg));
+                Inst::AluRRR {
+                    alu_op: ALUOp::SubS,
+                    size: OperandSize::Size64,
+                    rd: writable_zero_reg(),
+                    rn: rd.to_reg(),
+                    rm: rn,
+                }
+                .emit(sink, emit_info, state);
+                // Skip the write below.
+                sink.put4(enc_conditional_br(
+                    BranchTarget::ResolvedOffset(8),
+                    CondBrKind::Cond(Cond::Eq),
+                ));
+                sink.put4(enc_msr_fp_env(reg, rn));
+            }
             &Inst::FpuToInt { op, rd, rn } => {
                 let top16 = match op {
                     // FCVTZS (32/32-bit)
@@ -2771,6 +2811,30 @@ impl MachInstEmit for Inst {
                     FpuRoundMode::Nearest64 => 0b000_11110_01_1_001_000_10000,
                 };
                 sink.put4(enc_fround(top22, rd, rn));
+            }
+            &Inst::FpuRoundEnv { op, size, rd, rn } => {
+                let opcode = match op {
+                    FpuRoundEnvOp::Frinti => 0b001_111,
+                    FpuRoundEnvOp::Frintx => 0b001_110,
+                    FpuRoundEnvOp::Frint32z => 0b010_000,
+                    FpuRoundEnvOp::Frint32x => 0b010_001,
+                    FpuRoundEnvOp::Frint64z => 0b010_010,
+                    FpuRoundEnvOp::Frint64x => 0b010_011,
+                };
+                let top22 = 0b000_11110_00_1_000_000_10000 | (size.ftype() << 12) | (opcode << 5);
+                sink.put4(enc_fround(top22, rd, rn));
+            }
+            &Inst::VecRoundEnv { op, size, rd, rn } => {
+                let (q, enc_size) = size.enc_size();
+                let (u, bits_12_16, size) = match op {
+                    FpuRoundEnvOp::Frinti => (0b1, 0b11001, enc_size),
+                    FpuRoundEnvOp::Frintx => (0b1, 0b11001, enc_size & 0b01),
+                    FpuRoundEnvOp::Frint32z => (0b0, 0b11110, enc_size & 0b01),
+                    FpuRoundEnvOp::Frint32x => (0b1, 0b11110, enc_size & 0b01),
+                    FpuRoundEnvOp::Frint64z => (0b0, 0b11111, enc_size & 0b01),
+                    FpuRoundEnvOp::Frint64x => (0b1, 0b11111, enc_size & 0b01),
+                };
+                sink.put4(enc_vec_rr_misc((q << 1) | u, size, bits_12_16, rd, rn));
             }
             &Inst::MovToFpu { rd, rn, size } => {
                 let template = match size {

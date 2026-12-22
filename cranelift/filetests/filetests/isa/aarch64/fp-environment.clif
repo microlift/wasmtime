@@ -1,0 +1,381 @@
+test compile precise-output
+set opt_level=speed
+set preserve_fp_environment=true
+target aarch64 has_frintts
+
+function %swap_control(i64) -> i64 {
+block0(v0: i64):
+    v1 = swap_fp_control v0
+    return v1
+}
+
+; VCode:
+; block0:
+;   mov x3, x0
+;   mrs x0, fpcr ; cmp x0, x3 ; b.eq 8 ; msr fpcr, x3
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x3, x0
+;   mrs x0, fpcr
+;   cmp x0, x3
+;   b.eq #0x14
+;   msr fpcr, x3
+;   ret
+
+function %swap_status(i64) -> i64 {
+block0(v0: i64):
+    v1 = swap_fp_status v0
+    return v1
+}
+
+; VCode:
+; block0:
+;   mov x3, x0
+;   mrs x0, fpsr ; cmp x0, x3 ; b.eq 8 ; msr fpsr, x3
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x3, x0
+;   mrs x0, fpsr
+;   cmp x0, x3
+;   b.eq #0x14
+;   msr fpsr, x3
+;   ret
+
+function %get() -> i64, i64 {
+block0:
+    v0 = get_fp_control
+    v1 = get_fp_status
+    return v0, v1
+}
+
+; VCode:
+; block0:
+;   mrs x0, fpcr
+;   mrs x1, fpsr
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mrs x0, fpcr
+;   mrs x1, fpsr
+;   ret
+
+;; Evaluated at run time, and kept although unused.
+function %constants_and_dead_code() -> f64 {
+block0:
+    v0 = f64const 0x1.0
+    v1 = f64const 0x1.8p1
+    v2 = fdiv v0, v1
+    v3 = fmul v0, v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   fmov d3, #1
+;   fmov d4, #3
+;   fdiv d0, d3, d4
+;   fmul d3, d3, d4
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fmov d3, #1.00000000
+;   fmov d4, #3.00000000
+;   fdiv d0, d3, d4
+;   fmul d3, d3, d4
+;   ret
+
+;; The additions run in different rounding modes.
+function %no_gvn_across_a_swap(f64, f64, i64) -> f64, f64 {
+block0(v0: f64, v1: f64, v2: i64):
+    v3 = fadd v0, v1
+    v4 = swap_fp_control v2
+    v5 = fadd v0, v1
+    v6 = swap_fp_control v4
+    return v3, v5
+}
+
+; VCode:
+; block0:
+;   fadd d7, d0, d1
+;   mrs x7, fpcr ; cmp x7, x0 ; b.eq 8 ; msr fpcr, x0
+;   fadd d1, d0, d1
+;   mrs x8, fpcr ; cmp x8, x7 ; b.eq 8 ; msr fpcr, x7
+;   mov v0.16b, v7.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fadd d7, d0, d1
+;   mrs x7, fpcr
+;   cmp x7, x0
+;   b.eq #0x14
+;   msr fpcr, x0
+;   fadd d1, d0, d1
+;   mrs x8, fpcr
+;   cmp x8, x7
+;   b.eq #0x28
+;   msr fpcr, x7
+;   mov v0.16b, v7.16b
+;   ret
+
+;; Stays in the loop it is guarded by.
+function %no_hoisting(f64, f64, i32) -> f64 {
+block0(v0: f64, v1: f64, v2: i32):
+    jump block1(v2, v0)
+block1(v3: i32, v4: f64):
+    v7 = iconst.i32 1
+    v5 = isub v3, v7
+    brif v5, block2, block3
+block2:
+    v6 = fdiv v0, v1
+    jump block1(v5, v6)
+block3:
+    return v4
+}
+
+; VCode:
+; block0:
+;   mov v16.16b, v0.16b
+;   b label1
+; block1:
+;   sub w9, w0, #1
+;   cbnz w9, label2 ; b label3
+; block2:
+;   fdiv d0, d16, d1
+;   sub w0, w0, #1
+;   b label1
+; block3:
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov v16.16b, v0.16b
+; block1: ; offset 0x4
+;   sub w9, w0, #1
+;   cbz w9, #0x18
+; block2: ; offset 0xc
+;   fdiv d0, d16, d1
+;   sub w0, w0, #1
+;   b #4
+; block3: ; offset 0x18
+;   ret
+
+function %compare_fuses(f64, f64, i64, i64) -> i64 {
+block0(v0: f64, v1: f64, v2: i64, v3: i64):
+    v4 = fcmp lt v0, v1
+    v5 = select v4, v2, v3
+    return v5
+}
+
+; VCode:
+; block0:
+;   fcmp d0, d1
+;   csel x0, x0, x1, mi
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fcmp d0, d1
+;   csel x0, x0, x1, mi
+;   ret
+
+function %compare_stays_before_a_swap(f64, f64, i64, i64) -> i64 {
+block0(v0: f64, v1: f64, v2: i64, v3: i64):
+    v4 = fcmp lt v0, v1
+    v5 = swap_fp_control v2
+    v6 = select v4, v5, v3
+    return v6
+}
+
+; VCode:
+; block0:
+;   fcmp d0, d1
+;   cset x8, mi
+;   mrs x9, fpcr ; cmp x9, x0 ; b.eq 8 ; msr fpcr, x0
+;   ands wzr, w8, #255
+;   csel x0, x9, x1, ne
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fcmp d0, d1
+;   cset x8, mi
+;   mrs x9, fpcr
+;   cmp x9, x0
+;   b.eq #0x18
+;   msr fpcr, x0
+;   tst w8, #0xff
+;   csel x0, x9, x1, ne
+;   ret
+
+function %raise(f32, f32, f64, f64) {
+block0(v0: f32, v1: f32, v2: f64, v3: f64):
+    fcmp_raise v0, v1
+    fcmp_raise v2, v3
+    fcmp_raise_signaling v0, v1
+    fcmp_raise_signaling v2, v3
+    return
+}
+
+; VCode:
+; block0:
+;   fcmp s0, s1
+;   fcmp d2, d3
+;   fcmpe s0, s1
+;   fcmpe d2, d3
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fcmp s0, s1
+;   fcmp d2, d3
+;   fcmpe s0, s1
+;   fcmpe d2, d3
+;   ret
+
+function %round_scalar(f32, f64) -> f32, f64, f32, f64 {
+block0(v0: f32, v1: f64):
+    v2 = rint v0
+    v3 = rint v1
+    v4 = nearbyint v0
+    v5 = nearbyint v1
+    return v2, v3, v4, v5
+}
+
+; VCode:
+; block0:
+;   frintx s7, s0
+;   frintx d6, d1
+;   frinti s2, s0
+;   frinti d3, d1
+;   mov v0.16b, v7.16b
+;   mov v1.16b, v6.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   frintx s7, s0
+;   frintx d6, d1
+;   frinti s2, s0
+;   frinti d3, d1
+;   mov v0.16b, v7.16b
+;   mov v1.16b, v6.16b
+;   ret
+
+function %round_vector(f32x4, f64x2) -> f32x4, f64x2, f32x4, f64x2 {
+block0(v0: f32x4, v1: f64x2):
+    v2 = rint v0
+    v3 = rint v1
+    v4 = nearbyint v0
+    v5 = nearbyint v1
+    return v2, v3, v4, v5
+}
+
+; VCode:
+; block0:
+;   frintx v7.4s, v0.4s
+;   frintx v6.2d, v1.2d
+;   frinti v2.4s, v0.4s
+;   frinti v3.2d, v1.2d
+;   mov v0.16b, v7.16b
+;   mov v1.16b, v6.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   frintx v7.4s, v0.4s
+;   frintx v6.2d, v1.2d
+;   frinti v2.4s, v0.4s
+;   frinti v3.2d, v1.2d
+;   mov v0.16b, v7.16b
+;   mov v1.16b, v6.16b
+;   ret
+
+function %round_to_int_scalar(f32, f64) -> f32, f64, f32, f64, f32, f64, f32, f64 {
+block0(v0: f32, v1: f64):
+    v2 = x86_rint_i32 v0
+    v3 = x86_rint_i32 v1
+    v4 = x86_trunc_i32 v0
+    v5 = x86_trunc_i32 v1
+    v6 = x86_rint_i64 v0
+    v7 = x86_rint_i64 v1
+    v8 = x86_trunc_i64 v0
+    v9 = x86_trunc_i64 v1
+    return v2, v3, v4, v5, v6, v7, v8, v9
+}
+
+; VCode:
+; block0:
+;   frint32x s17, s0
+;   frint32x d16, d1
+;   frint32z s2, s0
+;   frint32z d3, d1
+;   frint64x s4, s0
+;   frint64x d5, d1
+;   frint64z s6, s0
+;   frint64z d7, d1
+;   mov v0.16b, v17.16b
+;   mov v1.16b, v16.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   frint32x s17, s0
+;   frint32x d16, d1
+;   frint32z s2, s0
+;   frint32z d3, d1
+;   frint64x s4, s0
+;   frint64x d5, d1
+;   frint64z s6, s0
+;   frint64z d7, d1
+;   mov v0.16b, v17.16b
+;   mov v1.16b, v16.16b
+;   ret
+
+function %round_to_int_vector(f32x4, f64x2) -> f32x4, f64x2, f32x4, f64x2, f32x4, f64x2, f32x4, f64x2 {
+block0(v0: f32x4, v1: f64x2):
+    v2 = x86_rint_i32 v0
+    v3 = x86_rint_i32 v1
+    v4 = x86_trunc_i32 v0
+    v5 = x86_trunc_i32 v1
+    v6 = x86_rint_i64 v0
+    v7 = x86_rint_i64 v1
+    v8 = x86_trunc_i64 v0
+    v9 = x86_trunc_i64 v1
+    return v2, v3, v4, v5, v6, v7, v8, v9
+}
+
+; VCode:
+; block0:
+;   frint32x v17.4s, v0.4s
+;   frint32x v16.2d, v1.2d
+;   frint32z v2.4s, v0.4s
+;   frint32z v3.2d, v1.2d
+;   frint64x v4.4s, v0.4s
+;   frint64x v5.2d, v1.2d
+;   frint64z v6.4s, v0.4s
+;   frint64z v7.2d, v1.2d
+;   mov v0.16b, v17.16b
+;   mov v1.16b, v16.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   frint32x v17.4s, v0.4s
+;   frint32x v16.2d, v1.2d
+;   frint32z v2.4s, v0.4s
+;   frint32z v3.2d, v1.2d
+;   frint64x v4.4s, v0.4s
+;   frint64x v5.2d, v1.2d
+;   frint64z v6.4s, v0.4s
+;   frint64z v7.2d, v1.2d
+;   mov v0.16b, v17.16b
+;   mov v1.16b, v16.16b
+;   ret
+

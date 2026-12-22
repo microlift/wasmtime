@@ -504,6 +504,7 @@ enable_verifier = true
 is_pic = false
 use_colocated_libcalls = false
 enable_nan_canonicalization = false
+preserve_fp_environment = false
 enable_pinned_reg = false
 separate_constant_pool = false
 enable_llvm_abi_extensions = false

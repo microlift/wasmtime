@@ -7,12 +7,13 @@
 
 use crate::entity::SecondaryMap;
 use crate::inst_predicates::{
-    has_lowering_side_effect, is_constant_64bit, must_lower_even_if_unused,
+    has_lowering_side_effect, is_constant_64bit, may_write_fp_environment,
+    must_lower_even_if_unused,
 };
 use crate::ir::{
     ArgumentPurpose, Block, BlockArg, Constant, ConstantData, DataFlowGraph, ExternalName,
-    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, RelSourceLoc, SigRef,
-    Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
+    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, Opcode, RelSourceLoc,
+    SigRef, Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
 };
 use crate::machinst::valueregs::InvalidSentinel;
 use crate::machinst::{
@@ -234,6 +235,11 @@ pub struct Lower<'func, I: VCodeInst> {
     /// instruction. Payloads are carried in registers per the ABI and
     /// can only be one register each.
     try_call_payloads: FxHashMap<Inst, SmallVec<[Writable<Reg>; 2]>>,
+
+    /// With the `preserve_fp_environment` setting, a number for each instruction that
+    /// changes at every block start and after every instruction that may write the
+    /// floating-point environment. `None` when nothing in the function writes it.
+    fp_environment_epochs: Option<SecondaryMap<Inst, u32>>,
 
     /// The register to use for GetPinnedReg, if any, on this architecture.
     pinned_reg: Option<Reg>,
@@ -478,10 +484,11 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         let mut cur_color = 0;
         let mut block_end_colors = SecondaryMap::with_default(InstColor::new(0));
         let mut side_effect_inst_entry_colors = SecondaryMap::with_default(InstColor::new(0));
+        let preserve_fp_environment = flags.preserve_fp_environment();
         for bb in f.layout.blocks() {
             cur_color += 1;
             for inst in f.layout.block_insts(bb) {
-                let side_effect = has_lowering_side_effect(f, inst);
+                let side_effect = has_lowering_side_effect(f, inst, preserve_fp_environment);
 
                 trace!("bb {} inst {} has color {}", bb, inst, cur_color);
                 if side_effect {
@@ -495,6 +502,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         }
 
         let value_ir_uses = compute_use_states(f, sret_param);
+        let fp_environment_epochs = preserve_fp_environment
+            .then(|| compute_fp_environment_epochs(f))
+            .flatten();
 
         Ok(Lower {
             f,
@@ -513,6 +523,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             ir_insts: vec![],
             try_call_rets,
             try_call_payloads,
+            fp_environment_epochs,
             pinned_reg: None,
             flags,
         })
@@ -873,7 +884,8 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             // `has_side_effect` above: loads are colored as side-effecting so
             // that load merging cannot move one across a store, but a load that
             // is defined not to trap can simply be dropped when it is dead.
-            let must_lower = must_lower_even_if_unused(self.f, inst);
+            let must_lower =
+                must_lower_even_if_unused(self.f, inst, self.flags.preserve_fp_environment());
 
             trace!(
                 "lower_clif_block: {block}, {inst}, ({data:?}), is_branch {}, \
@@ -1402,6 +1414,24 @@ fn map_to_first_result(f: &Function, val: Value) -> Value {
     }
 }
 
+/// See [`Lower::fp_environment_epochs`].
+fn compute_fp_environment_epochs(f: &Function) -> Option<SecondaryMap<Inst, u32>> {
+    let mut epochs = SecondaryMap::with_capacity(f.dfg.num_insts());
+    let mut epoch = 0;
+    let mut written = false;
+    for block in f.layout.blocks() {
+        epoch += 1;
+        for inst in f.layout.block_insts(block) {
+            epochs[inst] = epoch;
+            if may_write_fp_environment(f.dfg.insts[inst].opcode()) {
+                epoch += 1;
+                written = true;
+            }
+        }
+    }
+    written.then_some(epochs)
+}
+
 /// Pre-analysis: compute `value_ir_uses`. See comment on
 /// `ValueUseState` for a description of what this analysis
 /// computes.
@@ -1630,6 +1660,28 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.get_value_as_source_or_const(val)
     }
 
+    /// The instruction that defines `val`, for a lowering rule to look through.
+    ///
+    /// When the floating-point environment is preserved, instructions that would
+    /// be evaluated a second time, or in another environment, are not reported.
+    pub fn def_inst(&self, val: Value) -> Option<Inst> {
+        let inst = self.f.dfg.value_def(val).inst()?;
+        if self.flags.preserve_fp_environment() {
+            let op = self.f.dfg.insts[inst].opcode();
+            if op.uses_fp_environment() {
+                return None;
+            }
+            if op == Opcode::Fcmp
+                && let Some(epochs) = &self.fp_environment_epochs
+                && let Some(cur_inst) = self.cur_inst
+                && epochs[inst] != epochs[cur_inst]
+            {
+                return None;
+            }
+        }
+        Some(inst)
+    }
+
     /// Resolves a `Value` definition to the source instruction it came from
     /// plus whether it's a unique-use of that instruction.
     ///
@@ -1776,7 +1828,11 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// for the input produced by the sunk instruction), otherwise the
     /// side-effect will occur twice.
     pub fn sink_inst(&mut self, ir_inst: Inst) {
-        assert!(has_lowering_side_effect(self.f, ir_inst));
+        assert!(has_lowering_side_effect(
+            self.f,
+            ir_inst,
+            self.flags.preserve_fp_environment()
+        ));
         assert!(self.cur_scan_entry_color.is_some());
 
         for result in self.dfg().inst_results(ir_inst) {

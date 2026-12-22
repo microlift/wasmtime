@@ -1388,6 +1388,73 @@ pub(crate) fn define(
         .other_side_effects(),
     );
 
+    let i64_: &TypeVar = &ValueType::from(LaneType::from(types::Int::I64)).into();
+
+    ig.push(
+        Inst::new(
+            "get_fp_control",
+            r#"
+        Read the floating-point control register.
+
+        This is the FPCR on AArch64, where alone it is implemented.
+        "#,
+            &formats.nullary,
+        )
+        .operands_out(&[Operand::new("a", i64_)])
+        .other_side_effects(),
+    );
+
+    ig.push(
+        Inst::new(
+            "swap_fp_control",
+            r#"
+        Set the floating-point control register to `x` and return its previous
+        value.
+
+        Writing the register is slow on many processors, so nothing is written
+        when it already holds `x`. The register is described at `get_fp_control`.
+        Use this with the `preserve_fp_environment` setting; without it,
+        floating-point instructions move across this one.
+        "#,
+            &formats.unary,
+        )
+        .operands_in(&[Operand::new("x", i64_)])
+        .operands_out(&[Operand::new("a", i64_)])
+        .other_side_effects(),
+    );
+
+    ig.push(
+        Inst::new(
+            "get_fp_status",
+            r#"
+        Read the floating-point status register, which holds the sticky exception
+        flags.
+
+        This is the FPSR on AArch64, where alone it is implemented.
+        "#,
+            &formats.nullary,
+        )
+        .operands_out(&[Operand::new("a", i64_)])
+        .other_side_effects(),
+    );
+
+    ig.push(
+        Inst::new(
+            "swap_fp_status",
+            r#"
+        Set the floating-point status register to `x` and return its previous
+        value.
+
+        As with `swap_fp_control`, nothing is written when the register already
+        holds `x`, and the `preserve_fp_environment` setting is needed.
+        "#,
+            &formats.unary,
+        )
+        .operands_in(&[Operand::new("x", i64_)])
+        .operands_out(&[Operand::new("a", i64_)])
+        .other_side_effects(),
+    );
+
     ig.push(
         Inst::new(
             "get_frame_pointer",
@@ -2762,6 +2829,127 @@ pub(crate) fn define(
         .operands_in(&[Operand::new("x", Float), Operand::new("y", Float)])
         .operands_out(&[Operand::new("a", Float).with_doc("The larger of ``x`` and ``y``")]),
     );
+
+    let FpCompared = &TypeVar::new(
+        "FpCompared",
+        "A scalar floating point number of 32 or 64 bits",
+        TypeSetBuilder::new().floats(32..64).build(),
+    );
+
+    ig.push(
+        Inst::new(
+            "fcmp_raise",
+            r#"
+        Raise the exceptions of a quiet comparison of `x` and `y`, for which only
+        a signaling NaN is invalid.
+
+        This is for code that observes the exception flags of a comparison, since
+        an unused `fcmp` may be dropped.
+        "#,
+            &formats.binary,
+        )
+        .operands_in(&[Operand::new("x", FpCompared), Operand::new("y", FpCompared)])
+        .other_side_effects(),
+    );
+
+    ig.push(
+        Inst::new(
+            "fcmp_raise_signaling",
+            r#"
+        Raise the exceptions of a signaling comparison of `x` and `y`, for which
+        any NaN is invalid.
+        "#,
+            &formats.binary,
+        )
+        .operands_in(&[Operand::new("x", FpCompared), Operand::new("y", FpCompared)])
+        .other_side_effects(),
+    );
+
+    let FpSse = &TypeVar::new(
+        "FpSse",
+        "A scalar or 128-bit vector of 32- or 64-bit floating point numbers",
+        TypeSetBuilder::new()
+            .floats(32..64)
+            .simd_lanes(1..4)
+            .build(),
+    );
+
+    ig.push(
+        Inst::new(
+            "rint",
+            r#"
+        Round to an integral value in the current rounding mode, raising the
+        inexact exception when the value changes.
+        "#,
+            &formats.unary,
+        )
+        .operands_in(&[Operand::new("x", FpSse)])
+        .operands_out(&[Operand::new("a", FpSse).with_doc("``x`` rounded to integral value")])
+        .other_side_effects(),
+    );
+
+    ig.push(
+        Inst::new(
+            "nearbyint",
+            r#"
+        Round to an integral value in the current rounding mode without raising
+        the inexact exception.
+        "#,
+            &formats.unary,
+        )
+        .operands_in(&[Operand::new("x", FpSse)])
+        .operands_out(&[Operand::new("a", FpSse).with_doc("``x`` rounded to integral value")])
+        .other_side_effects(),
+    );
+
+    for (name, relation) in [("x86_fmin", "less"), ("x86_fmax", "greater")] {
+        ig.push(
+            Inst::new(
+                name,
+                &format!(
+                    r#"
+        The x86 SSE operation: `x` if it is {relation} than `y`, else `y`.
+
+        Hence `y` is the result when either operand is a NaN, which is invalid,
+        and when both are zeros. An operand that the environment treats as zero is
+        returned as zero.
+        "#
+                ),
+                &formats.binary,
+            )
+            .operands_in(&[Operand::new("x", FpSse), Operand::new("y", FpSse)])
+            .operands_out(&[Operand::new("a", FpSse)])
+            .other_side_effects(),
+        );
+    }
+
+    for (name, how, width) in [
+        ("x86_rint_i32", "in the current rounding mode", 32),
+        ("x86_trunc_i32", "towards zero", 32),
+        ("x86_rint_i64", "in the current rounding mode", 64),
+        ("x86_trunc_i64", "towards zero", 64),
+    ] {
+        ig.push(
+            Inst::new(
+                name,
+                &format!(
+                    r#"
+        Round to an integral value {how}, with the range and exceptions of an x86
+        conversion to `i{width}`.
+
+        A NaN or a result that `i{width}` cannot represent is invalid and gives the
+        most negative `i{width}`, the x86 "integer indefinite". Otherwise a result
+        that differs from `x` is inexact. Converting the result to `i{width}` then
+        raises nothing further.
+        "#
+                ),
+                &formats.unary,
+            )
+            .operands_in(&[Operand::new("x", FpSse)])
+            .operands_out(&[Operand::new("a", FpSse)])
+            .other_side_effects(),
+        );
+    }
 
     ig.push(
         Inst::new(

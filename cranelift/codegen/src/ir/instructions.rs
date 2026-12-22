@@ -312,6 +312,40 @@ impl Opcode {
         OPCODE_CONSTRAINTS[self as usize - 1]
     }
 
+    /// Does this instruction's result depend on the floating-point environment, or
+    /// can evaluating it raise a floating-point exception?
+    ///
+    /// `fneg`, `fabs` and `fcopysign` only move bits. Instructions that always access
+    /// the environment have `other_side_effects` instead.
+    pub fn uses_fp_environment(self) -> bool {
+        match self {
+            Opcode::Fadd
+            | Opcode::Fsub
+            | Opcode::Fmul
+            | Opcode::Fdiv
+            | Opcode::Sqrt
+            | Opcode::Fma
+            | Opcode::Fmin
+            | Opcode::Fmax
+            | Opcode::Ceil
+            | Opcode::Floor
+            | Opcode::Trunc
+            | Opcode::Nearest
+            | Opcode::Fpromote
+            | Opcode::Fdemote
+            | Opcode::Fvdemote
+            | Opcode::FvpromoteLow
+            | Opcode::FcvtToUint
+            | Opcode::FcvtToSint
+            | Opcode::FcvtToUintSat
+            | Opcode::FcvtToSintSat
+            | Opcode::X86Cvtt2dq
+            | Opcode::FcvtFromUint
+            | Opcode::FcvtFromSint => true,
+            _ => false,
+        }
+    }
+
     /// Is this instruction a GC safepoint?
     ///
     /// Safepoints are all kinds of non-tail calls, as well as `interrupt_poll`.

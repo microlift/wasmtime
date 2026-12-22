@@ -56,6 +56,30 @@ pub(crate) fn define() -> TargetIsa {
         false,
     );
     settings.add_bool(
+        "has_frintts",
+        "Has FRINT32/FRINT64 (FEAT_FRINTTS) support; enables lowering the \
+         `x86_rint_*` and `x86_trunc_*` instructions.",
+        "",
+        false,
+    );
+    settings.add_bool(
+        "has_afp",
+        "Has alternate floating-point behavior (FEAT_AFP) support; does not \
+         have an effect on code generation by itself.",
+        "",
+        false,
+    );
+    settings.add_bool(
+        "use_afp",
+        "Generate code that runs with FPCR.AH and FPCR.NEP set (FEAT_AFP), \
+         where NaNs, minimum and maximum follow the x86 SSE rules and scalar \
+         operations keep the upper elements of their first operand. The code \
+         misbehaves when those bits are clear. `fneg`, `fabs`, `fmin` and \
+         `fmax` have no lowering in this mode.",
+        "",
+        false,
+    );
+    settings.add_bool(
         "sign_return_address_all",
         "If function return address signing is enabled, then apply it to all \
         functions; does not have an effect on code generation by itself.",

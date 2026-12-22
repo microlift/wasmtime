@@ -1,0 +1,71 @@
+test run
+set opt_level=none
+set preserve_fp_environment=true
+target aarch64
+set opt_level=speed
+set preserve_fp_environment=true
+target aarch64
+target aarch64 has_frintts
+
+;; FPCR.RMode is in bits 22 and 23: 0 nearest, 1 up, 2 down, 3 toward zero.
+function %third_in_mode(i64) -> i64 {
+block0(v0: i64):
+    v10 = iconst.i64 22
+    v1 = ishl v0, v10
+    v2 = swap_fp_control v1
+    v3 = f64const 0x1.0
+    v4 = f64const 0x1.8p1
+    v5 = fdiv v3, v4
+    v6 = swap_fp_control v2
+    v7 = bitcast.i64 v5
+    return v7
+}
+; run: %third_in_mode(0) == 0x3FD5555555555555
+; run: %third_in_mode(1) == 0x3FD5555555555556
+; run: %third_in_mode(2) == 0x3FD5555555555555
+; run: %third_in_mode(3) == 0x3FD5555555555555
+
+function %rint_in_mode(i64, f64) -> f64 {
+block0(v0: i64, v1: f64):
+    v10 = iconst.i64 22
+    v2 = ishl v0, v10
+    v3 = swap_fp_control v2
+    v4 = rint v1
+    v5 = nearbyint v1
+    v6 = swap_fp_control v3
+    v7 = fadd v4, v5
+    return v7
+}
+; run: %rint_in_mode(0, 0x1.4p1) == 0x1.0p2
+; run: %rint_in_mode(1, 0x1.4p1) == 0x1.8p2
+; run: %rint_in_mode(2, -0x1.4p1) == -0x1.8p2
+; run: %rint_in_mode(3, -0x1.4p1) == -0x1.0p2
+
+;; The flags of a division whose result is dropped. FPSR.IOC is bit 0, DZC bit 1
+;; and IXC bit 4.
+function %division_flags(f64, f64) -> i64 {
+block0(v0: f64, v1: f64):
+    v2 = iconst.i64 0
+    v3 = swap_fp_status v2
+    v4 = fdiv v0, v1
+    v5 = swap_fp_status v3
+    return v5
+}
+; run: %division_flags(0x1.0, 0x1.0) == 0
+; run: %division_flags(0x1.0, 0x1.8p1) == 0x10
+; run: %division_flags(0x1.0, 0.0) == 2
+; run: %division_flags(0.0, 0.0) == 1
+
+function %compare_flags(f64, f64) -> i64, i64 {
+block0(v0: f64, v1: f64):
+    v2 = iconst.i64 0
+    v3 = swap_fp_status v2
+    fcmp_raise v0, v1
+    v4 = swap_fp_status v2
+    fcmp_raise_signaling v0, v1
+    v5 = swap_fp_status v3
+    return v4, v5
+}
+; run: %compare_flags(0x1.0, 0x1.0) == [0, 0]
+; run: %compare_flags(0x1.0, +NaN) == [0, 1]
+; run: %compare_flags(0x1.0, +sNaN:0x1) == [1, 1]

@@ -503,6 +503,38 @@
         (rn Reg)
         (rm Reg))
 
+       ;; FPU comparison that treats a quiet NaN as invalid too.
+       (FpuCmpE
+        (size ScalarSize)
+        (rn Reg)
+        (rm Reg))
+
+       ;; Read a floating-point environment register.
+       (MovFromFpEnv
+        (reg FpEnvReg)
+        (rd WritableReg))
+
+       ;; Read a floating-point environment register, and write `rn` to it unless it
+       ;; holds that value already. Clobbers the condition flags.
+       (SwapFpEnv
+        (reg FpEnvReg)
+        (rd WritableReg)
+        (rn Reg))
+
+       ;; Round to integer in the current mode, or within the range of an integer.
+       (FpuRoundEnv
+        (op FpuRoundEnvOp)
+        (size ScalarSize)
+        (rd WritableReg)
+        (rn Reg))
+
+       ;; The vector form of `FpuRoundEnv`.
+       (VecRoundEnv
+        (op FpuRoundEnvOp)
+        (size VectorSize)
+        (rd WritableReg)
+        (rn Reg))
+
        ;; Floating-point load, half-precision (16 bit).
        (FpuLoad16
         (rd WritableReg)
@@ -1905,6 +1937,32 @@
     (Nearest64)
 ))
 
+;; The registers of the floating-point environment.
+(type FpEnvReg
+  (enum
+    ;; Control: rounding mode, flushing and FEAT_AFP modes
+    (Fpcr)
+    ;; Status: sticky exception flags
+    (Fpsr)
+))
+
+;; Roundings that depend on the environment, or on an integer range (FEAT_FRINTTS).
+(type FpuRoundEnvOp
+  (enum
+    ;; Current mode
+    (Frinti)
+    ;; Current mode, raising inexact
+    (Frintx)
+    ;; Current mode, 32-bit range
+    (Frint32x)
+    ;; Toward zero, 32-bit range
+    (Frint32z)
+    ;; Current mode, 64-bit range
+    (Frint64x)
+    ;; Toward zero, 64-bit range
+    (Frint64z)
+))
+
 ;; Type of vector element extensions.
 (type VecExtendOp
   (enum
@@ -2266,6 +2324,20 @@
 ;; Matches any instruction when the `has_crc32` (FEAT_CRC32) setting is on.
 (decl use_crc32 () Inst)
 (extern extractor use_crc32 use_crc32)
+
+;; Matches any instruction when the `has_frintts` (FEAT_FRINTTS) setting is on.
+(decl use_frintts () Inst)
+(extern extractor use_frintts use_frintts)
+
+;; Whether the generated code runs with FPCR.AH and FPCR.NEP set.
+(spec (use_afp) (provide (not result)))
+(decl pure use_afp () bool)
+(extern constructor use_afp use_afp)
+
+;; Whether the register of the scalar `val` holds the elements of `vec` above
+;; lane 0, because the operations that made it keep them under FPCR.NEP.
+(decl pure keeps_upper_lanes (Value Value) bool)
+(extern constructor keeps_upper_lanes keeps_upper_lanes)
 
 (spec (use_fp16) (provide (not result)))
 (decl pure use_fp16 () bool)
@@ -2770,6 +2842,28 @@
         (MInst.FpuCmp (ScalarSize.Size32)
           (fpu_rr (FPUOp1.Cvt16To32) rn (ScalarSize.Size16))
           (fpu_rr (FPUOp1.Cvt16To32) rm (ScalarSize.Size16)))))
+
+;; Helpers for the floating-point environment.
+(decl get_fp_env (FpEnvReg) Reg)
+(rule (get_fp_env reg)
+      (let ((dst WritableReg (temp_writable_reg $I64))
+            (_ Unit (emit (MInst.MovFromFpEnv reg dst))))
+        dst))
+(decl swap_fp_env (FpEnvReg Reg) Reg)
+(rule (swap_fp_env reg src)
+      (let ((dst WritableReg (temp_writable_reg $I64))
+            (_ Unit (emit (MInst.SwapFpEnv reg dst src))))
+        dst))
+
+(decl round_env (FpuRoundEnvOp Type Reg) Reg)
+(rule 0 (round_env op (ty_scalar_float ty) src)
+      (let ((dst WritableReg (temp_writable_reg $F64))
+            (_ Unit (emit (MInst.FpuRoundEnv op (scalar_size ty) dst src))))
+        dst))
+(rule 1 (round_env op ty @ (multi_lane _ _) src)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecRoundEnv op (vector_size ty) dst src))))
+        dst))
 
 ;; Helper for emitting `MInst.VecLanes` instructions.
 (decl vec_lanes (VecLanesOp Reg VectorSize) Reg)

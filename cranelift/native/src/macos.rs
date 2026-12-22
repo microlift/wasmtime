@@ -1,5 +1,6 @@
-//! Runtime pointer-authentication state on macOS.
+//! CPU features and runtime pointer-authentication state on macOS.
 
+use core::ffi::{CStr, c_char, c_int, c_void};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_init::mach_thread_self;
 use mach2::mach_port::mach_port_deallocate;
@@ -7,6 +8,33 @@ use mach2::structs::arm_thread_state64_t;
 use mach2::thread_act::thread_get_state;
 use mach2::thread_status::ARM_THREAD_STATE64;
 use mach2::traps::mach_task_self;
+
+unsafe extern "C" {
+    fn sysctlbyname(
+        name: *const c_char,
+        old: *mut c_void,
+        old_len: *mut usize,
+        new: *mut c_void,
+        new_len: usize,
+    ) -> c_int;
+}
+
+/// Whether the integer sysctl `name` exists and is not zero.
+pub(super) fn sysctl_flag(name: &CStr) -> bool {
+    let mut value: c_int = 0;
+    let mut len = size_of::<c_int>();
+    // SAFETY: `len` is the size of the buffer, and nothing is set.
+    let result = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &mut len,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    result == 0 && value != 0
+}
 
 pub(super) fn pointer_authentication_enabled() -> Result<bool, &'static str> {
     // macOS disables pointer authentication for ordinary arm64 executables and

@@ -257,6 +257,18 @@ impl TargetIsa for AArch64Backend {
         self.isa_flags.has_crc32()
     }
 
+    fn has_fp_environment_lowering(&self) -> bool {
+        true
+    }
+
+    fn has_x86_round_to_int_lowering(&self) -> bool {
+        self.isa_flags.has_frintts()
+    }
+
+    fn has_x86_fmin_fmax_lowering(&self) -> bool {
+        self.isa_flags.use_afp()
+    }
+
     fn default_argument_extension(&self) -> ir::ArgumentExtension {
         // This is copied/carried over from a historical piece of code in
         // Wasmtime:

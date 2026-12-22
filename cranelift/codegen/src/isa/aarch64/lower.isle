@@ -532,27 +532,35 @@
 ;;;; Rules for `fmin` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule -1 (lower (fmin ty @ (multi_lane _ _) rn rm))
+      (if-let false (use_afp))
       (vec_rrr (VecALUOp.Fmin) rn rm (vector_size ty)))
 
 (rule 1 (lower (fmin $F16 rn rm))
+      (if-let false (use_afp))
       (if-let true (use_fp16))
       (fpu_rrr (FPUOp2.Min) rn rm (ScalarSize.Size16)))
 (rule (lower (fmin $F32 rn rm))
+      (if-let false (use_afp))
       (fpu_rrr (FPUOp2.Min) rn rm (ScalarSize.Size32)))
 (rule (lower (fmin $F64 rn rm))
+      (if-let false (use_afp))
       (fpu_rrr (FPUOp2.Min) rn rm (ScalarSize.Size64)))
 
 ;;;; Rules for `fmax` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule -1 (lower (fmax ty @ (multi_lane _ _) rn rm))
+      (if-let false (use_afp))
       (vec_rrr (VecALUOp.Fmax) rn rm (vector_size ty)))
 
 (rule 1 (lower (fmax $F16 rn rm))
+      (if-let false (use_afp))
       (if-let true (use_fp16))
       (fpu_rrr (FPUOp2.Max) rn rm (ScalarSize.Size16)))
 (rule (lower (fmax $F32 rn rm))
+      (if-let false (use_afp))
       (fpu_rrr (FPUOp2.Max) rn rm (ScalarSize.Size32)))
 (rule (lower (fmax $F64 rn rm))
+      (if-let false (use_afp))
       (fpu_rrr (FPUOp2.Max) rn rm (ScalarSize.Size64)))
 
 ;;;; Rules for `sqrt` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -571,27 +579,35 @@
 ;;;; Rules for `fneg` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule -1 (lower (fneg ty @ (multi_lane _ _) x))
+      (if-let false (use_afp))
       (vec_misc (VecMisc2.Fneg) x (vector_size ty)))
 
 (rule 1 (lower (fneg $F16 x))
+      (if-let false (use_afp))
       (if-let true (use_fp16))
       (fpu_rr (FPUOp1.Neg) x (ScalarSize.Size16)))
 (rule (lower (fneg $F32 x))
+      (if-let false (use_afp))
       (fpu_rr (FPUOp1.Neg) x (ScalarSize.Size32)))
 (rule (lower (fneg $F64 x))
+      (if-let false (use_afp))
       (fpu_rr (FPUOp1.Neg) x (ScalarSize.Size64)))
 
 ;;;; Rules for `fabs` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule -1 (lower (fabs ty @ (multi_lane _ _) x))
+      (if-let false (use_afp))
       (vec_misc (VecMisc2.Fabs) x (vector_size ty)))
 
 (rule 1 (lower (fabs $F16 x))
+      (if-let false (use_afp))
       (if-let true (use_fp16))
       (fpu_rr (FPUOp1.Abs) x (ScalarSize.Size16)))
 (rule (lower (fabs $F32 x))
+      (if-let false (use_afp))
       (fpu_rr (FPUOp1.Abs) x (ScalarSize.Size32)))
 (rule (lower (fabs $F64 x))
+      (if-let false (use_afp))
       (fpu_rr (FPUOp1.Abs) x (ScalarSize.Size64)))
 
 ;;;; Rules for `fpromote` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -2672,6 +2688,44 @@
 (rule (lower (spin_hint))
       (side_effect (aarch64_yield)))
 
+;;;; Rules for the floating-point environment ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (get_fp_control _)) (get_fp_env (FpEnvReg.Fpcr)))
+(rule (lower (swap_fp_control _ x)) (swap_fp_env (FpEnvReg.Fpcr) x))
+(rule (lower (get_fp_status _)) (get_fp_env (FpEnvReg.Fpsr)))
+(rule (lower (swap_fp_status _ x)) (swap_fp_env (FpEnvReg.Fpsr) x))
+
+(rule (lower (fcmp_raise x @ (value_type ty) y))
+      (side_effect (SideEffectNoResult.Inst (MInst.FpuCmp (scalar_size ty) x y))))
+(rule (lower (fcmp_raise_signaling x @ (value_type ty) y))
+      (side_effect (SideEffectNoResult.Inst (MInst.FpuCmpE (scalar_size ty) x y))))
+
+(rule (lower (rint ty x)) (round_env (FpuRoundEnvOp.Frintx) ty x))
+(rule (lower (nearbyint ty x)) (round_env (FpuRoundEnvOp.Frinti) ty x))
+
+(rule (lower (and (use_frintts) (x86_rint_i32 ty x)))
+      (round_env (FpuRoundEnvOp.Frint32x) ty x))
+(rule (lower (and (use_frintts) (x86_trunc_i32 ty x)))
+      (round_env (FpuRoundEnvOp.Frint32z) ty x))
+(rule (lower (and (use_frintts) (x86_rint_i64 ty x)))
+      (round_env (FpuRoundEnvOp.Frint64x) ty x))
+(rule (lower (and (use_frintts) (x86_trunc_i64 ty x)))
+      (round_env (FpuRoundEnvOp.Frint64z) ty x))
+
+;; FPCR.AH gives FMIN and FMAX the semantics of MINSS and MAXSS.
+(rule 1 (lower (x86_fmin ty @ (multi_lane _ _) x y))
+      (if-let true (use_afp))
+      (vec_rrr (VecALUOp.Fmin) x y (vector_size ty)))
+(rule 0 (lower (x86_fmin (ty_scalar_float ty) x y))
+      (if-let true (use_afp))
+      (fpu_rrr (FPUOp2.Min) x y (scalar_size ty)))
+(rule 1 (lower (x86_fmax ty @ (multi_lane _ _) x y))
+      (if-let true (use_afp))
+      (vec_rrr (VecALUOp.Fmax) x y (vector_size ty)))
+(rule 0 (lower (x86_fmax (ty_scalar_float ty) x y))
+      (if-let true (use_afp))
+      (fpu_rrr (FPUOp2.Max) x y (scalar_size ty)))
+
 ;;;; Rules for the x86 AES, carry-less multiply and CRC32 instructions ;;;;;;;
 
 ;; x86 adds the round key after a round and `aese`/`aesd` before it, so the x86
@@ -3153,6 +3207,11 @@
                          val @ (value_type (ty_scalar_float _))
                          (u8_from_uimm8 lane)))
       (mov_vec_elem vec val lane 0 (vector_size vty)))
+
+;; The scalar operation left the other lanes of its first operand in place.
+(rule 2 (lower (insertlane _ vec val @ (value_type (ty_scalar_float _)) (u8_from_uimm8 0)))
+      (if-let true (keeps_upper_lanes vec val))
+      val)
 
 ;;; Rules for `stack_addr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

@@ -509,6 +509,7 @@ information about this check\
             "enable_heap_access_spectre_mitigation"
             | "enable_table_access_spectre_mitigation"
             | "enable_nan_canonicalization"
+            | "preserve_fp_environment"
             | "enable_float"
             | "enable_verifier"
             | "regalloc_checker"
@@ -597,8 +598,11 @@ information about this check\
             "has_dotprod" => "dotprod",
             "has_i8mm" => "i8mm",
             "has_crc32" => "crc",
+            "has_frintts" => "frintts",
 
             // aarch64 features which don't need detection
+            // No effect on its own.
+            "has_afp" => return Ok(()),
             // No effect on its own.
             "sign_return_address_all" => return Ok(()),
             // The pointer authentication instructions act as a `NOP` when

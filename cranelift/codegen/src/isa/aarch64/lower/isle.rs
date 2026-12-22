@@ -72,6 +72,55 @@ pub struct ExtendedValue {
     extend: ExtendOp,
 }
 
+/// How many scalar operations [`keeps_upper_lanes`] follows.
+const MAX_SCALAR_CHAIN: usize = 8;
+
+/// See the constructor of this name in `inst.isle`; for FPCR.NEP set.
+///
+/// The register of a float `extractlane` of lane 0 is that of the vector.
+fn keeps_upper_lanes(dfg: &DataFlowGraph, vec: Value, val: Value, depth: usize) -> bool {
+    let whole = |mut v: Value| loop {
+        match dfg.value_def(v).inst().map(|inst| &dfg.insts[inst]) {
+            Some(&InstructionData::LoadNoOffset {
+                opcode: Opcode::Bitcast,
+                arg,
+                ..
+            }) if dfg.value_type(arg).is_vector() && dfg.value_type(arg).bits() == 128 => {
+                v = dfg.resolve_aliases(arg);
+            }
+            _ => return dfg.resolve_aliases(v),
+        }
+    };
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    // The operations that take these elements from their first operand.
+    let Some(&InstructionData::Binary {
+        opcode:
+            Opcode::Fadd
+            | Opcode::Fsub
+            | Opcode::Fmul
+            | Opcode::Fdiv
+            | Opcode::X86Fmin
+            | Opcode::X86Fmax,
+        args: [first, _],
+    }) = dfg.value_def(val).inst().map(|inst| &dfg.insts[inst])
+    else {
+        return false;
+    };
+    let first = dfg.resolve_aliases(first);
+    if let Some(&InstructionData::BinaryImm8 {
+        opcode: Opcode::Extractlane,
+        arg,
+        imm: 0,
+    }) = dfg.value_def(first).inst().map(|inst| &dfg.insts[inst])
+        && whole(arg) == whole(vec)
+    {
+        return true;
+    }
+    keeps_upper_lanes(dfg, vec, first, depth)
+}
+
 impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     isle_lower_prelude_methods!();
 
@@ -229,6 +278,19 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
 
     fn use_crc32(&mut self, _: Inst) -> Option<()> {
         self.backend.isa_flags.has_crc32().then_some(())
+    }
+
+    fn use_frintts(&mut self, _: Inst) -> Option<()> {
+        self.backend.isa_flags.has_frintts().then_some(())
+    }
+
+    fn use_afp(&mut self) -> bool {
+        self.backend.isa_flags.use_afp()
+    }
+
+    fn keeps_upper_lanes(&mut self, vec: Value, val: Value) -> bool {
+        self.backend.isa_flags.use_afp()
+            && keeps_upper_lanes(self.lower_ctx.dfg(), vec, val, MAX_SCALAR_CHAIN)
     }
 
     fn use_i8mm(&mut self, _: Inst) -> Option<()> {

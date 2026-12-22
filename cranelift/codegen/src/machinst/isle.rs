@@ -42,6 +42,11 @@ macro_rules! isle_lower_prelude_methods {
         crate::isle_common_prelude_methods!();
 
         #[inline]
+        fn def_inst(&mut self, val: Value) -> Option<Inst> {
+            self.lower_ctx.def_inst(val)
+        }
+
+        #[inline]
         fn value_type(&mut self, val: Value) -> Type {
             self.lower_ctx.dfg().value_type(val)
         }

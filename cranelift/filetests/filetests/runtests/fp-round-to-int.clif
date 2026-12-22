@@ -1,0 +1,46 @@
+test run
+set preserve_fp_environment=true
+target aarch64 has_frintts
+
+;; The value, with the flags it raised in the upper half. FPSR.IOC is bit 0 and IXC bit 4.
+function %rint_i32(f64) -> i32, i64 {
+block0(v0: f64):
+    v1 = iconst.i64 0
+    v2 = swap_fp_status v1
+    v3 = x86_rint_i32 v0
+    v4 = fcvt_to_sint_sat.i32 v3
+    v5 = swap_fp_status v2
+    return v4, v5
+}
+; run: %rint_i32(0x1.8) == [2, 0x10]
+; run: %rint_i32(-0x1.0) == [-1, 0]
+; run: %rint_i32(0x1.0p31) == [-2147483648, 1]
+; run: %rint_i32(0x1.fffffffcp30) == [2147483647, 0]
+; run: %rint_i32(0x1.fffffffep30) == [-2147483648, 1]
+; run: %rint_i32(+NaN) == [-2147483648, 1]
+
+function %trunc_i32(f64) -> i32, i64 {
+block0(v0: f64):
+    v1 = iconst.i64 0
+    v2 = swap_fp_status v1
+    v3 = x86_trunc_i32 v0
+    v4 = fcvt_to_sint_sat.i32 v3
+    v5 = swap_fp_status v2
+    return v4, v5
+}
+; run: %trunc_i32(0x1.8) == [1, 0x10]
+; run: %trunc_i32(0x1.fffffffep30) == [2147483647, 0x10]
+; run: %trunc_i32(-0x1.00000001p31) == [-2147483648, 0x10]
+; run: %trunc_i32(-0x1.0p40) == [-2147483648, 1]
+
+function %trunc_i64(f64) -> i64, i64 {
+block0(v0: f64):
+    v1 = iconst.i64 0
+    v2 = swap_fp_status v1
+    v3 = x86_trunc_i64 v0
+    v4 = fcvt_to_sint_sat.i64 v3
+    v5 = swap_fp_status v2
+    return v4, v5
+}
+; run: %trunc_i64(0x1.0p40) == [1099511627776, 0]
+; run: %trunc_i64(0x1.0p63) == [-9223372036854775808, 1]

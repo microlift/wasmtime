@@ -1,0 +1,164 @@
+test compile precise-output
+set opt_level=speed
+set preserve_fp_environment=true
+target aarch64 use_afp
+
+function %min_max_scalar(f32, f32, f64, f64) -> f32, f32, f64, f64 {
+block0(v0: f32, v1: f32, v2: f64, v3: f64):
+    v4 = x86_fmin v0, v1
+    v5 = x86_fmax v0, v1
+    v6 = x86_fmin v2, v3
+    v7 = x86_fmax v2, v3
+    return v4, v5, v6, v7
+}
+
+; VCode:
+; block0:
+;   mov v17.16b, v2.16b
+;   fmin s16, s0, s1
+;   fmax s1, s0, s1
+;   fmin d2, d17, d3
+;   fmax d3, d17, d3
+;   mov v0.16b, v16.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov v17.16b, v2.16b
+;   fmin s16, s0, s1
+;   fmax s1, s0, s1
+;   fmin d2, d17, d3
+;   fmax d3, d17, d3
+;   mov v0.16b, v16.16b
+;   ret
+
+function %min_max_vector(f32x4, f32x4, f64x2, f64x2) -> f32x4, f32x4, f64x2, f64x2 {
+block0(v0: f32x4, v1: f32x4, v2: f64x2, v3: f64x2):
+    v4 = x86_fmin v0, v1
+    v5 = x86_fmax v0, v1
+    v6 = x86_fmin v2, v3
+    v7 = x86_fmax v2, v3
+    return v4, v5, v6, v7
+}
+
+; VCode:
+; block0:
+;   mov v17.16b, v2.16b
+;   fmin v16.4s, v0.4s, v1.4s
+;   fmax v1.4s, v0.4s, v1.4s
+;   fmin v2.2d, v17.2d, v3.2d
+;   fmax v3.2d, v17.2d, v3.2d
+;   mov v0.16b, v16.16b
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov v17.16b, v2.16b
+;   fmin v16.4s, v0.4s, v1.4s
+;   fmax v1.4s, v0.4s, v1.4s
+;   fmin v2.2d, v17.2d, v3.2d
+;   fmax v3.2d, v17.2d, v3.2d
+;   mov v0.16b, v16.16b
+;   ret
+
+;; `addsd`: the operation itself keeps the upper lane.
+function %scalar_keeps_upper(f64x2, f64) -> f64x2 {
+block0(v0: f64x2, v1: f64):
+    v2 = extractlane v0, 0
+    v3 = fadd v2, v1
+    v4 = insertlane v0, v3, 0
+    return v4
+}
+
+; VCode:
+; block0:
+;   fadd d0, d0, d1
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fadd d0, d0, d1
+;   ret
+
+function %scalar_chain(i8x16, f32, f32) -> i8x16 {
+block0(v0: i8x16, v1: f32, v2: f32):
+    v3 = bitcast.f32x4 little v0
+    v4 = extractlane v3, 0
+    v5 = fmul v4, v1
+    v6 = insertlane v3, v5, 0
+    v7 = extractlane v6, 0
+    v8 = fadd v7, v2
+    v9 = insertlane v6, v8, 0
+    v10 = bitcast.i8x16 little v9
+    return v10
+}
+
+; VCode:
+; block0:
+;   fmul s5, s0, s1
+;   fadd s0, s5, s2
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fmul s5, s0, s1
+;   fadd s0, s5, s2
+;   ret
+
+;; The upper lane is that of another vector, or of the second operand.
+function %other_vector(f64x2, f64x2) -> f64x2, f64x2 {
+block0(v0: f64x2, v1: f64x2):
+    v2 = extractlane v0, 0
+    v3 = extractlane v1, 0
+    v4 = fsub v2, v3
+    v5 = insertlane v1, v4, 0
+    v6 = extractlane v0, 1
+    v7 = fsub v6, v3
+    v8 = insertlane v0, v7, 0
+    return v5, v8
+}
+
+; VCode:
+; block0:
+;   fsub d7, d0, d1
+;   mov d16, v0.d[1]
+;   mov v17.16b, v0.16b
+;   fsub d16, d16, d1
+;   mov v0.16b, v1.16b
+;   mov v0.d[0], v0.d[0], v7.d[0]
+;   mov v1.16b, v17.16b
+;   mov v1.d[0], v1.d[0], v16.d[0]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fsub d7, d0, d1
+;   mov d16, v0.d[1]
+;   mov v17.16b, v0.16b
+;   fsub d16, d16, d1
+;   mov v0.16b, v1.16b
+;   mov v0.d[0], v7.d[0]
+;   mov v1.16b, v17.16b
+;   mov v1.d[0], v16.d[0]
+;   ret
+
+;; A conversion keeps the lanes of its destination register, not of its operand.
+function %conversion(f64x2, i64) -> f64x2 {
+block0(v0: f64x2, v1: i64):
+    v2 = fcvt_from_sint.f64 v1
+    v3 = insertlane v0, v2, 0
+    return v3
+}
+
+; VCode:
+; block0:
+;   scvtf d4, x0
+;   mov v0.d[0], v0.d[0], v4.d[0]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   scvtf d4, x0
+;   mov v0.d[0], v4.d[0]
+;   ret
+

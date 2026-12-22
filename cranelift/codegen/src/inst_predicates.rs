@@ -21,6 +21,11 @@ pub(crate) fn has_memory_fence_semantics(op: Opcode) -> bool {
     }
 }
 
+/// May this opcode write the floating-point control or status register?
+pub(crate) fn may_write_fp_environment(op: Opcode) -> bool {
+    op.is_call() || matches!(op, Opcode::SwapFpControl | Opcode::SwapFpStatus)
+}
+
 /// Test whether the given opcode is unsafe to even consider as side-effect-free.
 #[inline(always)]
 fn trivially_has_side_effects(opcode: Opcode) -> bool {
@@ -64,14 +69,16 @@ pub fn is_volatile_access(func: &Function, inst: Inst) -> bool {
 /// Does the given instruction have any side-effect that would preclude it from being removed when
 /// its value is unused?
 ///
-/// A `volatile` load has one: the access itself is the effect.
+/// A `volatile` load has one: the access itself is the effect. So does a
+/// floating-point operation when the environment is preserved.
 #[inline(always)]
-fn has_side_effect(func: &Function, inst: Inst) -> bool {
+fn has_side_effect(func: &Function, inst: Inst, preserve_fp_environment: bool) -> bool {
     let data = &func.dfg.insts[inst];
     let opcode = data.opcode();
     trivially_has_side_effects(opcode)
         || is_load_with_defined_trapping(opcode, data, &func.dfg)
         || (opcode.can_load() && is_volatile_access(func, inst))
+        || (preserve_fp_environment && opcode.uses_fp_environment())
 }
 
 fn load_mem_flags(func: &Function, inst: Inst) -> Option<MemFlagsData> {
@@ -90,7 +97,10 @@ fn load_mem_flags(func: &Function, inst: Inst) -> Option<MemFlagsData> {
 ///
 /// - Trivially pure nodes (bitwise arithmetic, etc)
 /// - Loads with the `readonly`, `notrap`, and `can_move` flags set
-pub fn is_pure_for_egraph(func: &Function, inst: Inst) -> bool {
+///
+/// With `preserve_fp_environment` (the setting of that name), floating-point
+/// operations are not pure.
+pub fn is_pure_for_egraph(func: &Function, inst: Inst, preserve_fp_environment: bool) -> bool {
     let is_pure_load = match load_mem_flags(func, inst) {
         // `readonly` and `can_move` each imply not `volatile` (the
         // verifier rejects the combination), so such a load is never a
@@ -111,7 +121,9 @@ pub fn is_pure_for_egraph(func: &Function, inst: Inst) -> bool {
 
     let op = func.dfg.insts[inst].opcode();
 
-    has_one_result && (is_pure_load || (!op.can_load() && !trivially_has_side_effects(op)))
+    has_one_result
+        && (is_pure_load || (!op.can_load() && !trivially_has_side_effects(op)))
+        && !(preserve_fp_environment && (op.uses_fp_environment() || op == Opcode::Fcmp))
 }
 
 /// Can the given instruction be merged into another copy of itself?
@@ -119,7 +131,7 @@ pub fn is_pure_for_egraph(func: &Function, inst: Inst) -> bool {
 /// the first instance of the instruction, the second and further
 /// instances are redundant if they would produce the same trap or
 /// result.
-pub fn is_mergeable_for_egraph(func: &Function, inst: Inst) -> bool {
+pub fn is_mergeable_for_egraph(func: &Function, inst: Inst, preserve_fp_environment: bool) -> bool {
     let op = func.dfg.insts[inst].opcode();
     let is_readonly_load = load_mem_flags(func, inst)
         .map(|flags| flags.readonly())
@@ -147,8 +159,10 @@ pub fn is_mergeable_for_egraph(func: &Function, inst: Inst) -> bool {
         // still promises that the value is constant across a call.
         && (!op.can_load() || is_readonly_load)
         && !op.can_store()
+        // The environment may differ between two comparisons.
+        && !(preserve_fp_environment && op == Opcode::Fcmp)
         // Can only have idempotent side-effects.
-        && (!has_side_effect(func, inst) || op.side_effects_idempotent() || is_readonly_load)
+        && (!has_side_effect(func, inst, preserve_fp_environment) || op.side_effects_idempotent() || is_readonly_load)
 }
 
 /// Does the given instruction have any side-effect as per [has_side_effect], or else is a load,
@@ -158,9 +172,14 @@ pub fn is_mergeable_for_egraph(func: &Function, inst: Inst) -> bool {
 /// what keeps a load from being merged into a consumer across an intervening
 /// store. Deciding whether a load has to be *emitted* is a different question;
 /// see [`must_lower_even_if_unused`].
-pub fn has_lowering_side_effect(func: &Function, inst: Inst) -> bool {
+pub fn has_lowering_side_effect(
+    func: &Function,
+    inst: Inst,
+    preserve_fp_environment: bool,
+) -> bool {
     let op = func.dfg.insts[inst].opcode();
-    op != Opcode::GetPinnedReg && (has_side_effect(func, inst) || op.can_load())
+    op != Opcode::GetPinnedReg
+        && (has_side_effect(func, inst, preserve_fp_environment) || op.can_load())
 }
 
 /// Must lowering emit the given instruction even when none of its results are
@@ -169,9 +188,13 @@ pub fn has_lowering_side_effect(func: &Function, inst: Inst) -> bool {
 /// This is [has_lowering_side_effect] without its "or is a load" clause: a load
 /// that is defined not to trap has no effect of its own, so if nothing wants the
 /// value it read there is no reason to emit it.
-pub fn must_lower_even_if_unused(func: &Function, inst: Inst) -> bool {
+pub fn must_lower_even_if_unused(
+    func: &Function,
+    inst: Inst,
+    preserve_fp_environment: bool,
+) -> bool {
     let op = func.dfg.insts[inst].opcode();
-    op != Opcode::GetPinnedReg && has_side_effect(func, inst)
+    op != Opcode::GetPinnedReg && has_side_effect(func, inst, preserve_fp_environment)
 }
 
 /// Is the given instruction a constant value (`iconst`, `fconst`) that can be

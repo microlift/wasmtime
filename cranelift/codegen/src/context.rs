@@ -384,6 +384,7 @@ impl Context {
             ctrl_plane,
             &mut self.cfg,
             fisa.flags.enable_licm(),
+            fisa.flags.preserve_fp_environment(),
         );
         pass.run();
         log::debug!("egraph stats: {:?}", pass.stats);

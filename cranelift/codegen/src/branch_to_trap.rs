@@ -40,7 +40,6 @@ use cranelift_entity::EntitySet;
 /// Results are memoized so that it does not matter in which order blocks are
 /// analyzed or instructions are processed; callers can ask for the analysis
 /// result of any block at any time.
-#[derive(Default)]
 pub struct BranchToTrapAnalysis {
     /// The set of blocks we have already analyzed.
     analyzed_blocks: EntitySet<ir::Block>,
@@ -48,14 +47,26 @@ pub struct BranchToTrapAnalysis {
     /// Given that we have already analyzed a block and found it to be a
     /// just-trap block, what is its trap code?
     just_trap_block_codes: FxHashMap<ir::Block, ir::TrapCode>,
+
+    /// The setting of the same name.
+    preserve_fp_environment: bool,
 }
 
 impl BranchToTrapAnalysis {
+    /// Create an analysis without results.
+    pub fn new(preserve_fp_environment: bool) -> Self {
+        Self {
+            analyzed_blocks: EntitySet::default(),
+            just_trap_block_codes: FxHashMap::default(),
+            preserve_fp_environment,
+        }
+    }
+
     /// Determine whether `block` is a "just trap" block and, if so, return the
     /// trap code of its terminating `trap` instruction.
     pub fn analyze_block(&mut self, func: &ir::Function, block: ir::Block) -> Option<ir::TrapCode> {
         if self.analyzed_blocks.insert(block) {
-            let code = Self::analyze_block_impl(func, block);
+            let code = self.analyze_block_impl(func, block);
             if let Some(code) = code {
                 let old_entry = self.just_trap_block_codes.insert(block, code);
                 debug_assert!(old_entry.is_none());
@@ -66,7 +77,7 @@ impl BranchToTrapAnalysis {
         }
     }
 
-    fn analyze_block_impl(func: &ir::Function, block: ir::Block) -> Option<ir::TrapCode> {
+    fn analyze_block_impl(&self, func: &ir::Function, block: ir::Block) -> Option<ir::TrapCode> {
         let last = func.layout.last_inst(block)?;
         let code = match func.dfg.insts[last] {
             InstructionData::Trap {
@@ -77,7 +88,7 @@ impl BranchToTrapAnalysis {
         };
 
         for inst in func.layout.block_insts(block) {
-            if inst != last && !is_pure_for_egraph(func, inst) {
+            if inst != last && !is_pure_for_egraph(func, inst, self.preserve_fp_environment) {
                 return None;
             }
         }

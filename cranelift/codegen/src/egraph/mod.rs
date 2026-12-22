@@ -132,6 +132,8 @@ pub struct EgraphPass<'a> {
     /// Whether to hoist loop-invariant computations out of loops during
     /// elaboration.
     enable_licm: bool,
+    /// The setting of the same name.
+    preserve_fp_environment: bool,
 }
 
 /// The maximum number of rewrites we will take from a single call into ISLE.
@@ -170,6 +172,7 @@ where
     pub(crate) alias_analysis_state: &'opt mut MemoryState,
     pub(crate) branch_to_trap_analysis: &'opt mut BranchToTrapAnalysis,
     ctrl_plane: &'opt mut ControlPlane,
+    preserve_fp_environment: bool,
     // Held locally during optimization of one node (recursively):
     pub(crate) rewrite_depth: usize,
     pub(crate) extractor_fuel: u32,
@@ -338,7 +341,11 @@ where
     fn get_available_block(&self, inst: Inst) -> Block {
         // Side-effecting instructions have different rules for where
         // they become available, so this function does not apply.
-        debug_assert!(is_pure_for_egraph(self.func, inst));
+        debug_assert!(is_pure_for_egraph(
+            self.func,
+            inst,
+            self.preserve_fp_environment
+        ));
 
         // Note that the def-point of all arguments to an instruction
         // in SSA lie on a line of direct ancestors in the domtree, and
@@ -529,7 +536,7 @@ where
         // remove it (e.g. a mergeable `readonly` load), in which case
         // the GVN entry must be updated to name the replacement value
         // rather than this instruction's (soon-removed) result.
-        let gvn_key = if is_mergeable_for_egraph(self.func, inst) {
+        let gvn_key = if is_mergeable_for_egraph(self.func, inst, self.preserve_fp_environment) {
             let result = self.func.dfg.inst_results(inst).get(0).copied();
             trace!(" -> mergeable side-effecting op {}", inst);
 
@@ -831,6 +838,7 @@ impl<'a> EgraphPass<'a> {
         ctrl_plane: &'a mut ControlPlane,
         cfg: &'a mut ControlFlowGraph,
         enable_licm: bool,
+        preserve_fp_environment: bool,
     ) -> Self {
         Self {
             func,
@@ -840,7 +848,8 @@ impl<'a> EgraphPass<'a> {
             ctrl_plane,
             cfg,
             enable_licm,
-            branch_to_trap_analysis: BranchToTrapAnalysis::default(),
+            preserve_fp_environment,
+            branch_to_trap_analysis: BranchToTrapAnalysis::new(preserve_fp_environment),
             stats: Stats::default(),
             remat_values: FxHashSet::default(),
         }
@@ -1050,11 +1059,12 @@ impl<'a> EgraphPass<'a> {
                     alias_analysis_state: &mut alias_analysis_state,
                     branch_to_trap_analysis: &mut self.branch_to_trap_analysis,
                     ctrl_plane: self.ctrl_plane,
+                    preserve_fp_environment: self.preserve_fp_environment,
                     optimized_values: Default::default(),
                     optimized_insts: Default::default(),
                 };
 
-                if is_pure_for_egraph(ctx.func, inst) {
+                if is_pure_for_egraph(ctx.func, inst, ctx.preserve_fp_environment) {
                     // Insert into GVN map and optimize any new nodes
                     // inserted (recursively performing this work for
                     // any nodes the optimization rules produce).
@@ -1331,6 +1341,7 @@ impl<'a> EgraphPass<'a> {
             &mut self.stats,
             self.ctrl_plane,
             self.enable_licm,
+            self.preserve_fp_environment,
         );
         elaborator.elaborate();
 
