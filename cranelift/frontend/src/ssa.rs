@@ -12,7 +12,7 @@ use alloc::{vec, vec::Vec};
 use core::mem;
 use cranelift_codegen::FxHashMap;
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
-use cranelift_codegen::entity::{EntityList, EntitySet, ListPool, SecondaryMap};
+use cranelift_codegen::entity::{EntityList, EntityRef, EntitySet, ListPool, SecondaryMap};
 use cranelift_codegen::ir::immediates::{Ieee16, Ieee32, Ieee64, Ieee128};
 use cranelift_codegen::ir::types::{F16, F32, F64, F128, I64, I128};
 use cranelift_codegen::ir::{Block, Function, Inst, InstBuilder, Type, Value};
@@ -35,7 +35,7 @@ use cranelift_codegen::packed_option::PackedOption;
 pub struct SSABuilder {
     /// Records for every variable and for every relevant block, the last definition of
     /// the variable in the block.
-    variables: SecondaryMap<Variable, FxHashMap<Block, Value>>,
+    variables: SecondaryMap<Variable, VarDefs>,
 
     /// Variables whose bindings must be tracked for stack maps.
     stack_map_vars: EntitySet<Variable>,
@@ -58,11 +58,121 @@ pub struct SSABuilder {
     /// Reused storage for cycle-detection.
     visited: EntitySet<Block>,
 
+    /// The block `seal_one_block` is working through. Its redundant parameters are removed
+    /// together at the end, since removing one renumbers all those after it.
+    sealing: PackedOption<Block>,
+
     /// Storage for pending variable definitions.
     variable_pool: ListPool<Variable>,
 
     /// Storage for predecessor definitions.
     inst_pool: ListPool<Inst>,
+}
+
+/// The last definition of one variable in each block that has one.
+///
+/// Most variables are defined in a few blocks of many, which a hash map suits. One that is
+/// defined in a large share of them, as a translated register file is, takes less space
+/// and time as an array.
+#[derive(Clone)]
+enum VarDefs {
+    Sparse(FxHashMap<Block, Value>),
+    Dense {
+        /// By block index.
+        defs: Vec<PackedOption<Value>>,
+        /// How many of `defs` are present.
+        count: usize,
+    },
+}
+
+impl Default for VarDefs {
+    fn default() -> Self {
+        VarDefs::Dense {
+            defs: Vec::new(),
+            count: 0,
+        }
+    }
+}
+
+impl VarDefs {
+    /// An array this short is used however few definitions it holds.
+    const SHORT: usize = 32;
+
+    /// The most entries an array may have for each definition it holds.
+    const MAX_SPREAD: usize = 16;
+
+    /// The most entries for each definition when an array replaces a hash map. Lower than
+    /// `MAX_SPREAD` so that a variable does not go back and forth.
+    const DENSE_SPREAD: usize = 8;
+
+    fn is_empty(&self) -> bool {
+        match self {
+            VarDefs::Sparse(defs) => defs.is_empty(),
+            VarDefs::Dense { count, .. } => *count == 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, block: Block) -> Option<Value> {
+        match self {
+            VarDefs::Sparse(defs) => defs.get(&block).copied(),
+            VarDefs::Dense { defs, .. } => defs.get(block.index())?.expand(),
+        }
+    }
+
+    /// Record `val` as the definition in `block`, returning the one it replaces.
+    #[inline]
+    fn insert(&mut self, block: Block, val: Value) -> Option<Value> {
+        if let VarDefs::Dense { defs, count } = self {
+            let len = block.index() + 1;
+            if len > defs.len() && len > Self::SHORT && len > Self::MAX_SPREAD * (*count + 1) {
+                *self = VarDefs::Sparse(
+                    defs.iter()
+                        .enumerate()
+                        .filter_map(|(index, val)| Some((Block::new(index), val.expand()?)))
+                        .collect(),
+                );
+            }
+        }
+        match self {
+            VarDefs::Dense { defs, count } => {
+                if block.index() >= defs.len() {
+                    defs.resize(block.index() + 1, None.into());
+                }
+                let old = mem::replace(&mut defs[block.index()], val.into()).expand();
+                *count += usize::from(old.is_none());
+                old
+            }
+            VarDefs::Sparse(defs) => {
+                let old = defs.insert(block, val);
+                // Looking at every definition each time their number doubles is cheap.
+                if old.is_none() && defs.len().is_power_of_two() {
+                    self.densify();
+                }
+                old
+            }
+        }
+    }
+
+    /// Replace a hash map with an array if that would not be too sparse.
+    fn densify(&mut self) {
+        let VarDefs::Sparse(sparse) = self else {
+            return;
+        };
+        let len = sparse.keys().map(|block| block.index() + 1).max();
+        let len = len.unwrap_or(0);
+        if len > Self::DENSE_SPREAD * sparse.len() {
+            return;
+        }
+        let mut defs = vec![PackedOption::default(); len];
+        for (&block, &val) in sparse.iter() {
+            defs[block.index()] = val.into();
+        }
+        *self = VarDefs::Dense {
+            count: sparse.len(),
+            defs,
+        };
+    }
 }
 
 /// Side effects of a `use_var` or a `seal_block` method call.
@@ -280,7 +390,7 @@ impl SSABuilder {
     fn use_var_nonlocal(&mut self, func: &mut Function, var: Variable, ty: Type, mut block: Block) {
         // First, try Local Value Numbering (Algorithm 1 in the paper).
         // If the variable already has a known Value in this block, use that.
-        if let Some(val) = self.variables[var].get(&block).copied() {
+        if let Some(val) = self.variables[var].get(block) {
             self.results.push(val);
             return;
         }
@@ -355,7 +465,7 @@ impl SSABuilder {
                 break;
             }
             block = pred;
-            if let Some(val) = var_defs.get(&block).copied() {
+            if let Some(val) = var_defs.get(block) {
                 self.results.push(val);
                 return (val, block);
             }
@@ -478,20 +588,16 @@ impl SSABuilder {
         // Note that begin_predecessors_lookup requires visiting these variables in the same order
         // that they were defined by find_var, because it appends arguments to the jump instructions
         // in all the predecessor blocks one variable at a time.
+        let first_param = func.dfg.num_block_params(block) - ssa_params;
+        self.sealing = block.into();
         for idx in 0..ssa_params {
             let var = undef_variables.get(idx, &self.variable_pool).unwrap();
 
             // We need the temporary Value that was assigned to this Variable. If that Value shows
             // up as a result from any of our predecessors, then it never got assigned on the loop
             // through that block. We get the value from the next block param, where it was first
-            // allocated in find_var.
-            let block_params = func.dfg.block_params(block);
-
-            // On each iteration through this loop, there are (ssa_params - idx) undefined variables
-            // left to process. Previous iterations through the loop may have removed earlier block
-            // parameters, but the last (ssa_params - idx) block parameters always correspond to the
-            // remaining undefined variables. So index from the end of the current block params.
-            let val = block_params[block_params.len() - (ssa_params - idx)];
+            // allocated in find_var. Redundant ones stay in the list until the loop is done.
+            let val = func.dfg.block_params(block)[first_param + idx];
 
             debug_assert!(self.calls.is_empty());
             debug_assert!(self.results.is_empty());
@@ -500,6 +606,8 @@ impl SSABuilder {
             self.begin_predecessors_lookup(val, block);
             self.run_state_machine(func, var, func.dfg.value_type(val));
         }
+        self.sealing = None.into();
+        func.dfg.remove_aliased_block_params(block);
 
         undef_variables.clear(&mut self.variable_pool);
     }
@@ -588,8 +696,12 @@ impl SSABuilder {
             // so we don't need to have it as a block argument.
             // We need to replace all the occurrences of val with pred_val but since
             // we can't afford a re-writing pass right now we just declare an alias.
-            func.dfg.remove_block_param(sentinel);
-            func.dfg.change_to_alias(sentinel, pred_val);
+            if self.sealing == dest_block.into() {
+                func.dfg.alias_block_param(sentinel, pred_val);
+            } else {
+                func.dfg.remove_block_param(sentinel);
+                func.dfg.change_to_alias(sentinel, pred_val);
+            }
             pred_val
         } else {
             // There is disagreement in the predecessors on which value to use so we have
@@ -660,7 +772,7 @@ impl SSABuilder {
 #[cfg(test)]
 mod tests {
     use crate::Variable;
-    use crate::ssa::SSABuilder;
+    use crate::ssa::{SSABuilder, VarDefs};
     use cranelift_codegen::cursor::{Cursor, FuncCursor};
     use cranelift_codegen::entity::EntityRef;
     use cranelift_codegen::ir;
@@ -668,6 +780,33 @@ mod tests {
     use cranelift_codegen::ir::{Function, Inst, InstBuilder, JumpTableData, Opcode};
     use cranelift_codegen::settings;
     use cranelift_codegen::verify_function;
+
+    #[test]
+    fn variable_definitions_survive_changes_of_representation() {
+        let block = |n: u32| ir::Block::from_u32(n);
+        let value = |n: u32| ir::Value::from_u32(n);
+        let mut defs = VarDefs::default();
+        assert!(defs.is_empty());
+
+        assert_eq!(defs.insert(block(3), value(30)), None);
+        assert!(matches!(defs, VarDefs::Dense { .. }));
+
+        // Far from the only other definition.
+        assert_eq!(defs.insert(block(1000), value(31)), None);
+        assert!(matches!(defs, VarDefs::Sparse(_)));
+        assert_eq!(defs.get(block(3)), Some(value(30)));
+        assert_eq!(defs.get(block(4)), None);
+        assert_eq!(defs.insert(block(3), value(32)), Some(value(30)));
+
+        for n in 0..1000 {
+            defs.insert(block(n), value(n));
+        }
+        assert!(matches!(defs, VarDefs::Dense { count: 1001, .. }));
+        assert_eq!(defs.get(block(3)), Some(value(3)));
+        assert_eq!(defs.get(block(1000)), Some(value(31)));
+        assert_eq!(defs.get(block(1001)), None);
+        assert_eq!(defs.insert(block(1000), value(33)), Some(value(31)));
+    }
 
     #[test]
     fn simple_block() {

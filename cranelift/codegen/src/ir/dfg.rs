@@ -289,10 +289,9 @@ fn maybe_resolve_aliases(
 
     // Note that values may be empty here.
     for _ in 0..=values.len() {
-        if let ValueData::Alias { original, .. } = ValueData::from(values[v]) {
-            v = original;
-        } else {
-            return Some(v);
+        match values[v].alias_original() {
+            Some(original) => v = original,
+            None => return Some(v),
         }
     }
 
@@ -786,6 +785,27 @@ impl ValueDataPacked {
         Type::from_repr(ty)
     }
 
+    /// The value this one is an alias of, if it is one.
+    #[inline(always)]
+    fn alias_original(self) -> Option<Value> {
+        (self.field(Self::TAG_SHIFT, Self::TAG_BITS) == Self::TAG_ALIAS)
+            .then(|| Value::from_bits(self.y))
+    }
+
+    /// Whether this is a block parameter, attached or not.
+    #[inline(always)]
+    fn is_param(self) -> bool {
+        self.field(Self::TAG_SHIFT, Self::TAG_BITS) == Self::TAG_PARAM
+    }
+
+    /// Set the position of a block parameter.
+    #[inline(always)]
+    fn set_param_num(&mut self, num: usize) {
+        debug_assert!(self.is_param());
+        debug_assert!(num <= u16::MAX as usize, "Too many parameters on block");
+        self.x = num as u32;
+    }
+
     #[inline(always)]
     fn set_type(&mut self, ty: Type) {
         self.flags_and_type &= !(((1 << Self::TYPE_BITS) - 1) << Self::TYPE_SHIFT);
@@ -813,6 +833,7 @@ impl From<ValueData> for ValueDataPacked {
 }
 
 impl From<ValueDataPacked> for ValueData {
+    #[inline]
     fn from(data: ValueDataPacked) -> Self {
         let tag = data.field(ValueDataPacked::TAG_SHIFT, ValueDataPacked::TAG_BITS);
         let ty = data.field(ValueDataPacked::TYPE_SHIFT, ValueDataPacked::TYPE_BITS);
@@ -1425,26 +1446,51 @@ impl DataFlowGraph {
         self.blocks[block]
             .params
             .remove(num as usize, &mut self.value_lists);
-        for index in num..(self.num_block_params(block) as u16) {
-            let packed = &mut self.values[self.blocks[block]
-                .params
-                .get(index as usize, &self.value_lists)
-                .unwrap()];
-            let mut data = ValueData::from(*packed);
-            match &mut data {
-                ValueData::Param { num, .. } => {
-                    *num -= 1;
-                    *packed = data.into();
-                }
-                _ => panic!(
-                    "{} must be a block parameter",
-                    self.blocks[block]
-                        .params
-                        .get(index as usize, &self.value_lists)
-                        .unwrap()
-                ),
+        let params = self.blocks[block].params.as_slice(&self.value_lists);
+        for (index, &param) in params.iter().enumerate().skip(num as usize) {
+            let packed = &mut self.values[param];
+            assert!(packed.is_param(), "{param} must be a block parameter");
+            packed.set_param_num(index);
+        }
+    }
+
+    /// Turn the block parameter `param` into an alias of `src`, leaving its place in the
+    /// block's parameter list for [`Self::remove_aliased_block_params`] to take out.
+    ///
+    /// The block is malformed until then. Together they do what
+    /// [`Self::remove_block_param`] and [`Self::change_to_alias`] do for each parameter,
+    /// but renumber those that stay only once.
+    pub fn alias_block_param(&mut self, param: Value, src: Value) {
+        debug_assert!(self.values[param].is_param());
+        let original = self.resolve_aliases(src);
+        debug_assert_ne!(
+            param, original,
+            "Aliasing {param} to {src} would create a loop"
+        );
+        let ty = self.value_type(original);
+        debug_assert_eq!(self.value_type(param), ty);
+        self.values[param] = ValueData::Alias { ty, original }.into();
+    }
+
+    /// Remove every parameter of `block` that [`Self::alias_block_param`] made an alias,
+    /// keeping the order of the rest.
+    pub fn remove_aliased_block_params(&mut self, block: Block) {
+        let params = self.blocks[block]
+            .params
+            .as_mut_slice(&mut self.value_lists);
+        let mut kept = 0;
+        for index in 0..params.len() {
+            let param = params[index];
+            let packed = &mut self.values[param];
+            if packed.is_param() {
+                packed.set_param_num(kept);
+                params[kept] = param;
+                kept += 1;
             }
         }
+        self.blocks[block]
+            .params
+            .truncate(kept, &mut self.value_lists);
     }
 
     /// Append an existing value to `block`'s parameters.
@@ -1956,6 +2002,25 @@ mod tests {
         dfg.swap_remove_block_param(arg3);
         assert_eq!(dfg.value_is_attached(arg3), false);
         assert_eq!(dfg.block_params(block), &[]);
+    }
+
+    #[test]
+    fn aliased_block_params_are_removed_in_order() {
+        let mut dfg = DataFlowGraph::new();
+        let block = dfg.make_block();
+        let params: Vec<Value> = (0..5)
+            .map(|_| dfg.append_block_param(block, types::I64))
+            .collect();
+
+        dfg.alias_block_param(params[0], params[2]);
+        dfg.alias_block_param(params[3], params[0]);
+        dfg.remove_aliased_block_params(block);
+
+        assert_eq!(dfg.block_params(block), &[params[1], params[2], params[4]]);
+        for (num, &param) in [params[1], params[2], params[4]].iter().enumerate() {
+            assert_eq!(dfg.value_def(param), ValueDef::Param(block, num));
+        }
+        assert_eq!(dfg.resolve_aliases(params[3]), params[2]);
     }
 
     #[test]
