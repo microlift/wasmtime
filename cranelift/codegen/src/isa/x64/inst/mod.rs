@@ -37,6 +37,25 @@ use args::*;
 // `Inst` is defined inside ISLE as `MInst`. We publicly re-export it here.
 pub use super::lower::isle::generated_code::AtomicRmwSeqOp;
 pub use super::lower::isle::generated_code::MInst as Inst;
+pub use super::lower::isle::generated_code::MxcsrField;
+
+impl MxcsrField {
+    /// The bits of `MXCSR`. The reserved ones above them fault when set.
+    fn mask(self) -> u32 {
+        const STATUS: u32 = 0x3f;
+        match self {
+            MxcsrField::Control => 0xffff & !STATUS,
+            MxcsrField::Status => STATUS,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            MxcsrField::Control => "control",
+            MxcsrField::Status => "status",
+        }
+    }
+}
 
 /// Out-of-line data for return-calls, to keep the size of `Inst` down.
 #[derive(Clone, Debug)]
@@ -84,6 +103,8 @@ impl Inst {
             | Inst::CvtFloatToSintSeq { .. }
             | Inst::CvtFloatToUintSeq { .. }
             | Inst::CvtUint64ToFloatSeq { .. }
+            | Inst::GetMxcsr { .. }
+            | Inst::SwapMxcsr { .. }
             | Inst::JmpCond { .. }
             | Inst::JmpCondOr { .. }
             | Inst::WinchJmpIf { .. }
@@ -467,6 +488,25 @@ impl PrettyPrint for Inst {
                 let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
                 let op = ljustify("uninit".into());
                 format!("{op} {dst}")
+            }
+
+            Inst::GetMxcsr { field, dst } => {
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
+                let op = ljustify(format!("get_mxcsr_{}", field.name()));
+                format!("{op} {dst}")
+            }
+
+            Inst::SwapMxcsr {
+                field,
+                src,
+                dst,
+                tmp,
+            } => {
+                let src = pretty_print_reg(src.to_reg(), 8);
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
+                let tmp = pretty_print_reg(tmp.to_reg().to_reg(), 8);
+                let op = ljustify(format!("swap_mxcsr_{}", field.name()));
+                format!("{op} {src}, {dst}, {tmp}")
             }
 
             Inst::CvtUint64ToFloatSeq {
@@ -948,6 +988,14 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             debug_assert!(src.to_reg().is_virtual());
             collector.reg_use(src);
             collector.reg_fixed_nonallocatable(*dst);
+        }
+        Inst::GetMxcsr { dst, .. } => {
+            collector.reg_def(dst);
+        }
+        Inst::SwapMxcsr { src, dst, tmp, .. } => {
+            collector.reg_use(src);
+            collector.reg_early_def(dst);
+            collector.reg_early_def(tmp);
         }
         Inst::CvtUint64ToFloatSeq {
             src,

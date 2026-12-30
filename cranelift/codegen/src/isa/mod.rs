@@ -436,7 +436,8 @@ pub trait TargetIsa: fmt::Display + Send + Sync {
     fn has_fp_environment_lowering(&self) -> bool;
 
     /// Returns whether the CLIF `x86_rint_*` and `x86_trunc_*` instructions are
-    /// implemented for this ISA.
+    /// implemented for this ISA: on scalars, and for `i32` on `f32x4`. AArch64 has
+    /// the other vector forms too.
     fn has_x86_round_to_int_lowering(&self) -> bool;
 
     /// Returns whether the CLIF `x86_fmin` and `x86_fmax` instructions are

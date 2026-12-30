@@ -1396,7 +1396,8 @@ pub(crate) fn define(
             r#"
         Read the floating-point control register.
 
-        This is the FPCR on AArch64, where alone it is implemented.
+        This is the FPCR on AArch64 and MXCSR without its exception flags on
+        x86-64. No other target implements it.
         "#,
             &formats.nullary,
         )
@@ -1413,6 +1414,7 @@ pub(crate) fn define(
 
         Writing the register is slow on many processors, so nothing is written
         when it already holds `x`. The register is described at `get_fp_control`.
+        Bits of `x` that the register does not have are ignored on x86-64.
         Use this with the `preserve_fp_environment` setting; without it,
         floating-point instructions move across this one.
         "#,
@@ -1430,7 +1432,8 @@ pub(crate) fn define(
         Read the floating-point status register, which holds the sticky exception
         flags.
 
-        This is the FPSR on AArch64, where alone it is implemented.
+        This is the FPSR on AArch64 and the exception flags of MXCSR on x86-64.
+        No other target implements it.
         "#,
             &formats.nullary,
         )
@@ -2940,7 +2943,7 @@ pub(crate) fn define(
         A NaN or a result that `i{width}` cannot represent is invalid and gives the
         most negative `i{width}`, the x86 "integer indefinite". Otherwise a result
         that differs from `x` is inexact. Converting the result to `i{width}` then
-        raises nothing further.
+        raises nothing further. The sign of a zero result is unspecified.
         "#
                 ),
                 &formats.unary,

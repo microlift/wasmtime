@@ -8,6 +8,10 @@ pub fn list() -> Vec<Inst> {
         inst("sfence", fmt("ZO", []), rex([0x0f, 0xae, 0xf8]), _64b | compat),
         inst("lfence", fmt("ZO", []), rex([0x0f, 0xae, 0xe8]), (_64b | compat) & sse2),
 
+        // Load and store the SSE control and status register.
+        inst("ldmxcsr", fmt("M", [r(m32)]), rex([0x0f, 0xae]).digit(2), (_64b | compat) & sse),
+        inst("stmxcsr", fmt("M", [w(m32)]), rex([0x0f, 0xae]).digit(3), (_64b | compat) & sse),
+
         inst("pause", fmt("ZO", []), rex([0xf3, 0x90]), _64b | compat),
 
         inst("hlt", fmt("ZO", []), rex([0xf4]), _64b | compat),

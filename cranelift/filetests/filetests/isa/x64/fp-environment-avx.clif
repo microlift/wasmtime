@@ -1,0 +1,271 @@
+test compile precise-output
+set opt_level=speed
+set preserve_fp_environment=true
+target x86_64 has_sse41 has_avx
+
+function %raise(f32, f32, f64, f64) {
+block0(v0: f32, v1: f32, v2: f64, v3: f64):
+    fcmp_raise v0, v1
+    fcmp_raise_signaling v0, v1
+    fcmp_raise v2, v3
+    fcmp_raise_signaling v2, v3
+    return
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   vucomiss xmm0, xmm1
+;   vcomiss xmm0, xmm1
+;   vucomisd xmm2, xmm3
+;   vcomisd xmm2, xmm3
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   vucomiss %xmm1, %xmm0
+;   vcomiss %xmm1, %xmm0
+;   vucomisd %xmm3, %xmm2
+;   vcomisd %xmm3, %xmm2
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+;; Only `rint` leaves the immediate's bit 3 clear, which lets it raise inexact.
+function %rint(f32, f64x2) -> f32, f64x2 {
+block0(v0: f32, v1: f64x2):
+    v2 = rint v0
+    v3 = rint v1
+    return v2, v3
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   uninit  xmm4
+;   vxorps xmm6, xmm4, xmm4
+;   vroundss xmm0, xmm6, xmm0, 0x4
+;   vroundpd xmm1, xmm1, 0x4
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   vxorps %xmm4, %xmm4, %xmm6
+;   vroundss $4, %xmm0, %xmm6, %xmm0
+;   vroundpd $4, %xmm1, %xmm1
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %nearbyint(f64, f32x4) -> f64, f32x4 {
+block0(v0: f64, v1: f32x4):
+    v2 = nearbyint v0
+    v3 = nearbyint v1
+    return v2, v3
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   uninit  xmm4
+;   vxorpd xmm6, xmm4, xmm4
+;   vroundsd xmm0, xmm6, xmm0, 0xc
+;   vroundps xmm1, xmm1, 0xc
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   vxorpd %xmm4, %xmm4, %xmm6
+;   vroundsd $0xc, %xmm0, %xmm6, %xmm0
+;   vroundps $0xc, %xmm1, %xmm1
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %fixed_direction(f32, f64x2) -> f32, f64x2 {
+block0(v0: f32, v1: f64x2):
+    v2 = floor v0
+    v3 = nearest v1
+    return v2, v3
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   uninit  xmm4
+;   vxorps xmm6, xmm4, xmm4
+;   vroundss xmm0, xmm6, xmm0, 0x9
+;   vroundpd xmm1, xmm1, 0x8
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   vxorps %xmm4, %xmm4, %xmm6
+;   vroundss $9, %xmm0, %xmm6, %xmm0
+;   vroundpd $8, %xmm1, %xmm1
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %min_max(f32, f32, f64x2, f64x2) -> f32, f64x2 {
+block0(v0: f32, v1: f32, v2: f64x2, v3: f64x2):
+    v4 = x86_fmin v0, v1
+    v5 = x86_fmax v2, v3
+    return v4, v5
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   vminss xmm0, xmm0, xmm1
+;   vmaxpd xmm1, xmm2, xmm3
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   vminss %xmm1, %xmm0, %xmm0
+;   vmaxpd %xmm3, %xmm2, %xmm1
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %round_to_i32(f32, f64) -> f32, f64 {
+block0(v0: f32, v1: f64):
+    v2 = x86_rint_i32 v0
+    v3 = x86_trunc_i32 v1
+    return v2, v3
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   cvtss2si edi, xmm0
+;   uninit  xmm0
+;   vxorps xmm0, xmm0, xmm0
+;   vcvtsi2ss xmm0, xmm0, edi
+;   cvttsd2si edi, xmm1
+;   uninit  xmm1
+;   vxorpd xmm1, xmm1, xmm1
+;   vcvtsi2sd xmm1, xmm1, edi
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   cvtss2si %xmm0, %edi
+;   vxorps %xmm0, %xmm0, %xmm0
+;   vcvtsi2ssl %edi, %xmm0, %xmm0
+;   cvttsd2si %xmm1, %edi
+;   vxorpd %xmm1, %xmm1, %xmm1
+;   vcvtsi2sdl %edi, %xmm1, %xmm1
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %round_to_i64(f32, f64) -> f32, f64 {
+block0(v0: f32, v1: f64):
+    v2 = x86_rint_i64 v0
+    v3 = x86_trunc_i64 v1
+    return v2, v3
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   cvtss2si rdi, xmm0
+;   uninit  xmm0
+;   vxorps xmm0, xmm0, xmm0
+;   vcvtsi2ss xmm0, xmm0, rdi
+;   cvttsd2si rdi, xmm1
+;   uninit  xmm1
+;   vxorpd xmm1, xmm1, xmm1
+;   vcvtsi2sd xmm1, xmm1, rdi
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   cvtss2si %xmm0, %rdi
+;   vxorps %xmm0, %xmm0, %xmm0
+;   vcvtsi2ssq %rdi, %xmm0, %xmm0
+;   cvttsd2si %xmm1, %rdi
+;   vxorpd %xmm1, %xmm1, %xmm1
+;   vcvtsi2sdq %rdi, %xmm1, %xmm1
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %round_to_i32x4(f32x4) -> f32x4, f32x4 {
+block0(v0: f32x4):
+    v1 = x86_rint_i32 v0
+    v2 = x86_trunc_i32 v0
+    return v1, v2
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   vcvtps2dq xmm4, xmm0
+;   vcvtdq2ps xmm6, xmm4
+;   vcvttps2dq xmm4, xmm0
+;   vcvtdq2ps xmm1, xmm4
+;   movdqa xmm0, xmm6
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   vcvtps2dq %xmm0, %xmm4
+;   vcvtdq2ps %xmm4, %xmm6
+;   vcvttps2dq %xmm0, %xmm4
+;   vcvtdq2ps %xmm4, %xmm1
+;   movdqa %xmm6, %xmm0
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+

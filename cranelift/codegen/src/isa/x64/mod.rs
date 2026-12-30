@@ -228,15 +228,16 @@ impl TargetIsa for X64Backend {
     }
 
     fn has_fp_environment_lowering(&self) -> bool {
-        false
+        // `rint` and `nearbyint` are `ROUND*`.
+        self.x64_flags.has_sse41()
     }
 
     fn has_x86_round_to_int_lowering(&self) -> bool {
-        false
+        true
     }
 
     fn has_x86_fmin_fmax_lowering(&self) -> bool {
-        false
+        true
     }
 
     fn default_argument_extension(&self) -> ir::ArgumentExtension {

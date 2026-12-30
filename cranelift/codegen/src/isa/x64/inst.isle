@@ -67,6 +67,18 @@
        ;; =========================================
        ;; Floating-point operations.
 
+       ;; Reads some bits of `MXCSR`. Clobbers the condition flags, as does
+       ;; `SwapMxcsr`.
+       (GetMxcsr (field MxcsrField)
+                 (dst WritableGpr))
+
+       ;; Reads some bits of `MXCSR`, and writes those of `src` to it unless it
+       ;; holds them already. The other bits of `src` are ignored.
+       (SwapMxcsr (field MxcsrField)
+                  (src Gpr)
+                  (dst WritableGpr)
+                  (tmp WritableGpr))
+
        ;; Converts an unsigned int64 to a float32/float64.
        (CvtUint64ToFloatSeq (dst_size OperandSize) ;; 4 or 8
                             (src Gpr)
@@ -335,6 +347,14 @@
        (External (inst AssemblerInst))))
 
 (type AssemblerInst extern (enum))
+
+;; The two registers that CLIF sees `MXCSR` as.
+(type MxcsrField
+      (enum
+        ;; Rounding and flush modes and exception masks
+        Control
+        ;; Sticky exception flags
+        Status))
 
 (type OperandSize extern
       (enum Size8
@@ -733,7 +753,15 @@
       (enum RoundNearest
             RoundDown
             RoundUp
-            RoundZero))
+            RoundZero
+            ;; The current mode, raising the inexact exception
+            RoundCurrent
+            ;; The current mode, raising nothing for an inexact result
+            RoundCurrentQuiet))
+
+;; The setting of the same name.
+(decl pure preserve_fp_environment () bool)
+(extern constructor preserve_fp_environment preserve_fp_environment)
 
 (decl encode_round_imm (RoundImm) u8)
 (extern constructor encode_round_imm encode_round_imm)
@@ -1614,6 +1642,19 @@
       (let ((dst WritableXmm (temp_writable_xmm))
             (size OperandSize (operand_size_of_type_32_64 ty))
             (_ Unit (emit (MInst.XmmMinMaxSeq size is_min lhs rhs dst))))
+        dst))
+
+;; Helpers for creating `MInst.GetMxcsr` and `MInst.SwapMxcsr`.
+(decl get_mxcsr (MxcsrField) Gpr)
+(rule (get_mxcsr field)
+      (let ((dst WritableGpr (temp_writable_gpr))
+            (_ Unit (emit (MInst.GetMxcsr field dst))))
+        dst))
+(decl swap_mxcsr (MxcsrField Gpr) Gpr)
+(rule (swap_mxcsr field src)
+      (let ((dst WritableGpr (temp_writable_gpr))
+            (tmp WritableGpr (temp_writable_gpr))
+            (_ Unit (emit (MInst.SwapMxcsr field src dst tmp))))
         dst))
 
 (decl cvt_u64_to_float_seq (Type Gpr) Xmm)
@@ -2682,6 +2723,16 @@
 ;; Helper for creating `ucomisd` instructions
 (decl x64_ucomisd (Xmm XmmMem64) ProducesFlags)
 (rule (x64_ucomisd src1 src2) (x64_ucomisd_a_or_avx src1 src2))
+
+;; Helper for creating signaling floating-point comparisons (`COMIS[S|D]`).
+(decl x64_comis (Type Xmm ValueXmm) ProducesFlags)
+(rule (x64_comis $F32 src1 src2) (x64_comiss_a_or_avx src1 src2))
+(rule (x64_comis $F64 src1 src2) (x64_comisd_a_or_avx src1 src2))
+
+;; An instruction that sets flags, for its other effects alone.
+(decl discard_flags (ProducesFlags) SideEffectNoResult)
+(rule (discard_flags (ProducesFlags.ProducesFlagsSideEffect inst))
+      (SideEffectNoResult.Inst inst))
 
 ;; Helper for creating `test` instructions.
 (decl x64_test (Type Gpr GprMemImm) ProducesFlags)
@@ -3845,6 +3896,14 @@
 (rule (x64_cvtts2si $I64 $F32 x) (x64_cvttss2si_aq x))
 (rule (x64_cvtts2si $I32 $F64 x) (x64_cvttsd2si_a x))
 (rule (x64_cvtts2si $I64 $F64 x) (x64_cvttsd2si_aq x))
+
+;; Helper for creating `cvtss2si` or `cvtsd2si` instructions, which convert as
+;; `x64_cvtts2si` does but round in the current mode.
+(decl x64_cvts2si (Type Type Xmm) Gpr)
+(rule (x64_cvts2si $I32 $F32 x) (x64_cvtss2si_a x))
+(rule (x64_cvts2si $I64 $F32 x) (x64_cvtss2si_aq x))
+(rule (x64_cvts2si $I32 $F64 x) (x64_cvtsd2si_a x))
+(rule (x64_cvts2si $I64 $F64 x) (x64_cvtsd2si_aq x))
 
 ;; Helper for creating `cvttps2dq` instructions.
 (decl x64_cvttps2dq (XmmMem128) Xmm)

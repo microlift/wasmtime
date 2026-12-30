@@ -2993,14 +2993,19 @@
       (x64_addpd x y))
 
 ;; The above rules automatically sink loads for rhs operands, so additionally
-;; add rules for sinking loads with lhs operands.
+;; add rules for sinking loads with lhs operands. Swapping the operands changes
+;; which NaN is the result, which code that preserves the environment may rely on.
 (rule 1 (lower (fadd $F32 (sinkable_load_32 x) y))
+      (if-let false (preserve_fp_environment))
       (x64_addss y x))
 (rule 1 (lower (fadd $F64 (sinkable_load_64 x) y))
+      (if-let false (preserve_fp_environment))
       (x64_addsd y x))
 (rule 1 (lower (fadd $F32X4 (sinkable_load_128 x) y))
+      (if-let false (preserve_fp_environment))
       (x64_addps y x))
 (rule 1 (lower (fadd $F64X2 (sinkable_load_128 x) y))
+      (if-let false (preserve_fp_environment))
       (x64_addpd y x))
 
 ;; Rules for `fsub` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -3028,12 +3033,16 @@
 ;; The above rules automatically sink loads for rhs operands, so additionally
 ;; add rules for sinking loads with lhs operands.
 (rule 1 (lower (fmul $F32 (sinkable_load_32 x) y))
+      (if-let false (preserve_fp_environment))
       (x64_mulss y x))
 (rule 1 (lower (fmul $F64 (sinkable_load_64 x) y))
+      (if-let false (preserve_fp_environment))
       (x64_mulsd y x))
 (rule 1 (lower (fmul $F32X4 (sinkable_load_128 x) y))
+      (if-let false (preserve_fp_environment))
       (x64_mulps y x))
 (rule 1 (lower (fmul $F64X2 (sinkable_load_128 x) y))
+      (if-let false (preserve_fp_environment))
       (x64_mulpd y x))
 
 ;; Rules for `fdiv` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -5100,6 +5109,53 @@
 
 (rule (lower (trunc _ a @ (value_type ty)))
       (x64_round ty a (RoundImm.RoundZero)))
+
+;; Rules for the floating-point environment ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (get_fp_control _)) (get_mxcsr (MxcsrField.Control)))
+(rule (lower (swap_fp_control _ x)) (swap_mxcsr (MxcsrField.Control) x))
+(rule (lower (get_fp_status _)) (get_mxcsr (MxcsrField.Status)))
+(rule (lower (swap_fp_status _ x)) (swap_mxcsr (MxcsrField.Status) x))
+
+(rule (lower (fcmp_raise x @ (value_type ty) y))
+      (side_effect (discard_flags (x64_ucomis ty x y))))
+(rule (lower (fcmp_raise_signaling x @ (value_type ty) y))
+      (side_effect (discard_flags (x64_comis ty x y))))
+
+(rule (lower (rint ty x))
+      (if-let true (has_sse41))
+      (x64_round ty x (RoundImm.RoundCurrent)))
+(rule (lower (nearbyint ty x))
+      (if-let true (has_sse41))
+      (x64_round ty x (RoundImm.RoundCurrentQuiet)))
+
+(rule (lower (x86_fmin $F32 x y)) (x64_minss x y))
+(rule (lower (x86_fmin $F64 x y)) (x64_minsd x y))
+(rule (lower (x86_fmin $F32X4 x y)) (x64_minps x y))
+(rule (lower (x86_fmin $F64X2 x y)) (x64_minpd x y))
+(rule (lower (x86_fmax $F32 x y)) (x64_maxss x y))
+(rule (lower (x86_fmax $F64 x y)) (x64_maxsd x y))
+(rule (lower (x86_fmax $F32X4 x y)) (x64_maxps x y))
+(rule (lower (x86_fmax $F64X2 x y)) (x64_maxpd x y))
+
+;; The conversion rounds, and yields the most negative integer when it is
+;; invalid. Converting back is exact.
+(rule (lower (x86_rint_i32 (ty_scalar_float ty) x))
+      (int_to_float ty $I32 (x64_cvts2si $I32 ty x)))
+(rule (lower (x86_rint_i64 (ty_scalar_float ty) x))
+      (int_to_float ty $I64 (x64_cvts2si $I64 ty x)))
+(rule (lower (x86_trunc_i32 (ty_scalar_float ty) x))
+      (int_to_float ty $I32 (x64_cvtts2si $I32 ty x)))
+(rule (lower (x86_trunc_i64 (ty_scalar_float ty) x))
+      (int_to_float ty $I64 (x64_cvtts2si $I64 ty x)))
+(rule 1 (lower (x86_rint_i32 $F32X4 x))
+      (x64_cvtdq2ps (x64_cvtps2dq_a_or_avx x)))
+(rule 1 (lower (x86_trunc_i32 $F32X4 x))
+      (x64_cvtdq2ps (x64_cvttps2dq x)))
+
+(decl int_to_float (Type Type Gpr) Xmm)
+(rule (int_to_float $F32 int_ty x) (x64_cvtsi2ss int_ty (xmm_zero $F32X4) x))
+(rule (int_to_float $F64 int_ty x) (x64_cvtsi2sd int_ty (xmm_zero $F64X2) x))
 
 ;; Rules for `stack_addr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

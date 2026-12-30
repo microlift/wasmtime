@@ -6,6 +6,9 @@ use crate::isa::x64::inst::*;
 use crate::isa::x64::lower::isle::generated_code::{Atomic128RmwSeqOp, AtomicRmwSeqOp};
 use cranelift_assembler_x64 as asm;
 
+/// The stack space `MXCSR` moves through, which keeps the stack 8-byte aligned.
+const MXCSR_SLOT_SIZE: i32 = 8;
+
 /// A small helper to generate a signed conversion instruction.
 fn emit_signed_cvt(
     sink: &mut MachBuffers<Inst>,
@@ -921,6 +924,45 @@ pub(crate) fn emit(
             // an instruction, such as `xor <tmp>, <tmp>`, that semantically
             // reads this undefined value but arithmetically produces the same
             // result regardless of its value.
+        }
+
+        Inst::GetMxcsr { field, dst } => {
+            // The register can only be stored to memory.
+            let rsp = Writable::from_reg(regs::rsp());
+            let slot = Amode::imm_reg(0, regs::rsp());
+            Inst::subq_mi(rsp, MXCSR_SLOT_SIZE).emit(sink, info, state);
+            asm::inst::stmxcsr_m::new(slot.clone()).emit(sink, info, state);
+            asm::inst::mov_rm32::new(*dst, slot).emit(sink, info, state);
+            Inst::addq_mi(rsp, MXCSR_SLOT_SIZE).emit(sink, info, state);
+            asm::inst::and_mi32::new(PairedGpr::from(*dst), field.mask()).emit(sink, info, state);
+        }
+
+        Inst::SwapMxcsr {
+            field,
+            src,
+            dst,
+            tmp,
+        } => {
+            let rsp = Writable::from_reg(regs::rsp());
+            let slot = Amode::imm_reg(0, regs::rsp());
+            let done = sink.get_label();
+            Inst::subq_mi(rsp, MXCSR_SLOT_SIZE).emit(sink, info, state);
+            asm::inst::stmxcsr_m::new(slot.clone()).emit(sink, info, state);
+            asm::inst::mov_rm32::new(*dst, slot.clone()).emit(sink, info, state);
+
+            // The bits that change. Without any, skip the slow write.
+            asm::inst::mov_rm32::new(*tmp, dst.to_reg()).emit(sink, info, state);
+            asm::inst::xor_rm32::new(PairedGpr::from(*tmp), *src).emit(sink, info, state);
+            asm::inst::and_mi32::new(PairedGpr::from(*tmp), field.mask()).emit(sink, info, state);
+            one_way_jmp(sink, CC::Z, done);
+
+            asm::inst::xor_rm32::new(PairedGpr::from(*tmp), dst.to_reg()).emit(sink, info, state);
+            asm::inst::mov_mr32::new(slot.clone(), tmp.to_reg()).emit(sink, info, state);
+            asm::inst::ldmxcsr_m::new(slot).emit(sink, info, state);
+
+            sink.bind_label(done, state.ctrl_plane_mut());
+            Inst::addq_mi(rsp, MXCSR_SLOT_SIZE).emit(sink, info, state);
+            asm::inst::and_mi32::new(PairedGpr::from(*dst), field.mask()).emit(sink, info, state);
         }
 
         Inst::CvtUint64ToFloatSeq {

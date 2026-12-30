@@ -1,0 +1,147 @@
+test run
+set opt_level=none
+set preserve_fp_environment=true
+target x86_64 has_sse41
+set opt_level=speed
+set preserve_fp_environment=true
+target x86_64 has_sse41
+target x86_64 has_sse41 has_avx
+
+;; MXCSR.RC is bits 13 and 14: 0 nearest, 1 down, 2 up, 3 toward zero. Bits 7 to 12
+;; mask the exceptions, and the default is 0x1f80.
+function %third_in_mode(i64) -> i64 {
+block0(v0: i64):
+    v11 = iconst.i64 13
+    v1 = ishl v0, v11
+    v12 = iconst.i64 0x1f80
+    v2 = bor v1, v12
+    v3 = swap_fp_control v2
+    v4 = f64const 0x1.0
+    v5 = f64const 0x1.8p1
+    v6 = fdiv v4, v5
+    v7 = swap_fp_control v3
+    v8 = bitcast.i64 v6
+    return v8
+}
+; run: %third_in_mode(0) == 0x3FD5555555555555
+; run: %third_in_mode(1) == 0x3FD5555555555555
+; run: %third_in_mode(2) == 0x3FD5555555555556
+; run: %third_in_mode(3) == 0x3FD5555555555555
+
+function %rint_in_mode(i64, f64) -> f64 {
+block0(v0: i64, v1: f64):
+    v11 = iconst.i64 13
+    v2 = ishl v0, v11
+    v12 = iconst.i64 0x1f80
+    v3 = bor v2, v12
+    v4 = swap_fp_control v3
+    v5 = rint v1
+    v6 = nearbyint v1
+    v7 = swap_fp_control v4
+    v8 = fadd v5, v6
+    return v8
+}
+; run: %rint_in_mode(0, 0x1.4p1) == 0x1.0p2
+; run: %rint_in_mode(1, 0x1.4p1) == 0x1.0p2
+; run: %rint_in_mode(2, 0x1.4p1) == 0x1.8p2
+; run: %rint_in_mode(1, -0x1.4p1) == -0x1.8p2
+; run: %rint_in_mode(3, -0x1.4p1) == -0x1.0p2
+
+;; Each half ignores the other's bits, and the reserved bits, when it is written.
+function %halves_are_separate() -> i64, i64 {
+block0:
+    v0 = iconst.i64 0
+    v1 = swap_fp_status v0
+    v2 = iconst.i64 -1
+    v3 = swap_fp_status v2
+    v4 = get_fp_control
+    v5 = swap_fp_control v2
+    v6 = get_fp_status
+    v7 = get_fp_control
+    v8 = swap_fp_control v5
+    v9 = swap_fp_status v1
+    v10 = isub v4, v5
+    v11 = bor v6, v10
+    return v11, v7
+}
+; run: %halves_are_separate() == [0x3f, 0xffc0]
+
+;; IE is bit 0, ZE bit 2 and PE bit 5.
+function %division_flags(f64, f64) -> i64 {
+block0(v0: f64, v1: f64):
+    v2 = iconst.i64 0
+    v3 = swap_fp_status v2
+    v4 = fdiv v0, v1
+    v5 = swap_fp_status v3
+    return v5
+}
+; run: %division_flags(0x1.0, 0x1.0) == 0
+; run: %division_flags(0x1.0, 0x1.8p1) == 0x20
+; run: %division_flags(0x1.0, 0.0) == 4
+; run: %division_flags(0.0, 0.0) == 1
+
+function %compare_flags(f64, f64) -> i64, i64 {
+block0(v0: f64, v1: f64):
+    v2 = iconst.i64 0
+    v3 = swap_fp_status v2
+    fcmp_raise v0, v1
+    v4 = swap_fp_status v2
+    fcmp_raise_signaling v0, v1
+    v5 = swap_fp_status v3
+    return v4, v5
+}
+; run: %compare_flags(0x1.0, 0x1.0) == [0, 0]
+; run: %compare_flags(0x1.0, +NaN) == [0, 1]
+; run: %compare_flags(0x1.0, +sNaN:0x1) == [1, 1]
+
+;; The first result has the flags of `rint`, and above them those of the operations
+;; that raise none.
+function %rounding_flags(f64) -> i64, i64 {
+block0(v0: f64):
+    v1 = iconst.i64 0
+    v2 = swap_fp_status v1
+    v3 = rint v0
+    v4 = swap_fp_status v1
+    v5 = nearbyint v0
+    v6 = nearest v0
+    v7 = floor v0
+    v8 = ceil v0
+    v9 = trunc v0
+    v10 = swap_fp_status v1
+    v11 = x86_rint_i32 v0
+    v12 = swap_fp_status v2
+    v13 = iconst.i64 8
+    v14 = ishl v10, v13
+    v15 = bor v4, v14
+    return v15, v12
+}
+; run: %rounding_flags(0x1.0) == [0, 0]
+; run: %rounding_flags(0x1.8) == [0x20, 0x20]
+; run: %rounding_flags(0x1.00000001p31) == [0x20, 1]
+
+;; The second operand is the result for a NaN and for two zeros.
+function %min(f64, f64) -> i64 {
+block0(v0: f64, v1: f64):
+    v2 = x86_fmin v0, v1
+    v3 = bitcast.i64 v2
+    return v3
+}
+; run: %min(0x1.0, 0x1.0p1) == 0x3ff0000000000000
+; run: %min(+NaN, 0x1.0) == 0x3ff0000000000000
+; run: %min(0x1.0, +NaN) == 0x7ff8000000000000
+; run: %min(0.0, -0.0) == 0x8000000000000000
+; run: %min(-0.0, 0.0) == 0
+
+;; The first operand's NaN is the result, though it comes from memory.
+function %first_nan(i64, i64) -> i64 {
+    ss0 = explicit_slot 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    store.i64 v0, v2
+    v3 = load.f64 v2
+    v4 = bitcast.f64 v1
+    v5 = fadd v3, v4
+    v6 = bitcast.i64 v5
+    return v6
+}
+; run: %first_nan(0x7ff8000000000001, 0x7ff8000000000002) == 0x7ff8000000000001

@@ -1069,9 +1069,16 @@ pub enum RoundImm {
     RoundUp = 0x02,
     /// Round to zero mode.
     RoundZero = 0x03,
+    /// The mode in `MXCSR`, raising the inexact exception.
+    RoundCurrent = 0x04,
+    /// The mode in `MXCSR`, raising nothing for an inexact result.
+    RoundCurrentQuiet = 0x0c,
 }
 
 impl RoundImm {
+    /// Set to not raise the inexact exception.
+    pub(crate) const SUPPRESS_INEXACT: u8 = 0x08;
+
     pub(crate) fn encode(self) -> u8 {
         self as u8
     }

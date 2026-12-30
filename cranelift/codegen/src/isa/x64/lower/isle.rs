@@ -454,7 +454,17 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
 
     #[inline]
     fn encode_round_imm(&mut self, imm: &RoundImm) -> u8 {
-        imm.encode()
+        match imm {
+            RoundImm::RoundCurrent => imm.encode(),
+            // Only `rint` raises an exception for rounding.
+            _ if self.preserve_fp_environment() => imm.encode() | RoundImm::SUPPRESS_INEXACT,
+            _ => imm.encode(),
+        }
+    }
+
+    #[inline]
+    fn preserve_fp_environment(&mut self) -> bool {
+        self.backend.flags.preserve_fp_environment()
     }
 
     #[inline]
