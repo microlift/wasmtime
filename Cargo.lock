@@ -2823,7 +2823,7 @@ dependencies = [
 [[package]]
 name = "regalloc2"
 version = "0.15.4"
-source = "git+https://github.com/microlift/regalloc2?branch=main#855b6a4344383daf9ec0ee7648ebe365042e59ae"
+source = "git+https://github.com/microlift/regalloc2?branch=main#4c825f6982e8faa491b611a04d4b52ea01723f69"
 dependencies = [
  "allocator-api2",
  "bumpalo",
