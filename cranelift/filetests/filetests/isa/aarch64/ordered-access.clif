@@ -1,0 +1,259 @@
+test compile precise-output
+target aarch64 has_lrcpc has_lrcpc2
+
+function %load_i64(i64) -> i64 {
+block0(v0: i64):
+  v1 = load_ordered.i64 v0+8
+  return v1
+}
+
+; VCode:
+; block0:
+;   mov x3, x0
+;   load_ordered.i64 x0, [x3, #8]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x3, x0
+;   ldur x0, [x3, #8] ; trap: heap_oob
+;   tst x3, #7
+;   b.ne #0x18
+;   ldapur xzr, [x3, #8] ; trap: heap_oob
+;   ret
+;   dmb ishld
+;   b #0x14
+
+function %load_i8(i64) -> i32 {
+block0(v0: i64):
+  v1 = load_ordered.i8 v0
+  v2 = uextend.i32 v1
+  return v2
+}
+
+; VCode:
+; block0:
+;   mov x3, x0
+;   load_ordered.i8 x0, [x3]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x3, x0
+;   ldurb w0, [x3] ; trap: heap_oob
+;   ldapurb wzr, [x3] ; trap: heap_oob
+;   ret
+
+function %load_i32_extended_offset_not_aligned(i64) -> i64 {
+block0(v0: i64):
+  v1 = load_ordered.i32 v0+2
+  v2 = uextend.i64 v1
+  return v2
+}
+
+; VCode:
+; block0:
+;   mov x3, x0
+;   load_ordered.i32 x0, [x3, #2]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x3, x0
+;   add x17, x3, #2
+;   ldur w0, [x17] ; trap: heap_oob
+;   tst x17, #3
+;   b.ne #0x1c
+;   ldapur wzr, [x17] ; trap: heap_oob
+;   ret
+;   dmb ishld
+;   b #0x18
+
+function %load_i64_scaled_index(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+  v91 = iconst.i64 3
+  v2 = ishl v1, v91
+  v3 = iadd v0, v2
+  v4 = load_ordered.i64 v3
+  return v4
+}
+
+; VCode:
+; block0:
+;   mov x4, x0
+;   load_ordered.i64 x0, [x4, x1, LSL #3]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x4, x0
+;   add x17, x4, x1, lsl #3
+;   ldur x0, [x17] ; trap: heap_oob
+;   tst x17, #7
+;   b.ne #0x1c
+;   ldapur xzr, [x17] ; trap: heap_oob
+;   ret
+;   dmb ishld
+;   b #0x18
+
+function %load_i32_scaled_extended_index(i64, i32) -> i32 {
+block0(v0: i64, v1: i32):
+  v2 = sextend.i64 v1
+  v92 = iconst.i64 2
+  v3 = ishl v2, v92
+  v4 = iadd v0, v3
+  v5 = load_ordered.i32 v4
+  return v5
+}
+
+; VCode:
+; block0:
+;   mov x4, x0
+;   load_ordered.i32 x0, [x4, w1, SXTW #2]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x4, x0
+;   sxtw x16, w1
+;   add x17, x4, x16, lsl #2
+;   ldur w0, [x17] ; trap: heap_oob
+;   tst x17, #3
+;   b.ne #0x20
+;   ldapur wzr, [x17] ; trap: heap_oob
+;   ret
+;   dmb ishld
+;   b #0x1c
+
+function %load_i64_far(i64) -> i64 {
+block0(v0: i64):
+  v1 = load_ordered.i64 v0+0x12340
+  return v1
+}
+
+; VCode:
+; block0:
+;   mov x7, x0
+;   movz w3, #9024
+;   movk w3, w3, #1, LSL #16
+;   load_ordered.i64 x0, [x7, x3]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mov x7, x0
+;   mov w3, #0x2340
+;   movk w3, #1, lsl #16
+;   add x17, x7, x3
+;   ldur x0, [x17] ; trap: heap_oob
+;   tst x17, #7
+;   b.ne #0x24
+;   ldapur xzr, [x17] ; trap: heap_oob
+;   ret
+;   dmb ishld
+;   b #0x20
+
+function %load_f64(i64) -> f64 {
+block0(v0: i64):
+  v1 = load_ordered.f64 v0-16
+  return v1
+}
+
+; VCode:
+; block0:
+;   load_ordered.f64 v0, [x0, #-16]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   ldur d0, [x0, #-0x10] ; trap: heap_oob
+;   tst x0, #7
+;   b.ne #0x14
+;   ldapur xzr, [x0, #-0x10] ; trap: heap_oob
+;   ret
+;   dmb ishld
+;   b #0x10
+
+function %load_i64x2(i64) -> i64x2 {
+block0(v0: i64):
+  v1 = load_ordered.i64x2 v0+16
+  return v1
+}
+
+; VCode:
+; block0:
+;   load_ordered.i64x2 v0, [x0, #16]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   ldur q0, [x0, #0x10] ; trap: heap_oob
+;   tst x0, #7
+;   b.ne #0x18
+;   ldapur xzr, [x0, #0x10] ; trap: heap_oob
+;   ldapur xzr, [x0, #0x18] ; trap: heap_oob
+;   ret
+;   dmb ishld
+;   b #0x14
+
+function %store_i64(i64, i64) {
+block0(v0: i64, v1: i64):
+  store_ordered.i64 v1, v0-8
+  return
+}
+
+; VCode:
+; block0:
+;   store_ordered.i64 x1, [x0, #-8]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   tst x0, #7
+;   b.ne #0x10
+;   stlur x1, [x0, #-8] ; trap: heap_oob
+;   b #0x18
+;   dmb ish
+;   stur x1, [x0, #-8] ; trap: heap_oob
+;   ret
+
+function %store_i8(i64, i32) {
+block0(v0: i64, v1: i32):
+  v2 = ireduce.i8 v1
+  store_ordered v2, v0+3
+  return
+}
+
+; VCode:
+; block0:
+;   store_ordered.i8 x1, [x0, #3]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   stlurb w1, [x0, #3] ; trap: heap_oob
+;   ret
+
+function %store_f32(i64, f32) {
+block0(v0: i64, v1: f32):
+  store_ordered v1, v0+512
+  return
+}
+
+; VCode:
+; block0:
+;   store_ordered.f32 v0, [x0, #512]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   add x17, x0, #0x200
+;   tst x17, #3
+;   b.ne #0x18
+;   mov w16, v0.s[0]
+;   stlur w16, [x17] ; trap: heap_oob
+;   b #0x20
+;   dmb ish
+;   stur s0, [x17] ; trap: heap_oob
+;   ret
+

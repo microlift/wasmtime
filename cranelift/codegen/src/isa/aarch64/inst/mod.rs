@@ -638,6 +638,15 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_use(rn);
             collector.reg_def(rt);
         }
+        Inst::LoadOrdered { rd, mem, .. } => {
+            // The address is needed again once `rd` is written.
+            collector.reg_early_def(rd);
+            memarg_operands(mem, collector);
+        }
+        Inst::StoreOrdered { rd, mem, .. } => {
+            collector.reg_use(rd);
+            memarg_operands(mem, collector);
+        }
         Inst::LoadAcquire128 {
             rt1,
             rt2,
@@ -1995,6 +2004,20 @@ impl Inst {
                 let rn = pretty_print_ireg(rn, OperandSize::Size64);
                 let rt = pretty_print_ireg(rt.to_reg(), size);
                 format!("{op} {rt}, [{rn}]")
+            }
+            &Inst::LoadOrdered {
+                ty, rd, ref mem, ..
+            } => {
+                let rd = pretty_print_reg(rd.to_reg());
+                let (mem_str, mem) = mem_finalize_for_show(mem, ty, state);
+                format!("{mem_str}load_ordered.{ty} {rd}, {mem}")
+            }
+            &Inst::StoreOrdered {
+                ty, rd, ref mem, ..
+            } => {
+                let rd = pretty_print_reg(rd);
+                let (mem_str, mem) = mem_finalize_for_show(mem, ty, state);
+                format!("{mem_str}store_ordered.{ty} {rd}, {mem}")
             }
             &Inst::LoadAcquire128 {
                 rt1,

@@ -102,7 +102,7 @@ use crate::{
     dominator_tree::DominatorTree,
     flowgraph::ControlFlowGraph,
     inst_predicates::{
-        has_memory_fence_semantics, inst_addr_offset_type, inst_store_data, is_volatile_access,
+        has_memory_fence_semantics, inst_addr_offset_type, inst_store_data, is_fixed_access,
         visit_block_succs,
     },
     ir::{
@@ -1318,11 +1318,11 @@ impl<'a> AliasAnalysis<'a> {
         #[cfg(debug_assertions)]
         debug_assert_eq!(func.layout.inst_block(inst), Some(state.current_block));
 
-        let result = if is_volatile_access(func, inst) {
-            // A volatile access is never removed, never replaced by a known
-            // value, and never the source of one: skip straight to updating the
-            // last-store state, where it acts as a fence.
-            trace!("  --> volatile access: leaving it alone");
+        let result = if is_fixed_access(func, inst) {
+            // A volatile or ordered access is never removed, never replaced by
+            // a known value, and never the source of one: skip straight to
+            // updating the last-store state, where it acts as a fence.
+            trace!("  --> fixed access: leaving it alone");
             OptResult::None
         } else if let Some((address, offset, ty)) = inst_addr_offset_type(func, inst) {
             let address = func.dfg.resolve_aliases(address);
@@ -1354,7 +1354,7 @@ impl<'a> AliasAnalysis<'a> {
                         && !has_memory_fence_semantics(func.dfg.insts[last_store].opcode())
                         // Nor can a volatile store, which must happen exactly as
                         // written.
-                        && !is_volatile_access(func, last_store)
+                        && !is_fixed_access(func, last_store)
                         // `last_store` must really be a store that
                         // writes exactly the bytes this store
                         // overwrites (same region, address, offset,
@@ -1763,7 +1763,7 @@ fn fully_overwrites(
 
     // A volatile store is never dead, and a volatile store never makes another
     // store dead.
-    if is_volatile_access(func, maybe_dead) || is_volatile_access(func, overwriter) {
+    if is_fixed_access(func, maybe_dead) || is_fixed_access(func, overwriter) {
         return false;
     }
 

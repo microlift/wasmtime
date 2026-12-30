@@ -135,6 +135,14 @@ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'st
             isa_builder.enable("has_lse").unwrap();
         }
 
+        if std::arch::is_aarch64_feature_detected!("rcpc") {
+            isa_builder.enable("has_lrcpc").unwrap();
+        }
+
+        if std::arch::is_aarch64_feature_detected!("rcpc2") {
+            isa_builder.enable("has_lrcpc2").unwrap();
+        }
+
         if std::arch::is_aarch64_feature_detected!("paca") {
             isa_builder.enable("has_pauth").unwrap();
         }

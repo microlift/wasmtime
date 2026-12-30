@@ -464,7 +464,9 @@ where
                 })
             })
         }
+        // One thread sees its own accesses in order whatever other threads see.
         Opcode::Load
+        | Opcode::LoadOrdered
         | Opcode::Uload8
         | Opcode::Sload8
         | Opcode::Uload16
@@ -479,7 +481,7 @@ where
         | Opcode::Sload32x2 => {
             let ctrl_ty = inst_context.controlling_type().unwrap();
             let (load_ty, kind) = match inst.opcode() {
-                Opcode::Load => (ctrl_ty, None),
+                Opcode::Load | Opcode::LoadOrdered => (ctrl_ty, None),
                 Opcode::Uload8 => (types::I8, Some(ValueConversionKind::ZeroExtend(ctrl_ty))),
                 Opcode::Sload8 => (types::I8, Some(ValueConversionKind::SignExtend(ctrl_ty))),
                 Opcode::Uload16 => (types::I16, Some(ValueConversionKind::ZeroExtend(ctrl_ty))),
@@ -511,9 +513,13 @@ where
                 (cf, _) => cf,
             }
         }
-        Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32 => {
+        Opcode::Store
+        | Opcode::StoreOrdered
+        | Opcode::Istore8
+        | Opcode::Istore16
+        | Opcode::Istore32 => {
             let kind = match inst.opcode() {
-                Opcode::Store => None,
+                Opcode::Store | Opcode::StoreOrdered => None,
                 Opcode::Istore8 => Some(ValueConversionKind::Truncate(types::I8)),
                 Opcode::Istore16 => Some(ValueConversionKind::Truncate(types::I16)),
                 Opcode::Istore32 => Some(ValueConversionKind::Truncate(types::I32)),

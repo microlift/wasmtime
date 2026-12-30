@@ -1,7 +1,7 @@
 //! Data flow graph tracking Instructions, Values, and blocks.
 
 use crate::entity::{self, PrimaryMap, SecondaryMap};
-use crate::inst_predicates::has_memory_fence_semantics;
+use crate::inst_predicates::{has_memory_fence_semantics, orders_own_region};
 use crate::ir;
 use crate::ir::dynamic_type::{DynamicTypeData, DynamicTypes};
 use crate::ir::instructions::{CallInfo, InstructionData};
@@ -1176,7 +1176,7 @@ impl DataFlowGraph {
             AliasRegionSetRef::AllInSig
         } else if let Some(sig) = sig {
             (&sig.reads).into()
-        } else if opcode.can_load() {
+        } else if opcode.can_load() || orders_own_region(opcode) {
             AliasRegionSetRef::Just(memflags.and_then(|f| f.alias_region()))
         } else {
             AliasRegionSetRef::None
@@ -1192,7 +1192,8 @@ impl DataFlowGraph {
             AliasRegionSetRef::AllInSig
         } else if let Some(sig) = self.call_signature_data(data) {
             (&sig.writes).into()
-        } else if opcode.can_store() {
+        } else if opcode.can_store() || orders_own_region(opcode) {
+            // An ordered load ends what is known of its region, as a store would.
             AliasRegionSetRef::Just(memflags.and_then(|f| f.alias_region()))
         } else {
             AliasRegionSetRef::None

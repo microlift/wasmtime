@@ -416,6 +416,26 @@
         (scratch WritableReg)
         (flags MemFlagsData))
 
+       ;; Load `ty` from `mem`, before every later memory access. Any alignment will do.
+       ;;
+       ;; The value comes from an ordinary load, which the core may predict and forward to, and
+       ;; a load-acquire of the same bytes orders it: that one reads the same store or a later
+       ;; one, so what it orders is ordered after the first as well. A misaligned load-acquire
+       ;; faults, so a barrier takes its place out of line.
+       (LoadOrdered
+        (ty Type)
+        (rd WritableReg)
+        (mem AMode)
+        (flags MemFlagsData))
+
+       ;; Store `ty` to `mem`, after every earlier memory access. Any alignment will do: this is
+       ;; a store-release where it is aligned, and a barrier and an ordinary store where not.
+       (StoreOrdered
+        (ty Type)
+        (rd Reg)
+        (mem AMode)
+        (flags MemFlagsData))
+
        ;; A memory fence.  This must provide ordering to ensure that, at a minimum, neither loads
        ;; nor stores may move forwards or backwards across the fence.  Currently emitted as "dmb
        ;; ish".  This instruction is sequentially consistent.
@@ -3333,6 +3353,18 @@
             (_ Unit (emit (MInst.LoadAcquire ty dst addr flags))))
         dst))
 
+;; Helper for emitting `MInst.LoadOrdered` instructions.
+(decl load_ordered_inst (Type AMode MemFlagsData) Reg)
+(rule (load_ordered_inst ty mem flags)
+      (let ((dst WritableReg (temp_writable_reg ty))
+            (_ Unit (emit (MInst.LoadOrdered ty dst mem flags))))
+        dst))
+
+;; Helper for emitting `MInst.StoreOrdered` instructions.
+(decl store_ordered_inst (Type AMode MemFlagsData Reg) SideEffectNoResult)
+(rule (store_ordered_inst ty mem flags src)
+      (SideEffectNoResult.Inst (MInst.StoreOrdered ty src mem flags)))
+
 ;; Helper for emitting `MInst.LoadAcquire128` instructions.
 (decl load_acquire_128 (MemFlagsData Reg) ValueRegs)
 (rule (load_acquire_128 flags addr)
@@ -4239,6 +4271,13 @@
 (rule (sink_atomic_load x @ (atomic_load _ _ addr))
       (let ((_ Unit (sink_inst x)))
            (put_in_reg addr)))
+
+;; Sink an ordered load of `ty`, whose result has its upper bits clear.
+(attr sink_load_ordered (veri chain))
+(decl sink_load_ordered (Type Inst) Reg)
+(rule (sink_load_ordered ty x @ (load_ordered _ (little_or_native_endian flags) addr offset))
+      (let ((_ Unit (sink_inst x)))
+           (load_ordered_inst ty (amode ty addr offset) flags)))
 
 ;; Helper for generating either an `AluRRR`, `AluRRRShift`, or `AluRRImmLogic`
 ;; instruction depending on the input. Note that this requires that the `ALUOp`
@@ -6290,6 +6329,8 @@
 (attr MInst.VecLoadReplicate (tag vector))
 (attr MInst.VecCSel (tag vector))
 (attr MInst.LoadAcquire (tag atomics))
+(attr MInst.LoadOrdered (tag atomics))
+(attr MInst.StoreOrdered (tag atomics))
 (attr MInst.LoadAcquire128 (tag atomics))
 (attr MInst.StoreRelease128 (tag atomics))
 (attr MInst.AtomicRMW128Loop (tag atomics))

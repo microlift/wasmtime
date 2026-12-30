@@ -3824,6 +3824,52 @@ pub(crate) fn define(
 
     ig.push(
         Inst::new(
+            "load_ordered",
+            r#"
+        Load from memory at ``p + Offset``, before every later memory access.
+
+        No later load or store, by this thread, becomes visible before this load is done.
+        Earlier accesses are not ordered, and a later `load_ordered` may pass an earlier
+        `store_ordered`: together the two give the ordering x86 gives every access.
+
+        Unlike `atomic_load`, the address may be misaligned. The access is as atomic as
+        `load` makes it.
+        "#,
+            &formats.load,
+        )
+        .operands_in(&[
+            Operand::new("MemFlags", &imm.memflags),
+            Operand::new("p", iAddr),
+            Operand::new("Offset", &imm.offset32).with_doc("Byte offset from base address"),
+        ])
+        .operands_out(&[Operand::new("a", Mem).with_doc("Value loaded")])
+        .can_load()
+        .other_side_effects(),
+    );
+
+    ig.push(
+        Inst::new(
+            "store_ordered",
+            r#"
+        Store ``x`` to memory at ``p + Offset``, after every earlier memory access.
+
+        This store becomes visible only once every earlier load and store by this thread
+        has. Later accesses are not ordered. See `load_ordered`.
+        "#,
+            &formats.store,
+        )
+        .operands_in(&[
+            Operand::new("MemFlags", &imm.memflags),
+            Operand::new("x", Mem).with_doc("Value to be stored"),
+            Operand::new("p", iAddr),
+            Operand::new("Offset", &imm.offset32).with_doc("Byte offset from base address"),
+        ])
+        .can_store()
+        .other_side_effects(),
+    );
+
+    ig.push(
+        Inst::new(
             "fence",
             r#"
         A memory fence.  This must provide ordering to ensure that, at a minimum, neither loads

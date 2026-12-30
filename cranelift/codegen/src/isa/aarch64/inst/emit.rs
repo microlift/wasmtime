@@ -592,6 +592,10 @@ fn enc_dmb_ish() -> u32 {
     0xD5033BBF
 }
 
+fn enc_dmb_ishld() -> u32 {
+    0xD50339BF
+}
+
 fn enc_acq_rel(ty: Type, op: AtomicRMWOp, rs: Reg, rt: Writable<Reg>, rn: Reg) -> u32 {
     assert!(machreg_to_gpr(rt.to_reg()) != 31);
     let sz = match ty {
@@ -651,6 +655,157 @@ fn enc_stlr(ty: Type, rt: Reg, rn: Reg) -> u32 {
         | (sz << 30)
         | (machreg_to_gpr(rn) << 5)
         | machreg_to_gpr(rt)
+}
+
+/// The size field of an access to `bytes` bytes.
+fn enc_access_size(bytes: u32) -> u32 {
+    debug_assert!(matches!(bytes, 1 | 2 | 4 | 8));
+    bytes.ilog2() << 30
+}
+
+fn enc_ldapr(bytes: u32, rt: Reg, rn: Reg) -> u32 {
+    0b00_111000_101_11111_1_100_00_00000_00000
+        | enc_access_size(bytes)
+        | (machreg_to_gpr(rn) << 5)
+        | machreg_to_gpr(rt)
+}
+
+fn enc_ldapur(bytes: u32, rt: Reg, rn: Reg, simm9: SImm9) -> u32 {
+    enc_ldst_simm9(0b00_011001_01, simm9, 0b00, rn, rt) | enc_access_size(bytes)
+}
+
+fn enc_stlur(bytes: u32, rt: Reg, rn: Reg, simm9: SImm9) -> u32 {
+    enc_ldst_simm9(0b00_011001_00, simm9, 0b00, rn, rt) | enc_access_size(bytes)
+}
+
+/// The most a load-acquire or store-release instruction accesses.
+const ORDERED_BYTES: u32 = 8;
+
+/// Put the address `mem` names where an ordered access to `ty` can reach all of it: a register
+/// that has the access's alignment, and a displacement FEAT_LRCPC2 can encode, or none without.
+fn ordered_address(
+    sink: &mut MachBuffers<Inst>,
+    mem: &AMode,
+    ty: Type,
+    emit_info: &EmitInfo,
+    state: &mut EmitState,
+) -> (Reg, i32) {
+    let (mem_insts, mem) = mem_finalize(Some(sink), mem, ty, state);
+    for inst in mem_insts {
+        inst.emit(sink, emit_info, state);
+    }
+    let bytes = ty.bytes();
+    let add = |rn, rm, shift| Inst::AluRRRShift {
+        alu_op: ALUOp::Add,
+        size: OperandSize::Size64,
+        rd: writable_tmp2_reg(),
+        rn,
+        rm,
+        shiftop: ShiftOpAndAmt::new(
+            ShiftOp::LSL,
+            ShiftOpShiftImm::maybe_from_shift(shift).unwrap(),
+        ),
+    };
+    let scale = u64::from(bytes.ilog2());
+    let displaced = |rn, offset: i32| {
+        // The second half of a 16-byte access has a displacement of its own.
+        let last = offset + (bytes - bytes.min(ORDERED_BYTES)) as i32;
+        let encodes = match emit_info.isa_flags.has_lrcpc2() {
+            true => {
+                SImm9::maybe_from_i64(offset.into()).is_some()
+                    && SImm9::maybe_from_i64(last.into()).is_some()
+            }
+            false => offset == 0 && last == 0,
+        };
+        let aligned = offset % bytes.min(ORDERED_BYTES) as i32 == 0;
+        encodes && aligned && rn != stack_reg()
+    };
+    let address = match mem {
+        AMode::Unscaled { rn, simm9 } if displaced(rn, simm9.value()) => {
+            return (rn, simm9.value());
+        }
+        AMode::UnsignedOffset { rn, uimm12 } if displaced(rn, uimm12.value() as i32) => {
+            return (rn, uimm12.value() as i32);
+        }
+        AMode::Unscaled { .. } | AMode::UnsignedOffset { .. } => {
+            let (rn, offset) = match mem {
+                AMode::Unscaled { rn, simm9 } => (rn, i64::from(simm9.value())),
+                AMode::UnsignedOffset { rn, uimm12 } => (rn, i64::from(uimm12.value())),
+                _ => unreachable!(),
+            };
+            let (alu_op, amount) = match offset {
+                0.. => (ALUOp::Add, offset as u64),
+                _ => (ALUOp::Sub, offset.unsigned_abs()),
+            };
+            match Imm12::maybe_from_u64(amount) {
+                Some(imm12) => Inst::AluRRImm12 {
+                    alu_op,
+                    size: OperandSize::Size64,
+                    rd: writable_tmp2_reg(),
+                    rn,
+                    imm12,
+                },
+                None => {
+                    for inst in Inst::load_constant(writable_spilltmp_reg(), offset as u64) {
+                        inst.emit(sink, emit_info, state);
+                    }
+                    Inst::AluRRRExtend {
+                        alu_op: ALUOp::Add,
+                        size: OperandSize::Size64,
+                        rd: writable_tmp2_reg(),
+                        rn,
+                        rm: spilltmp_reg(),
+                        extendop: ExtendOp::UXTX,
+                    }
+                }
+            }
+        }
+        AMode::RegReg { rn, rm } => add(rn, rm, 0),
+        AMode::RegScaled { rn, rm } => add(rn, rm, scale),
+        AMode::RegExtended { rn, rm, extendop } => Inst::AluRRRExtend {
+            alu_op: ALUOp::Add,
+            size: OperandSize::Size64,
+            rd: writable_tmp2_reg(),
+            rn,
+            rm,
+            extendop,
+        },
+        AMode::RegScaledExtended { rn, rm, extendop } => {
+            Inst::gen_extend(writable_spilltmp_reg(), rm, extendop, OperandSize::Size64)
+                .emit(sink, emit_info, state);
+            add(rn, spilltmp_reg(), scale)
+        }
+        _ => panic!("no address for an ordered access: {mem:?}"),
+    };
+    address.emit(sink, emit_info, state);
+    (tmp2_reg(), 0)
+}
+
+/// Branch to `misaligned` unless `base` has the alignment a load-acquire or store-release of
+/// `ty` needs, if any is needed.
+fn branch_if_misaligned(
+    sink: &mut MachBuffers<Inst>,
+    base: Reg,
+    ty: Type,
+    misaligned: MachLabel,
+    emit_info: &EmitInfo,
+    state: &mut EmitState,
+) {
+    let mask = u64::from(ty.bytes().min(ORDERED_BYTES) - 1);
+    Inst::AluRRImmLogic {
+        alu_op: ALUOp::AndS,
+        size: OperandSize::Size64,
+        rd: writable_zero_reg(),
+        rn: base,
+        imml: ImmLogic::maybe_from_u64(mask, I64).unwrap(),
+    }
+    .emit(sink, emit_info, state);
+    let branch = sink.cur_offset();
+    sink.put4(enc_conditional_br(
+        BranchTarget::Label(misaligned),
+        CondBrKind::Cond(Cond::Ne),
+    ));
+    sink.use_label_at_offset(branch, misaligned, LabelUse::Branch19);
 }
 
 fn enc_ldaxr(ty: Type, rt: Writable<Reg>, rn: Reg) -> u32 {
@@ -2205,6 +2360,118 @@ impl MachInstEmit for Inst {
                 }
 
                 sink.put4(enc_ldar(access_ty, rt, rn));
+            }
+            &Inst::LoadOrdered {
+                ty,
+                rd,
+                ref mem,
+                flags,
+            } => {
+                let (base, offset) = ordered_address(sink, mem, ty, emit_info, state);
+                let simm9 = |offset: i32| SImm9::maybe_from_i64(offset.into()).unwrap();
+                Inst::gen_load(
+                    rd,
+                    AMode::Unscaled {
+                        rn: base,
+                        simm9: simm9(offset),
+                    },
+                    ty,
+                    flags,
+                )
+                .emit(sink, emit_info, state);
+
+                let done = sink.get_label();
+                if ty.bytes() > 1 {
+                    let mut barrier = [0; 8];
+                    barrier[..4].copy_from_slice(&enc_dmb_ishld().to_le_bytes());
+                    barrier[4..].copy_from_slice(&enc_jump26(0b000101, 0).to_le_bytes());
+                    let misaligned = sink.defer_cold(&barrier, done, LabelUse::Branch26);
+                    branch_if_misaligned(sink, base, ty, misaligned, emit_info, state);
+                }
+                let part = ty.bytes().min(ORDERED_BYTES);
+                for at in (0..ty.bytes()).step_by(part as usize) {
+                    let at = at as i32;
+                    let acquire = if emit_info.isa_flags.has_lrcpc2() {
+                        enc_ldapur(part, zero_reg(), base, simm9(offset + at))
+                    } else {
+                        let mut rn = base;
+                        if at != 0 {
+                            rn = spilltmp_reg();
+                            Inst::AluRRImm12 {
+                                alu_op: ALUOp::Add,
+                                size: OperandSize::Size64,
+                                rd: writable_spilltmp_reg(),
+                                rn: base,
+                                imm12: Imm12::maybe_from_u64(at as u64).unwrap(),
+                            }
+                            .emit(sink, emit_info, state);
+                        }
+                        if emit_info.isa_flags.has_lrcpc() {
+                            enc_ldapr(part, zero_reg(), rn)
+                        } else {
+                            let ty = Type::int_with_byte_size(part as u16).unwrap();
+                            enc_ldar(ty, writable_zero_reg(), rn)
+                        }
+                    };
+                    if let Some(trap_code) = flags.trap_code() {
+                        sink.add_trap(trap_code);
+                    }
+                    sink.put4(acquire);
+                }
+                sink.bind_label(done, &mut state.ctrl_plane);
+            }
+            &Inst::StoreOrdered {
+                ty,
+                rd,
+                ref mem,
+                flags,
+            } => {
+                let (base, offset) = ordered_address(sink, mem, ty, emit_info, state);
+                let simm9 = SImm9::maybe_from_i64(offset.into()).unwrap();
+                let misaligned = sink.get_label();
+                if ty.bytes() > 1 {
+                    branch_if_misaligned(sink, base, ty, misaligned, emit_info, state);
+                }
+                let value = match rd.class() {
+                    RegClass::Int => rd,
+                    _ => {
+                        Inst::MovFromVec {
+                            rd: writable_spilltmp_reg(),
+                            rn: rd,
+                            idx: 0,
+                            size: match ty.bits() {
+                                32 => ScalarSize::Size32,
+                                64 => ScalarSize::Size64,
+                                _ => unreachable!(),
+                            },
+                        }
+                        .emit(sink, emit_info, state);
+                        spilltmp_reg()
+                    }
+                };
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+                sink.put4(if emit_info.isa_flags.has_lrcpc2() {
+                    enc_stlur(ty.bytes(), value, base, simm9)
+                } else {
+                    enc_stlr(
+                        Type::int_with_byte_size(ty.bytes() as u16).unwrap(),
+                        value,
+                        base,
+                    )
+                });
+                if ty.bytes() > 1 {
+                    let done = sink.get_label();
+                    let jump = sink.cur_offset();
+                    sink.put4(enc_jump26(0b000101, 0));
+                    sink.use_label_at_offset(jump, done, LabelUse::Branch26);
+                    sink.bind_label(misaligned, &mut state.ctrl_plane);
+                    sink.put4(enc_dmb_ish());
+                    Inst::gen_store(AMode::Unscaled { rn: base, simm9 }, rd, ty, flags)
+                        .emit(sink, emit_info, state);
+                    sink.bind_label(done, &mut state.ctrl_plane);
+                }
             }
             &Inst::LoadAcquire128 {
                 rt1,

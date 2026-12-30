@@ -1365,6 +1365,11 @@
       (if-let mem_op (is_sinkable_inst x))
       (load_acquire in flags (sink_atomic_load mem_op)))
 
+;; So do ordered loads.
+(rule 1 (lower (uextend (fits_in_64 out) x @ (and (value_type in) (load_ordered _ (little_or_native_endian _) _ _))))
+      (if-let mem_op (is_sinkable_inst x))
+      (sink_load_ordered in mem_op))
+
 ;; Lower scalar comparisons here so we know their upper bits are clear and can
 ;; skip the extension.
 ;;
@@ -2512,6 +2517,27 @@
 ;; Lower 128-bit `atomic_load` through a special case
 (rule 1 (lower (atomic_load $I128 (little_or_native_endian flags) addr))
       (load_acquire_128 flags addr))
+
+;;;; Rules for `LoadOrdered` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+(rule 0 (lower (load_ordered (ty_int_ref_scalar_64_extract ty) (little_or_native_endian flags) address offset))
+      (load_ordered_inst ty (amode ty address offset) flags))
+(rule 1 (lower (load_ordered (ty_scalar_float ty) (little_or_native_endian flags) address offset))
+      (load_ordered_inst ty (amode ty address offset) flags))
+(rule 2 (lower (load_ordered (ty_vec64 ty) (little_or_native_endian flags) address offset))
+      (load_ordered_inst ty (amode ty address offset) flags))
+(rule 3 (lower (load_ordered (ty_vec128 ty) (little_or_native_endian flags) address offset))
+      (load_ordered_inst ty (amode ty address offset) flags))
+
+;;;; Rules for `StoreOrdered` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+(rule 0 (lower (store_ordered (little_or_native_endian flags)
+                src @ (value_type (ty_int_ref_scalar_64_extract ty)) address offset))
+      (side_effect (store_ordered_inst ty (amode ty address offset) flags src)))
+(rule 1 (lower (store_ordered (little_or_native_endian flags)
+                src @ (value_type (ty_32_or_64 (ty_scalar_float ty))) address offset))
+      (side_effect (store_ordered_inst ty (amode ty address offset) flags src)))
+(rule 2 (lower (store_ordered (little_or_native_endian flags)
+                src @ (value_type (ty_vec64 ty)) address offset))
+      (side_effect (store_ordered_inst ty (amode ty address offset) flags src)))
 
 ;;;; Rules for `AtomicStore` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 (rule (lower (atomic_store (little_or_native_endian flags)

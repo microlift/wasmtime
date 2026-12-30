@@ -11,6 +11,19 @@ pub(crate) fn define() -> TargetIsa {
         false,
     );
     settings.add_bool(
+        "has_lrcpc",
+        "Has load-acquire RCpc (FEAT_LRCPC) support.",
+        "",
+        false,
+    );
+    settings.add_bool(
+        "has_lrcpc2",
+        "Has load-acquire RCpc and store-release with an offset (FEAT_LRCPC2) support.",
+        "",
+        false,
+    );
+
+    settings.add_bool(
         "has_pauth",
         "Has Pointer authentication (FEAT_PAuth) support; enables the use of \
          non-HINT instructions, but does not have an effect on code generation \

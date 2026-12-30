@@ -21,6 +21,14 @@ pub(crate) fn has_memory_fence_semantics(op: Opcode) -> bool {
     }
 }
 
+/// Does this opcode order the accesses to its own alias region, and leave the others be?
+///
+/// Another thread can tell what order such accesses happen in, so none may be removed or
+/// moved past another. Nothing else that only this thread sees is affected.
+pub(crate) fn orders_own_region(op: Opcode) -> bool {
+    matches!(op, Opcode::LoadOrdered | Opcode::StoreOrdered)
+}
+
 /// Must the effects of a floating-point comparison stay on one side of this opcode,
 /// because it may write the floating-point environment or read the exception flags?
 pub(crate) fn ends_fp_environment_epoch(op: Opcode) -> bool {
@@ -69,6 +77,11 @@ pub fn is_volatile_access(func: &Function, inst: Inst) -> bool {
     func.dfg.insts[inst]
         .memflags_data(&func.dfg)
         .is_some_and(|flags| flags.volatile())
+}
+
+/// Must alias analysis leave this access exactly as it is written?
+pub(crate) fn is_fixed_access(func: &Function, inst: Inst) -> bool {
+    orders_own_region(func.dfg.insts[inst].opcode()) || is_volatile_access(func, inst)
 }
 
 /// Does the given instruction have any side-effect that would preclude it from being removed when
