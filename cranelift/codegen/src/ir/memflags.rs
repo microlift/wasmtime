@@ -2,7 +2,7 @@
 
 use super::TrapCode;
 use super::alias_regions::{AliasRegion, no_alias_region};
-use crate::HashMap;
+use crate::FxHashMap;
 use crate::entity::{self, PrimaryMap};
 pub use crate::machinst::MachMemFlags;
 use core::fmt;
@@ -413,7 +413,7 @@ pub struct MemFlagsSetOverflow;
 #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
 pub struct MemFlagsSet {
     mem_flags: PrimaryMap<MemFlags, MemFlagsData>,
-    dedupe_map: HashMap<MemFlagsData, MemFlags>,
+    dedupe_map: FxHashMap<MemFlagsData, MemFlags>,
 }
 
 impl PartialEq for MemFlagsSet {
@@ -435,7 +435,7 @@ impl MemFlagsSet {
     pub fn new() -> Self {
         Self {
             mem_flags: PrimaryMap::new(),
-            dedupe_map: HashMap::new(),
+            dedupe_map: FxHashMap::default(),
         }
     }
 

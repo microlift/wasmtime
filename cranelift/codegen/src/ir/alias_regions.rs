@@ -1,6 +1,6 @@
 //! Alias regions: disjoint categories of memory for alias analysis.
 
-use crate::HashMap;
+use crate::FxHashMap;
 use crate::entity::{EntityRef, PrimaryMap, SmallEntitySet, SmallSetIter};
 use crate::ir::DataFlowGraph;
 use alloc::borrow::Cow;
@@ -58,7 +58,7 @@ pub(crate) const fn no_alias_region() -> PackedOption<AliasRegion> {
 #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
 pub struct AliasRegionTable {
     alias_regions: PrimaryMap<AliasRegion, AliasRegionData>,
-    dedupe_map: HashMap<u32, AliasRegion>,
+    dedupe_map: FxHashMap<u32, AliasRegion>,
 }
 
 impl Hash for AliasRegionTable {
@@ -72,7 +72,7 @@ impl AliasRegionTable {
     pub fn new() -> Self {
         Self {
             alias_regions: PrimaryMap::new(),
-            dedupe_map: HashMap::new(),
+            dedupe_map: FxHashMap::default(),
         }
     }
 

@@ -506,12 +506,6 @@ impl<I: VCodeInst> VCodeBuilder<I> {
                     .push((vreg, fwd_start, fwd_end, label.as_u32()));
             }
         }
-
-        // Now sort debug value labels by VReg, as required
-        // by regalloc2.
-        self.vcode
-            .debug_value_labels
-            .sort_unstable_by_key(|(vreg, _, _, _)| *vreg);
     }
 
     fn collect_operands(&mut self, vregs: &VRegAllocator<I>) {
@@ -573,6 +567,7 @@ impl<I: VCodeInst> VCodeBuilder<I> {
         self.collect_operands(&vregs);
 
         self.compute_preds_from_succs();
+        // regalloc2 requires these to be sorted by vreg.
         self.vcode.debug_value_labels.sort_unstable();
 
         // At this point, nothing in the vcode should mention any
@@ -1369,7 +1364,7 @@ impl<I: VCodeInst> VCode<I> {
             self.log_value_labels_ranges(regalloc, inst_offsets);
         }
 
-        let mut value_labels_ranges: ValueLabelsRanges = HashMap::new();
+        let mut value_labels_ranges = ValueLabelsRanges::default();
         for &(label, from, to, alloc) in &regalloc.debug_locations {
             let label = ValueLabel::from_u32(label);
             let ranges = value_labels_ranges.entry(label).or_insert_with(|| vec![]);
