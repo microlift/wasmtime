@@ -1,0 +1,189 @@
+test compile precise-output
+set opt_level=speed
+set unwind_info=false
+target aarch64
+
+;; Scalar floating-point instructions and loads clear the rest of the register, so
+;; `scalar_to_vector` of their results emits nothing.
+
+function %arithmetic(f64, f64) -> f64x2 {
+block0(v0: f64, v1: f64):
+    v2 = fadd v0, v1
+    v3 = scalar_to_vector.f64x2 v2
+    return v3
+}
+
+; VCode:
+; block0:
+;   fadd d0, d0, d1
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fadd d0, d0, d1
+;   ret
+
+function %chain(f32x4, f32) -> f32x4 {
+block0(v0: f32x4, v1: f32):
+    v2 = extractlane v0, 0
+    v3 = fmul v2, v1
+    v4 = scalar_to_vector.f32x4 v3
+    v5 = extractlane v4, 0
+    v6 = fadd v5, v1
+    v7 = scalar_to_vector.f32x4 v6
+    return v7
+}
+
+; VCode:
+; block0:
+;   fmul s4, s0, s1
+;   fadd s0, s4, s1
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fmul s4, s0, s1
+;   fadd s0, s4, s1
+;   ret
+
+function %load(i64) -> f64x2 {
+block0(v0: i64):
+    v1 = load.f64 v0
+    v2 = scalar_to_vector.f64x2 v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   ldr d0, [x0]
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   ldr d0, [x0] ; trap: heap_oob
+;   ret
+
+function %conversion(i64) -> f64x2 {
+block0(v0: i64):
+    v1 = fcvt_from_sint.f64 v0
+    v2 = scalar_to_vector.f64x2 v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   scvtf d0, x0
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   scvtf d0, x0
+;   ret
+
+function %select(f32, f32, i32) -> f32x4 {
+block0(v0: f32, v1: f32, v2: i32):
+    v3 = select v2, v0, v1
+    v4 = scalar_to_vector.f32x4 v3
+    return v4
+}
+
+; VCode:
+; block0:
+;   subs wzr, w0, wzr
+;   fcsel s0, s0, s1, ne
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   cmp w0, wzr
+;   fcsel s0, s0, s1, ne
+;   ret
+
+;; The upper lanes of these registers are not known to be clear.
+
+function %parameter(f64) -> f64x2 {
+block0(v0: f64):
+    v1 = scalar_to_vector.f64x2 v0
+    return v1
+}
+
+; VCode:
+; block0:
+;   fmov d0, d0
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fmov d0, d0
+;   ret
+
+function %lane(f64x2) -> f64x2 {
+block0(v0: f64x2):
+    v1 = extractlane v0, 0
+    v2 = scalar_to_vector.f64x2 v1
+    return v2
+}
+
+; VCode:
+; block0:
+;   fmov d0, d0
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fmov d0, d0
+;   ret
+
+function %copysign(f64, f64) -> f64x2 {
+block0(v0: f64, v1: f64):
+    v2 = fcopysign v0, v1
+    v3 = scalar_to_vector.f64x2 v2
+    return v3
+}
+
+; VCode:
+; block0:
+;   ushr d5, d1, #63
+;   sli d0, d0, d5, #63
+;   fmov d0, d0
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   ushr d5, d1, #0x3f
+;   sli d0, d5, #0x3f
+;   fmov d0, d0
+;   ret
+
+function %block_parameter(f64, f64, i32) -> f64x2 {
+block0(v0: f64, v1: f64, v2: i32):
+    v3 = fadd v0, v1
+    brif v2, block1(v3), block1(v0)
+block1(v4: f64):
+    v5 = scalar_to_vector.f64x2 v4
+    return v5
+}
+
+; VCode:
+; block0:
+;   fadd d6, d0, d1
+;   cbnz w0, label1 ; b label2
+; block1:
+;   mov v0.16b, v6.16b
+;   b label3
+; block2:
+;   b label3
+; block3:
+;   fmov d0, d0
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fadd d6, d0, d1
+;   cbz w0, #0xc
+; block1: ; offset 0x8
+;   mov v0.16b, v6.16b
+; block2: ; offset 0xc
+;   fmov d0, d0
+;   ret
+

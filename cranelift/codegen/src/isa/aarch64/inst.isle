@@ -2341,6 +2341,11 @@
 (decl pure keeps_upper_lanes (Value Value) bool)
 (extern constructor keeps_upper_lanes keeps_upper_lanes)
 
+;; Whether the register of the scalar float `val` is zero above lane 0, because
+;; the instruction that defines it writes the scalar form of the register.
+(decl pure clears_upper_lanes (Value) bool)
+(extern constructor clears_upper_lanes clears_upper_lanes)
+
 (spec (use_fp16) (provide (not result)))
 (decl pure use_fp16 () bool)
 (extern constructor use_fp16 use_fp16)

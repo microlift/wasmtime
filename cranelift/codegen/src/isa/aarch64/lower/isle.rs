@@ -121,6 +121,45 @@ fn keeps_upper_lanes(dfg: &DataFlowGraph, vec: Value, val: Value, depth: usize) 
     keeps_upper_lanes(dfg, vec, first, depth)
 }
 
+/// See the constructor of this name in `inst.isle`; `use_afp` is the setting, under which
+/// FPCR.NEP makes scalar arithmetic keep the upper lanes instead.
+///
+/// The list leaves out operations that may lower to a vector instruction or to nothing, such
+/// as `fcopysign`, `bitcast` and `extractlane`, and everything that is not an instruction: the
+/// calling convention does not define the upper lanes of a parameter.
+fn clears_upper_lanes(dfg: &DataFlowGraph, val: Value, use_afp: bool) -> bool {
+    let Some(inst) = dfg.value_def(val).inst() else {
+        return false;
+    };
+    if !matches!(dfg.value_type(val), types::F32 | types::F64) {
+        return false;
+    }
+    match dfg.insts[inst].opcode() {
+        Opcode::Load | Opcode::Select => true,
+        Opcode::Fadd
+        | Opcode::Fsub
+        | Opcode::Fmul
+        | Opcode::Fdiv
+        | Opcode::Sqrt
+        | Opcode::Fma
+        | Opcode::Fmin
+        | Opcode::Fmax
+        | Opcode::Fneg
+        | Opcode::Fabs
+        | Opcode::Ceil
+        | Opcode::Floor
+        | Opcode::Trunc
+        | Opcode::Nearest
+        | Opcode::Rint
+        | Opcode::Nearbyint
+        | Opcode::Fpromote
+        | Opcode::Fdemote
+        | Opcode::FcvtFromSint
+        | Opcode::FcvtFromUint => !use_afp,
+        _ => false,
+    }
+}
+
 impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     isle_lower_prelude_methods!();
 
@@ -291,6 +330,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     fn keeps_upper_lanes(&mut self, vec: Value, val: Value) -> bool {
         self.backend.isa_flags.use_afp()
             && keeps_upper_lanes(self.lower_ctx.dfg(), vec, val, MAX_SCALAR_CHAIN)
+    }
+
+    fn clears_upper_lanes(&mut self, val: Value) -> bool {
+        clears_upper_lanes(self.lower_ctx.dfg(), val, self.backend.isa_flags.use_afp())
     }
 
     fn use_i8mm(&mut self, _: Inst) -> Option<()> {

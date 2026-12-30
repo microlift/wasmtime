@@ -162,3 +162,28 @@ block0(v0: f64x2, v1: i64):
 ;   mov v0.d[0], v4.d[0]
 ;   ret
 
+;; Under FPCR.NEP the addition keeps the upper lanes of its first operand, but a load
+;; still clears them.
+function %scalar_to_vector(f64, f64, i64) -> f64x2, f64x2 {
+block0(v0: f64, v1: f64, v2: i64):
+    v3 = fadd v0, v1
+    v4 = scalar_to_vector.f64x2 v3
+    v5 = load.f64 v2
+    v6 = scalar_to_vector.f64x2 v5
+    return v4, v6
+}
+
+; VCode:
+; block0:
+;   fadd d6, d0, d1
+;   ldr d1, [x0]
+;   fmov d0, d6
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fadd d6, d0, d1
+;   ldr d1, [x0] ; trap: heap_oob
+;   fmov d0, d6
+;   ret
+

@@ -322,6 +322,11 @@
 (rule -2 (lower (scalar_to_vector _ x @ (value_type (int_fits_in_32 _))))
       (mov_to_fpu (put_in_reg_zext32 x) (ScalarSize.Size32)))
 
+;; The instruction that made `x` cleared the rest of its register.
+(rule 1 (lower (scalar_to_vector _ x @ (value_type (ty_scalar_float _))))
+      (if-let true (clears_upper_lanes x))
+      x)
+
 ;;;; Rules for `vall_true` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; cmeq vtmp.2d, vm.2d, #0

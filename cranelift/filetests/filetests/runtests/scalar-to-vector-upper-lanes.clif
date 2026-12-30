@@ -1,0 +1,145 @@
+test interpret
+test run
+set opt_level=speed
+target aarch64
+target x86_64
+target s390x
+target riscv64 has_v
+
+;; The upper lanes are zero even when the operand's register had others.
+
+function %fadd(f64x2, f64x2) -> i64x2 {
+block0(v0: f64x2, v1: f64x2):
+    v2 = extractlane v0, 0
+    v3 = extractlane v1, 0
+    v4 = fadd v2, v3
+    v5 = scalar_to_vector.f64x2 v4
+    v6 = bitcast.i64x2 little v5
+    return v6
+}
+; run: %fadd([0x1.8p2 0x1.0p0], [0x1.0p1 0x1.0p0]) == [4620693217682128896 0]
+
+function %fsub(f64x2, f64x2) -> i64x2 {
+block0(v0: f64x2, v1: f64x2):
+    v2 = extractlane v0, 0
+    v3 = extractlane v1, 0
+    v4 = fsub v2, v3
+    v5 = scalar_to_vector.f64x2 v4
+    v6 = bitcast.i64x2 little v5
+    return v6
+}
+; run: %fsub([0x1.8p2 0x1.0p0], [0x1.0p1 0x1.0p0]) == [4616189618054758400 0]
+
+function %fmul(f64x2, f64x2) -> i64x2 {
+block0(v0: f64x2, v1: f64x2):
+    v2 = extractlane v0, 0
+    v3 = extractlane v1, 0
+    v4 = fmul v2, v3
+    v5 = scalar_to_vector.f64x2 v4
+    v6 = bitcast.i64x2 little v5
+    return v6
+}
+; run: %fmul([0x1.8p2 0x1.0p0], [0x1.0p1 0x1.0p0]) == [4622945017495814144 0]
+
+function %fdiv(f64x2, f64x2) -> i64x2 {
+block0(v0: f64x2, v1: f64x2):
+    v2 = extractlane v0, 0
+    v3 = extractlane v1, 0
+    v4 = fdiv v2, v3
+    v5 = scalar_to_vector.f64x2 v4
+    v6 = bitcast.i64x2 little v5
+    return v6
+}
+; run: %fdiv([0x1.8p2 0x1.0p0], [0x1.0p1 0x1.0p0]) == [4613937818241073152 0]
+
+function %fmin(f64x2, f64x2) -> i64x2 {
+block0(v0: f64x2, v1: f64x2):
+    v2 = extractlane v0, 0
+    v3 = extractlane v1, 0
+    v4 = fmin v2, v3
+    v5 = scalar_to_vector.f64x2 v4
+    v6 = bitcast.i64x2 little v5
+    return v6
+}
+; run: %fmin([0x1.8p2 0x1.0p0], [0x1.0p1 0x1.0p0]) == [4611686018427387904 0]
+
+function %fmax(f64x2, f64x2) -> i64x2 {
+block0(v0: f64x2, v1: f64x2):
+    v2 = extractlane v0, 0
+    v3 = extractlane v1, 0
+    v4 = fmax v2, v3
+    v5 = scalar_to_vector.f64x2 v4
+    v6 = bitcast.i64x2 little v5
+    return v6
+}
+; run: %fmax([0x1.8p2 0x1.0p0], [0x1.0p1 0x1.0p0]) == [4618441417868443648 0]
+
+function %sqrt(f32x4) -> i32x4 {
+block0(v0: f32x4):
+    v1 = extractlane v0, 0
+    v2 = sqrt v1
+    v3 = scalar_to_vector.f32x4 v2
+    v4 = bitcast.i32x4 little v3
+    return v4
+}
+; run: %sqrt([0x1.2p1 0x1.0p0 0x1.0p0 0x1.0p0]) == [1069547520 0 0 0]
+
+function %fneg(f32x4) -> i32x4 {
+block0(v0: f32x4):
+    v1 = extractlane v0, 0
+    v2 = fneg v1
+    v3 = scalar_to_vector.f32x4 v2
+    v4 = bitcast.i32x4 little v3
+    return v4
+}
+; run: %fneg([0x1.2p1 0x1.0p0 0x1.0p0 0x1.0p0]) == [-1072693248 0 0 0]
+
+function %fabs(f32x4) -> i32x4 {
+block0(v0: f32x4):
+    v1 = extractlane v0, 0
+    v2 = fabs v1
+    v3 = scalar_to_vector.f32x4 v2
+    v4 = bitcast.i32x4 little v3
+    return v4
+}
+; run: %fabs([0x1.2p1 0x1.0p0 0x1.0p0 0x1.0p0]) == [1074790400 0 0 0]
+
+function %ceil(f32x4) -> i32x4 {
+block0(v0: f32x4):
+    v1 = extractlane v0, 0
+    v2 = ceil v1
+    v3 = scalar_to_vector.f32x4 v2
+    v4 = bitcast.i32x4 little v3
+    return v4
+}
+; run: %ceil([0x1.2p1 0x1.0p0 0x1.0p0 0x1.0p0]) == [1077936128 0 0 0]
+
+function %floor(f32x4) -> i32x4 {
+block0(v0: f32x4):
+    v1 = extractlane v0, 0
+    v2 = floor v1
+    v3 = scalar_to_vector.f32x4 v2
+    v4 = bitcast.i32x4 little v3
+    return v4
+}
+; run: %floor([0x1.2p1 0x1.0p0 0x1.0p0 0x1.0p0]) == [1073741824 0 0 0]
+
+function %trunc(f32x4) -> i32x4 {
+block0(v0: f32x4):
+    v1 = extractlane v0, 0
+    v2 = trunc v1
+    v3 = scalar_to_vector.f32x4 v2
+    v4 = bitcast.i32x4 little v3
+    return v4
+}
+; run: %trunc([0x1.2p1 0x1.0p0 0x1.0p0 0x1.0p0]) == [1073741824 0 0 0]
+
+function %nearest(f32x4) -> i32x4 {
+block0(v0: f32x4):
+    v1 = extractlane v0, 0
+    v2 = nearest v1
+    v3 = scalar_to_vector.f32x4 v2
+    v4 = bitcast.i32x4 little v3
+    return v4
+}
+; run: %nearest([0x1.2p1 0x1.0p0 0x1.0p0 0x1.0p0]) == [1073741824 0 0 0]
