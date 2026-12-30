@@ -341,6 +341,8 @@ pub struct MachBuffer<I: VCodeInst> {
     pending_constants_size: CodeOffset,
     /// Traps that must be emitted at some point.
     pending_traps: SmallVec<[MachLabelTrap; 16]>,
+    /// Unlikely code that must be emitted at some point.
+    pending_cold: Vec<MachLabelCold<I>>,
     /// Fixups that haven't yet been flushed into `fixup_records` below and may
     /// be related to branches that are chomped. These all get added to
     /// `fixup_records` during island emission.
@@ -578,6 +580,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             pending_constants: SmallVec::new(),
             pending_constants_size: 0,
             pending_traps: SmallVec::new(),
+            pending_cold: Vec::new(),
             pending_fixup_records: SmallVec::new(),
             pending_fixup_deadline: u32::MAX,
             fixup_records: Default::default(),
@@ -1362,6 +1365,27 @@ impl<I: VCodeInst> MachBuffer<I> {
         label
     }
 
+    /// Emit unlikely code in the next island, and return the label it will have.
+    ///
+    /// `code` must end in a branch of kind `resume_kind` to `resume`, with no offset filled
+    /// in. It must not trap: what is known at an instruction is not known in its cold code.
+    pub fn defer_cold(
+        &mut self,
+        code: &[u8],
+        resume: MachLabel,
+        resume_kind: I::LabelUse,
+    ) -> MachLabel {
+        let label = self.get_label();
+        self.pending_cold.push(MachLabelCold {
+            label,
+            code: SmallVec::from_slice(code),
+            resume,
+            resume_kind,
+            loc: self.cur_srcloc.map(|(_start, loc)| loc),
+        });
+        label
+    }
+
     /// Is an island needed within the next N bytes?
     pub fn island_needed(&self, distance: CodeOffset) -> bool {
         let deadline = match self.fixup_records.peek() {
@@ -1394,7 +1418,8 @@ impl<I: VCodeInst> MachBuffer<I> {
         let island_worst_case_size = max_veneer_count
             .saturating_mul(I::LabelUse::worst_case_veneer_size())
             + self.pending_constants_size
-            + (self.pending_traps.len() * I::TRAP_OPCODE.len()) as u32;
+            + (self.pending_traps.len() * I::TRAP_OPCODE.len()) as u32
+            + (self.pending_cold.len() * MAX_COLD_SIZE) as u32;
         self.cur_offset()
             .saturating_add(distance)
             .saturating_add(island_worst_case_size)
@@ -1511,6 +1536,20 @@ impl<I: VCodeInst> MachBuffer<I> {
             self.add_trap(code);
             self.put_data(I::TRAP_OPCODE);
             if loc.is_some() {
+                self.end_srcloc();
+            }
+        }
+
+        for cold in mem::take(&mut self.pending_cold) {
+            if let Some(loc) = cold.loc {
+                self.start_srcloc(loc);
+            }
+            self.align_to(I::LabelUse::ALIGN);
+            self.bind_label(cold.label, ctrl_plane);
+            self.put_data(&cold.code);
+            let branch = self.cur_offset() - cold.resume_kind.patch_size();
+            self.use_label_at_offset(branch, cold.resume, cold.resume_kind);
+            if cold.loc.is_some() {
                 self.end_srcloc();
             }
         }
@@ -1662,6 +1701,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     ) {
         while !self.pending_constants.is_empty()
             || !self.pending_traps.is_empty()
+            || !self.pending_cold.is_empty()
             || !self.fixup_records.is_empty()
             || !self.pending_fixup_records.is_empty()
         {
@@ -2149,6 +2189,20 @@ struct MachLabelTrap {
     /// The code associated with this trap.
     code: TrapCode,
     /// An optional source location to assign for this trap.
+    loc: Option<RelSourceLoc>,
+}
+
+/// The most bytes of code [`MachBuffer::defer_cold`] takes.
+const MAX_COLD_SIZE: usize = 8;
+
+/// Unlikely code that is deferred to the next time an island is emitted.
+struct MachLabelCold<I: VCodeInst> {
+    /// This label will refer to the code's offset.
+    label: MachLabel,
+    code: SmallVec<[u8; MAX_COLD_SIZE]>,
+    /// Where the branch that ends `code` goes.
+    resume: MachLabel,
+    resume_kind: I::LabelUse,
     loc: Option<RelSourceLoc>,
 }
 
