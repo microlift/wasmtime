@@ -142,11 +142,11 @@ pub(crate) fn define() -> SettingGroup {
             With this setting, every floating-point instruction that rounds or
             that can raise an exception instead reads and updates the environment
             in program order: it is evaluated at run time, and is not merged,
-            hoisted or deleted. The exception is an `fcmp` whose result is unused,
-            which may still be dropped; `fcmp_raise` is not.
-
-            Conditions decided by a floating-point comparison do not move across
-            an instruction or call that may change the environment.
+            hoisted or deleted. The exception is an `fcmp`, which may be made
+            where its result is used instead, and so not at all on a path that
+            does not use it. It does not move across a call or an instruction
+            that may change the environment or read the exception flags. Use
+            `fcmp_raise` to raise its exceptions regardless.
 
             This is required to use `swap_fp_control` and `swap_fp_status`
             meaningfully.

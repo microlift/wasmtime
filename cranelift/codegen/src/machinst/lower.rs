@@ -7,8 +7,8 @@
 
 use crate::entity::SecondaryMap;
 use crate::inst_predicates::{
-    has_lowering_side_effect, is_constant_64bit, may_write_fp_environment,
-    must_lower_even_if_unused,
+    ends_fp_environment_epoch, has_lowering_side_effect, is_constant_64bit,
+    must_lower_even_if_unused, visit_block_succs,
 };
 use crate::ir::{
     ArgumentPurpose, Block, BlockArg, Constant, ConstantData, DataFlowGraph, ExternalName,
@@ -236,10 +236,10 @@ pub struct Lower<'func, I: VCodeInst> {
     /// can only be one register each.
     try_call_payloads: FxHashMap<Inst, SmallVec<[Writable<Reg>; 2]>>,
 
-    /// With the `preserve_fp_environment` setting, a number for each instruction that
-    /// changes at every block start and after every instruction that may write the
-    /// floating-point environment. `None` when nothing in the function writes it.
-    fp_environment_epochs: Option<SecondaryMap<Inst, u32>>,
+    /// With the `preserve_fp_environment` setting, the epoch of the floating-point
+    /// environment that each instruction runs in. `None` when nothing in the
+    /// function writes the environment or reads its exception flags.
+    fp_environment_epochs: Option<SecondaryMap<Inst, FpEpoch>>,
 
     /// The register to use for GetPinnedReg, if any, on this architecture.
     pinned_reg: Option<Reg>,
@@ -503,7 +503,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
         let value_ir_uses = compute_use_states(f, sret_param);
         let fp_environment_epochs = preserve_fp_environment
-            .then(|| compute_fp_environment_epochs(f))
+            .then(|| compute_fp_environment_epochs(f, vcode.block_order()))
             .flatten();
 
         Ok(Lower {
@@ -1414,22 +1414,96 @@ fn map_to_first_result(f: &Function, val: Value) -> Value {
     }
 }
 
+/// Where the state of the floating-point environment last came from.
+///
+/// This is SSA construction for a single variable, written by every instruction that
+/// ends an epoch. If a value's definition and one of its uses are in the same epoch,
+/// then no path between them ends one: such a path would have to pass the origin
+/// again to get back to this epoch, and would reach the use from there without
+/// passing the definition, which dominates it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FpEpoch {
+    /// The state on entry to the function.
+    #[default]
+    Entry,
+    /// The state after this instruction.
+    After(Inst),
+    /// Several states meet at the start of this block.
+    Merged(Block),
+}
+
 /// See [`Lower::fp_environment_epochs`].
-fn compute_fp_environment_epochs(f: &Function) -> Option<SecondaryMap<Inst, u32>> {
-    let mut epochs = SecondaryMap::with_capacity(f.dfg.num_insts());
-    let mut epoch = 0;
-    let mut written = false;
-    for block in f.layout.blocks() {
-        epoch += 1;
-        for inst in f.layout.block_insts(block) {
-            epochs[inst] = epoch;
-            if may_write_fp_environment(f.dfg.insts[inst].opcode()) {
-                epoch += 1;
-                written = true;
+fn compute_fp_environment_epochs(
+    f: &Function,
+    block_order: &BlockLoweringOrder,
+) -> Option<SecondaryMap<Inst, FpEpoch>> {
+    let last_end = |block: Block| {
+        f.layout
+            .block_insts(block)
+            .rev()
+            .find(|&inst| ends_fp_environment_epoch(f.dfg.insts[inst].opcode()))
+    };
+    // Reachable blocks, in an order that visits predecessors first except in loops.
+    let blocks: Vec<Block> = block_order
+        .lowered_order()
+        .iter()
+        .filter_map(|lb| lb.orig_block())
+        .collect();
+    let mut ends: SecondaryMap<Block, Option<Inst>> = SecondaryMap::new();
+    let mut any = false;
+    for &block in &blocks {
+        ends[block] = last_end(block);
+        any |= ends[block].is_some();
+    }
+    if !any {
+        return None;
+    }
+
+    let mut preds: SecondaryMap<Block, SmallVec<[Block; 4]>> = SecondaryMap::new();
+    for &block in &blocks {
+        visit_block_succs(f, block, |_, succ, _| preds[succ].push(block));
+    }
+
+    // `None` is a block that has not been reached, whose state cannot disagree yet.
+    let mut starts: SecondaryMap<Block, Option<FpEpoch>> = SecondaryMap::new();
+    let entry = f.layout.entry_block().expect("a function has a block");
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &block in &blocks {
+            let merged = Some(FpEpoch::Merged(block));
+            // Never undone, so that this terminates.
+            if starts[block] == merged {
+                continue;
+            }
+            let mut start = (block == entry).then_some(FpEpoch::Entry);
+            for &pred in &preds[block] {
+                let end = ends[pred].map(FpEpoch::After).or(starts[pred]);
+                match (start, end) {
+                    (_, None) => {}
+                    (None, Some(_)) => start = end,
+                    (Some(a), Some(b)) if a == b => {}
+                    _ => start = merged,
+                }
+            }
+            if starts[block] != start {
+                starts[block] = start;
+                changed = true;
             }
         }
     }
-    written.then_some(epochs)
+
+    let mut epochs = SecondaryMap::with_capacity(f.dfg.num_insts());
+    for &block in &blocks {
+        let mut epoch = starts[block].expect("a reachable block has a reachable predecessor");
+        for inst in f.layout.block_insts(block) {
+            epochs[inst] = epoch;
+            if ends_fp_environment_epoch(f.dfg.insts[inst].opcode()) {
+                epoch = FpEpoch::After(inst);
+            }
+        }
+    }
+    Some(epochs)
 }
 
 /// Pre-analysis: compute `value_ir_uses`. See comment on

@@ -21,9 +21,14 @@ pub(crate) fn has_memory_fence_semantics(op: Opcode) -> bool {
     }
 }
 
-/// May this opcode write the floating-point control or status register?
-pub(crate) fn may_write_fp_environment(op: Opcode) -> bool {
-    op.is_call() || matches!(op, Opcode::SwapFpControl | Opcode::SwapFpStatus)
+/// Must the effects of a floating-point comparison stay on one side of this opcode,
+/// because it may write the floating-point environment or read the exception flags?
+pub(crate) fn ends_fp_environment_epoch(op: Opcode) -> bool {
+    op.is_call()
+        || matches!(
+            op,
+            Opcode::SwapFpControl | Opcode::SwapFpStatus | Opcode::GetFpStatus
+        )
 }
 
 /// Test whether the given opcode is unsafe to even consider as side-effect-free.

@@ -379,3 +379,162 @@ block0(v0: f32x4, v1: f64x2):
 ;   mov v1.16b, v16.16b
 ;   ret
 
+;; Without a change of the environment on the way, a comparison fuses with a use in
+;; another block, even when other blocks do change it.
+function %compare_fuses_across_blocks(f64, f64, i64) -> f64 {
+block0(v0: f64, v1: f64, v2: i64):
+    v3 = swap_fp_control v2
+    jump block1(v0)
+block1(v4: f64):
+    v5 = fadd v4, v1
+    v6 = fcmp lt v5, v1
+    brif v2, block2, block3
+block2:
+    v7 = select v6, v5, v1
+    jump block1(v7)
+block3:
+    v8 = swap_fp_control v3
+    return v5
+}
+
+; VCode:
+; block0:
+;   mrs x8, fpcr ; cmp x8, x0 ; b.eq 8 ; msr fpcr, x0
+;   b label1
+; block1:
+;   fadd d0, d0, d1
+;   cbnz x0, label2 ; b label3
+; block2:
+;   fcmp d0, d1
+;   fcsel d0, d0, d1, mi
+;   b label1
+; block3:
+;   mrs x12, fpcr ; cmp x12, x8 ; b.eq 8 ; msr fpcr, x8
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   mrs x8, fpcr
+;   cmp x8, x0
+;   b.eq #0x10
+;   msr fpcr, x0
+; block1: ; offset 0x10
+;   fadd d0, d0, d1
+;   cbz x0, #0x24
+; block2: ; offset 0x18
+;   fcmp d0, d1
+;   fcsel d0, d0, d1, mi
+;   b #0x10
+; block3: ; offset 0x24
+;   mrs x12, fpcr
+;   cmp x12, x8
+;   b.eq #0x34
+;   msr fpcr, x8
+;   ret
+
+;; Only one of the paths to the use changes the environment.
+function %compare_does_not_fuse_after_a_merge(f64, f64, i64) -> f64 {
+block0(v0: f64, v1: f64, v2: i64):
+    v3 = fcmp lt v0, v1
+    brif v2, block1, block2
+block1:
+    v4 = swap_fp_control v2
+    jump block2
+block2:
+    v5 = select v3, v0, v1
+    return v5
+}
+
+; VCode:
+; block0:
+;   fcmp d0, d1
+;   cset x7, mi
+;   cbnz x0, label2 ; b label1
+; block1:
+;   b label3
+; block2:
+;   mrs x9, fpcr ; cmp x9, x0 ; b.eq 8 ; msr fpcr, x0
+;   b label3
+; block3:
+;   ands wzr, w7, #255
+;   fcsel d0, d0, d1, ne
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fcmp d0, d1
+;   cset x7, mi
+;   cbz x0, #0x1c
+; block1: ; offset 0xc
+;   mrs x9, fpcr
+;   cmp x9, x0
+;   b.eq #0x1c
+;   msr fpcr, x0
+; block2: ; offset 0x1c
+;   tst w7, #0xff
+;   fcsel d0, d0, d1, ne
+;   ret
+
+;; The environment changes between the comparison and its use in every iteration but
+;; the first.
+function %compare_does_not_fuse_into_a_loop_that_swaps(f64, f64, i64) {
+block0(v0: f64, v1: f64, v2: i64):
+    v3 = fcmp lt v0, v1
+    jump block1(v0)
+block1(v4: f64):
+    v5 = select v3, v4, v1
+    v6 = swap_fp_control v2
+    jump block1(v5)
+}
+
+; VCode:
+; block0:
+;   fcmp d0, d1
+;   cset x8, mi
+;   b label1
+; block1:
+;   mrs x9, fpcr ; cmp x9, x0 ; b.eq 8 ; msr fpcr, x0
+;   ands wzr, w8, #255
+;   fcsel d0, d0, d1, ne
+;   b label1
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fcmp d0, d1
+;   cset x8, mi
+; block1: ; offset 0x8
+;   mrs x9, fpcr
+;   cmp x9, x0
+;   b.eq #0x18
+;   msr fpcr, x0
+;   tst w8, #0xff
+;   fcsel d0, d0, d1, ne
+;   b #8
+
+;; Making the comparison after its flags are read would hide them.
+function %compare_stays_before_a_status_read(f64, f64) -> f64, i64 {
+block0(v0: f64, v1: f64):
+    v2 = fcmp lt v0, v1
+    v3 = get_fp_status
+    v4 = select v2, v0, v1
+    return v4, v3
+}
+
+; VCode:
+; block0:
+;   fcmp d0, d1
+;   cset x6, mi
+;   mrs x0, fpsr
+;   ands wzr, w6, #255
+;   fcsel d0, d0, d1, ne
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   fcmp d0, d1
+;   cset x6, mi
+;   mrs x0, fpsr
+;   tst w6, #0xff
+;   fcsel d0, d0, d1, ne
+;   ret
+
