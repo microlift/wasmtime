@@ -1,0 +1,29 @@
+test interpret
+test run
+target aarch64
+target aarch64 has_dotprod
+target x86_64 ssse3 has_sse41
+target riscv64 has_v
+target s390x
+
+function %udot(i32x4, i8x16, i8x16) -> i32x4 {
+block0(v0: i32x4, v1: i8x16, v2: i8x16):
+    v3 = uwiden_low v1
+    v4 = uwiden_low v2
+    v5 = imul v3, v4
+    v6 = uwiden_low v5
+    v7 = uwiden_high v5
+    v8 = iadd_pairwise v6, v7
+    v9 = uwiden_high v1
+    v10 = uwiden_high v2
+    v11 = imul v9, v10
+    v12 = uwiden_low v11
+    v13 = uwiden_high v11
+    v14 = iadd_pairwise v12, v13
+    v15 = iadd_pairwise v8, v14
+    v16 = iadd v15, v0
+    return v16
+}
+; run: %udot([1 2 3 4], [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16], [1 1 1 1 2 2 2 2 3 3 3 3 4 4 4 4]) == [11 54 129 236]
+; run: %udot([0 -1 0 0], 0xffffffffffffffffffffffffffffffff, 0xffffffffffffffffffffffffffffffff) == [260100 260099 260100 260100]
+; run: %udot([0 0 0 0], 0x80808080808080808080808080808080, 0xff00ff00ff00ff00ff00ff00ff00ff00) == [65280 65280 65280 65280]

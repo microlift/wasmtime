@@ -3371,6 +3371,8 @@ impl MachInstEmit for Inst {
                     // so it is baked into top11; only Q (from `size`) is variable.
                     // top11 (Q=0) | q<<9 with bit15_10 yields 0x4E809400 for .4S/.16B.
                     VecALUModOp::Sdot => (0b000_01110_10_0, 0b100101),
+                    // UDOT Vd.4S, Vn.16B, Vm.16B (FEAT_DotProd): SDOT with the U bit set.
+                    VecALUModOp::Udot => (0b001_01110_10_0, 0b100101),
                     // USDOT Vd.4S, Vn.16B, Vm.16B (FEAT_I8MM). Same shape as
                     // SDOT; only the opcode field differs.
                     VecALUModOp::Usdot => (0b000_01110_10_0, 0b100111),

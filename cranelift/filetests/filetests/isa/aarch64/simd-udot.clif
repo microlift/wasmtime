@@ -1,0 +1,74 @@
+test compile precise-output
+set unwind_info=false
+target aarch64 has_dotprod
+
+;; The dot-product tree with every widening unsigned contracts to one `udot`.
+function %udot_i8x16(i32x4, i8x16, i8x16) -> i32x4 {
+block0(v0: i32x4, v1: i8x16, v2: i8x16):
+    v3 = uwiden_low v1
+    v4 = uwiden_low v2
+    v5 = imul v3, v4
+    v6 = uwiden_low v5
+    v7 = uwiden_high v5
+    v8 = iadd_pairwise v6, v7
+    v9 = uwiden_high v1
+    v10 = uwiden_high v2
+    v11 = imul v9, v10
+    v12 = uwiden_low v11
+    v13 = uwiden_high v11
+    v14 = iadd_pairwise v12, v13
+    v15 = iadd_pairwise v8, v14
+    v16 = iadd v15, v0
+    return v16
+}
+
+; VCode:
+; block0:
+;   udot v0.4s, v0.4s, v1.4s, v2.4s
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   udot v0.4s, v1.16b, v2.16b
+;   ret
+
+;; Products read as signed are not those of `udot`.
+function %signed_products(i32x4, i8x16, i8x16) -> i32x4 {
+block0(v0: i32x4, v1: i8x16, v2: i8x16):
+    v3 = uwiden_low v1
+    v4 = uwiden_low v2
+    v5 = imul v3, v4
+    v6 = swiden_low v5
+    v7 = swiden_high v5
+    v8 = iadd_pairwise v6, v7
+    v9 = uwiden_high v1
+    v10 = uwiden_high v2
+    v11 = imul v9, v10
+    v12 = swiden_low v11
+    v13 = swiden_high v11
+    v14 = iadd_pairwise v12, v13
+    v15 = iadd_pairwise v8, v14
+    v16 = iadd v15, v0
+    return v16
+}
+
+; VCode:
+; block0:
+;   umull v16.8h, v1.8b, v2.8b
+;   saddlp v16.4s, v16.8h
+;   umull2 v17.8h, v1.16b, v2.16b
+;   saddlp v17.4s, v17.8h
+;   addp v16.4s, v16.4s, v17.4s
+;   add v0.4s, v16.4s, v0.4s
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   umull v16.8h, v1.8b, v2.8b
+;   saddlp v16.4s, v16.8h
+;   umull2 v17.8h, v1.16b, v2.16b
+;   saddlp v17.4s, v17.8h
+;   addp v16.4s, v16.4s, v17.4s
+;   add v0.4s, v16.4s, v0.4s
+;   ret
+

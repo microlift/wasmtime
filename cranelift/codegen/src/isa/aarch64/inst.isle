@@ -2072,6 +2072,8 @@
     (Fmls)
     ;; Signed integer dot product (FEAT_DotProd)
     (Sdot)
+    ;; Unsigned integer dot product (FEAT_DotProd)
+    (Udot)
     ;; Unsigned-by-signed integer dot product (FEAT_I8MM)
     (Usdot)
 ))
@@ -3875,6 +3877,12 @@
 (decl sdot (Reg Reg Reg) Reg)
 (rule (sdot acc a b)
       (vec_rrr_mod (VecALUModOp.Sdot) acc a b (VectorSize.Size32x4)))
+
+;; UDOT Vd.4S, Vn.16B, Vm.16B -- like `sdot`, but both sources are read as
+;; unsigned bytes.
+(decl udot (Reg Reg Reg) Reg)
+(rule (udot acc a b)
+      (vec_rrr_mod (VecALUModOp.Udot) acc a b (VectorSize.Size32x4)))
 
 ;; USDOT Vd.4S, Vn.16B, Vm.16B -- like `sdot`, but the first source is read as
 ;; unsigned bytes and the second as signed. `acc` is both source and
