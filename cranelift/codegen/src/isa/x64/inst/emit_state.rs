@@ -18,6 +18,9 @@ pub struct EmitState {
     /// Offset at which post-call debug tags for the call currently being
     /// emitted should be placed (i.e., the call's return address).
     pub(crate) post_call_debug_tag_offset: Option<CodeOffset>,
+
+    /// Where the routines that `Inst::ArmNan` has used so far will be.
+    pub(crate) arm_nan_routines: SmallVec<[(arm_nan::ArmNanRoutine, MachLabel); 1]>,
 }
 
 impl MachInstEmitState<Inst> for EmitState {
@@ -27,6 +30,7 @@ impl MachInstEmitState<Inst> for EmitState {
             ctrl_plane,
             frame_layout: abi.frame_layout().clone(),
             post_call_debug_tag_offset: None,
+            arm_nan_routines: SmallVec::new(),
         }
     }
 

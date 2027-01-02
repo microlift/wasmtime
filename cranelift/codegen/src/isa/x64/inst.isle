@@ -67,6 +67,20 @@
        ;; =========================================
        ;; Floating-point operations.
 
+       ;; Replaces the lanes of `result` that AArch64 would make a NaN. Scalars have one if `a`
+       ;; and `b` are unordered, and vectors if `a` and `b` have common bits. `x`, `y` and `z`
+       ;; are only read then, and may be spilled. Clobbers the condition flags.
+       (ArmNan (rule ArmNanRule)
+               (size OperandSize)
+               (packed bool)
+               (result Xmm)
+               (a Xmm)
+               (b Xmm)
+               (x Reg)
+               (y Reg)
+               (z Reg)
+               (dst WritableXmm))
+
        ;; Reads some bits of `MXCSR`. Clobbers the condition flags, as does
        ;; `SwapMxcsr`.
        (GetMxcsr (field MxcsrField)
@@ -347,6 +361,18 @@
        (External (inst AssemblerInst))))
 
 (type AssemblerInst extern (enum))
+
+;; How AArch64 chooses a NaN among the operands `x`, `y` and `z` of `ArmNan`.
+(type ArmNanRule
+      (enum
+        ;; That of `x`, then that of `y`
+        Operands
+        ;; The same, but a lone quiet NaN yields the other operand
+        Number
+        ;; That of `z`, `x`, then `y`, where `x` times `y` was added to `z`
+        Fused
+        ;; The same, for `-x` times `y`
+        FusedNegated))
 
 ;; The two registers that CLIF sees `MXCSR` as.
 (type MxcsrField
@@ -1642,6 +1668,21 @@
       (let ((dst WritableXmm (temp_writable_xmm))
             (size OperandSize (operand_size_of_type_32_64 ty))
             (_ Unit (emit (MInst.XmmMinMaxSeq size is_min lhs rhs dst))))
+        dst))
+
+;; `result` with the NaNs of AArch64, where a NaN in it or in `a` and `b` is what shows that
+;; there are any.
+(decl arm_nan (Type ArmNanRule Xmm Xmm Xmm Xmm Xmm Xmm) Xmm)
+(rule 1 (arm_nan (ty_scalar_float ty) rule result a b x y z)
+      (let ((dst WritableXmm (temp_writable_xmm))
+            (size OperandSize (operand_size_of_type_32_64 ty))
+            (_ Unit (emit (MInst.ArmNan rule size false result a b x y z dst))))
+        dst))
+(rule 0 (arm_nan ty @ (multi_lane _ _) rule result a b x y z)
+      (let ((dst WritableXmm (temp_writable_xmm))
+            (size OperandSize (operand_size_of_type_32_64 (lane_type ty)))
+            (nans Xmm (x64_cmpp ty a b (FcmpImm.Unordered)))
+            (_ Unit (emit (MInst.ArmNan rule size true result nans nans x y z dst))))
         dst))
 
 ;; Helpers for creating `MInst.GetMxcsr` and `MInst.SwapMxcsr`.

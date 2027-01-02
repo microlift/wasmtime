@@ -343,6 +343,8 @@ pub struct MachBuffer<I: VCodeInst> {
     pending_traps: SmallVec<[MachLabelTrap; 16]>,
     /// Unlikely code that must be emitted at some point.
     pending_cold: Vec<MachLabelCold<I>>,
+    /// The most bytes `pending_cold` can take, with its padding.
+    pending_cold_size: CodeOffset,
     /// Fixups that haven't yet been flushed into `fixup_records` below and may
     /// be related to branches that are chomped. These all get added to
     /// `fixup_records` during island emission.
@@ -581,6 +583,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             pending_constants_size: 0,
             pending_traps: SmallVec::new(),
             pending_cold: Vec::new(),
+            pending_cold_size: 0,
             pending_fixup_records: SmallVec::new(),
             pending_fixup_deadline: u32::MAX,
             fixup_records: Default::default(),
@@ -1367,20 +1370,20 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// Emit unlikely code in the next island, and return the label it will have.
     ///
-    /// `code` must end in a branch of kind `resume_kind` to `resume`, with no offset filled
-    /// in. It must not trap: what is known at an instruction is not known in its cold code.
+    /// `uses` are the offsets in `code` that refer to labels, in order and not filled in.
+    /// `code` must not fall through, nor trap: what is known at an instruction is not known
+    /// in its cold code.
     pub fn defer_cold(
         &mut self,
         code: &[u8],
-        resume: MachLabel,
-        resume_kind: I::LabelUse,
+        uses: &[(CodeOffset, MachLabel, I::LabelUse)],
     ) -> MachLabel {
         let label = self.get_label();
+        self.pending_cold_size += u32::try_from(code.len()).unwrap() + I::LabelUse::ALIGN - 1;
         self.pending_cold.push(MachLabelCold {
             label,
             code: SmallVec::from_slice(code),
-            resume,
-            resume_kind,
+            uses: SmallVec::from_slice(uses),
             loc: self.cur_srcloc.map(|(_start, loc)| loc),
         });
         label
@@ -1419,7 +1422,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             .saturating_mul(I::LabelUse::worst_case_veneer_size())
             + self.pending_constants_size
             + (self.pending_traps.len() * I::TRAP_OPCODE.len()) as u32
-            + (self.pending_cold.len() * MAX_COLD_SIZE) as u32;
+            + self.pending_cold_size;
         self.cur_offset()
             .saturating_add(distance)
             .saturating_add(island_worst_case_size)
@@ -1540,15 +1543,18 @@ impl<I: VCodeInst> MachBuffer<I> {
             }
         }
 
+        self.pending_cold_size = 0;
         for cold in mem::take(&mut self.pending_cold) {
             if let Some(loc) = cold.loc {
                 self.start_srcloc(loc);
             }
             self.align_to(I::LabelUse::ALIGN);
             self.bind_label(cold.label, ctrl_plane);
+            let start = self.cur_offset();
             self.put_data(&cold.code);
-            let branch = self.cur_offset() - cold.resume_kind.patch_size();
-            self.use_label_at_offset(branch, cold.resume, cold.resume_kind);
+            for (at, target, kind) in cold.uses {
+                self.use_label_at_offset(start + at, target, kind);
+            }
             if cold.loc.is_some() {
                 self.end_srcloc();
             }
@@ -2192,17 +2198,13 @@ struct MachLabelTrap {
     loc: Option<RelSourceLoc>,
 }
 
-/// The most bytes of code [`MachBuffer::defer_cold`] takes.
-const MAX_COLD_SIZE: usize = 8;
-
 /// Unlikely code that is deferred to the next time an island is emitted.
 struct MachLabelCold<I: VCodeInst> {
     /// This label will refer to the code's offset.
     label: MachLabel,
-    code: SmallVec<[u8; MAX_COLD_SIZE]>,
-    /// Where the branch that ends `code` goes.
-    resume: MachLabel,
-    resume_kind: I::LabelUse,
+    code: SmallVec<[u8; 64]>,
+    /// Where `code` refers to labels.
+    uses: SmallVec<[(CodeOffset, MachLabel, I::LabelUse); 2]>,
     loc: Option<RelSourceLoc>,
 }
 

@@ -444,6 +444,10 @@ pub trait TargetIsa: fmt::Display + Send + Sync {
     /// implemented for this ISA.
     fn has_x86_fmin_fmax_lowering(&self) -> bool;
 
+    /// Returns whether the CLIF `arm_select_nan`, `arm_fmin`, `arm_fmax`, `arm_fminnm`,
+    /// `arm_fmaxnm` and `arm_fma` instructions are implemented for this ISA.
+    fn has_arm_nan_lowering(&self) -> bool;
+
     /// Returns the mode of extension used for integer arguments smaller than
     /// the pointer width in function signatures.
     ///

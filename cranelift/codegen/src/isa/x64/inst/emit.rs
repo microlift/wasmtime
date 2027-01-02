@@ -3,7 +3,7 @@ use crate::ir::immediates::{Ieee32, Ieee64};
 use crate::isa::x64::external::{AsmInst, CraneliftRegisters, PairedGpr};
 use crate::isa::x64::inst::args::*;
 use crate::isa::x64::inst::*;
-use crate::isa::x64::lower::isle::generated_code::{Atomic128RmwSeqOp, AtomicRmwSeqOp};
+use crate::isa::x64::lower::isle::generated_code::{ArmNanRule, Atomic128RmwSeqOp, AtomicRmwSeqOp};
 use cranelift_assembler_x64 as asm;
 
 /// The stack space `MXCSR` moves through, which keeps the stack 8-byte aligned.
@@ -924,6 +924,59 @@ pub(crate) fn emit(
             // an instruction, such as `xor <tmp>, <tmp>`, that semantically
             // reads this undefined value but arithmetically produces the same
             // result regardless of its value.
+        }
+
+        Inst::ArmNan {
+            rule,
+            size,
+            packed,
+            result,
+            a,
+            b,
+            x,
+            y,
+            z,
+            dst,
+        } => {
+            let dst = dst.to_reg().to_reg();
+            debug_assert_eq!(result.to_reg(), dst);
+            let (check, found): (AsmInst, _) = match (packed, size) {
+                (true, _) => (asm::inst::vptest_rm::new(*a, *b).into(), CC::NZ),
+                (_, OperandSize::Size32) => (asm::inst::vucomiss_a::new(*a, *b).into(), CC::P),
+                _ => (asm::inst::vucomisd_a::new(*a, *b).into(), CC::P),
+            };
+            check.emit(sink, info, state);
+
+            let routine = (*rule, *size);
+            let known = state.arm_nan_routines.iter().find(|(r, _)| *r == routine);
+            let label = match known {
+                Some(&(_, label)) => label,
+                None => {
+                    let label = sink.defer_cold(&arm_nan::routine(routine), &[]);
+                    state.arm_nan_routines.push((routine, label));
+                    label
+                }
+            };
+            let operands = [z, x, y].map(|reg| match reg.to_spillslot() {
+                Some(slot) => {
+                    let layout = state.frame_layout();
+                    let offset = layout.spillslot_offset(slot);
+                    arm_nan::Operand::Stack(
+                        i32::try_from(offset).unwrap() + layout.sp_to_sized_stack_slots() as i32,
+                    )
+                }
+                None => arm_nan::Operand::Register(reg.to_real_reg().unwrap().hw_enc()),
+            });
+            let operands = match rule {
+                ArmNanRule::Operands | ArmNanRule::Number => &operands[1..],
+                ArmNanRule::Fused | ArmNanRule::FusedNegated => &operands[..],
+            };
+            let dst = dst.to_real_reg().unwrap().hw_enc();
+            let resume = sink.get_label();
+            let (code, uses) = arm_nan::call_routine(label, dst, operands, resume);
+            let cold = sink.defer_cold(&code, &uses);
+            one_way_jmp(sink, found, cold);
+            sink.bind_label(resume, state.ctrl_plane_mut());
         }
 
         Inst::GetMxcsr { field, dst } => {

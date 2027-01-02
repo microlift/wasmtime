@@ -20,6 +20,7 @@ use cranelift_assembler_x64 as asm;
 use smallvec::{SmallVec, smallvec};
 
 pub mod args;
+mod arm_nan;
 mod emit;
 mod emit_state;
 #[cfg(test)]
@@ -103,6 +104,7 @@ impl Inst {
             | Inst::CvtFloatToSintSeq { .. }
             | Inst::CvtFloatToUintSeq { .. }
             | Inst::CvtUint64ToFloatSeq { .. }
+            | Inst::ArmNan { .. }
             | Inst::GetMxcsr { .. }
             | Inst::SwapMxcsr { .. }
             | Inst::JmpCond { .. }
@@ -488,6 +490,31 @@ impl PrettyPrint for Inst {
                 let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
                 let op = ljustify("uninit".into());
                 format!("{op} {dst}")
+            }
+
+            Inst::ArmNan {
+                rule,
+                size,
+                packed,
+                result,
+                a,
+                b,
+                x,
+                y,
+                z,
+                dst,
+            } => {
+                let [result, a, b] = [result, a, b].map(|reg| pretty_print_reg(reg.to_reg(), 8));
+                let [x, y, z] = [x, y, z].map(|reg| match reg.to_spillslot() {
+                    Some(slot) => slot.to_string(),
+                    None => pretty_print_reg(*reg, 8),
+                });
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
+                let shape = if *packed { "packed" } else { "scalar" };
+                format!(
+                    "arm_nan {rule:?} {shape} f{} if {a}, {b}: {result}, {x}, {y}, {z}, {dst}",
+                    size.to_bits()
+                )
             }
 
             Inst::GetMxcsr { field, dst } => {
@@ -988,6 +1015,24 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             debug_assert!(src.to_reg().is_virtual());
             collector.reg_use(src);
             collector.reg_fixed_nonallocatable(*dst);
+        }
+        Inst::ArmNan {
+            result,
+            a,
+            b,
+            x,
+            y,
+            z,
+            dst,
+            ..
+        } => {
+            for reg in [result, a, b] {
+                collector.reg_use(reg);
+            }
+            for reg in [x, y, z] {
+                collector.any_use(reg);
+            }
+            collector.reg_reuse_def(dst, 0); // Reuse `result`.
         }
         Inst::GetMxcsr { dst, .. } => {
             collector.reg_def(dst);

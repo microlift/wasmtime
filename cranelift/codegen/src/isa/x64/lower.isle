@@ -5138,6 +5138,78 @@
 (rule (lower (x86_fmax $F32X4 x y)) (x64_maxps x y))
 (rule (lower (x86_fmax $F64X2 x y)) (x64_maxpd x y))
 
+;; Rules for AArch64 NaNs ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (arm_select_nan ty r x y))
+      (if-let true (use_fma))
+      (let ((r Xmm r)
+            (x Xmm x))
+        (arm_nan ty (ArmNanRule.Operands) r r r x y x)))
+
+(decl x86_min (Type Xmm Xmm) Xmm)
+(rule (x86_min $F32 x y) (x64_minss x y))
+(rule (x86_min $F64 x y) (x64_minsd x y))
+(rule (x86_min $F32X4 x y) (x64_minps x y))
+(rule (x86_min $F64X2 x y) (x64_minpd x y))
+
+(decl x86_max (Type Xmm Xmm) Xmm)
+(rule (x86_max $F32 x y) (x64_maxss x y))
+(rule (x86_max $F64 x y) (x64_maxsd x y))
+(rule (x86_max $F32X4 x y) (x64_maxps x y))
+(rule (x86_max $F64X2 x y) (x64_maxpd x y))
+
+;; The x86 operations return their second operand if both are zeros, so the two orders differ
+;; at most in the sign of a zero when there are no NaNs.
+(decl arm_min (Type ArmNanRule Xmm Xmm) Xmm)
+(rule (arm_min ty rule x y)
+      (let ((r Xmm (x64_orps (x86_min ty x y) (x86_min ty y x))))
+        (arm_nan ty rule r x y x y x)))
+(decl arm_max (Type ArmNanRule Xmm Xmm) Xmm)
+(rule (arm_max ty rule x y)
+      (let ((r Xmm (x64_andps (x86_max ty x y) (x86_max ty y x))))
+        (arm_nan ty rule r x y x y x)))
+
+(rule (lower (arm_fmin ty x y))
+      (if-let true (use_fma))
+      (arm_min ty (ArmNanRule.Operands) x y))
+(rule (lower (arm_fmax ty x y))
+      (if-let true (use_fma))
+      (arm_max ty (ArmNanRule.Operands) x y))
+(rule (lower (arm_fminnm ty x y))
+      (if-let true (use_fma))
+      (arm_min ty (ArmNanRule.Number) x y))
+(rule (lower (arm_fmaxnm ty x y))
+      (if-let true (use_fma))
+      (arm_max ty (ArmNanRule.Number) x y))
+
+;; All operands stay in registers, for the NaN to be chosen among them.
+(decl arm_fused (Type Xmm Xmm Xmm) Xmm)
+(rule (arm_fused $F32 x y z) (x64_vfmadd213_f32 x y z))
+(rule (arm_fused $F64 x y z) (x64_vfmadd213_f64 x y z))
+(rule (arm_fused $F32X4 x y z) (x64_vfmadd213_f32x4 x y z))
+(rule (arm_fused $F64X2 x y z) (x64_vfmadd213_f64x2 x y z))
+
+(decl arm_fused_negated (Type Xmm Xmm Xmm) Xmm)
+(rule (arm_fused_negated $F32 x y z) (x64_vfnmadd213_f32 x y z))
+(rule (arm_fused_negated $F64 x y z) (x64_vfnmadd213_f64 x y z))
+(rule (arm_fused_negated $F32X4 x y z) (x64_vfnmadd213_f32x4 x y z))
+(rule (arm_fused_negated $F64X2 x y z) (x64_vfnmadd213_f64x2 x y z))
+
+(rule 0 (lower (arm_fma ty x y z))
+      (if-let true (use_fma))
+      (let ((x Xmm x)
+            (y Xmm y)
+            (z Xmm z)
+            (r Xmm (arm_fused ty x y z)))
+        (arm_nan ty (ArmNanRule.Fused) r r r x y z)))
+(rule 1 (lower (arm_fma ty (fneg _ x) y z))
+      (if-let true (use_fma))
+      (let ((x Xmm x)
+            (y Xmm y)
+            (z Xmm z)
+            (r Xmm (arm_fused_negated ty x y z)))
+        (arm_nan ty (ArmNanRule.FusedNegated) r r r x y z)))
+
 ;; The conversion rounds, and yields the most negative integer when it is
 ;; invalid. Converting back is exact.
 (rule (lower (x86_rint_i32 (ty_scalar_float ty) x))

@@ -2385,7 +2385,7 @@ impl MachInstEmit for Inst {
                     let mut barrier = [0; 8];
                     barrier[..4].copy_from_slice(&enc_dmb_ishld().to_le_bytes());
                     barrier[4..].copy_from_slice(&enc_jump26(0b000101, 0).to_le_bytes());
-                    let misaligned = sink.defer_cold(&barrier, done, LabelUse::Branch26);
+                    let misaligned = sink.defer_cold(&barrier, &[(4, done, LabelUse::Branch26)]);
                     branch_if_misaligned(sink, base, ty, misaligned, emit_info, state);
                 }
                 let part = ty.bytes().min(ORDERED_BYTES);

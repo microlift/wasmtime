@@ -1,0 +1,374 @@
+test run
+target x86_64 has_sse3 has_ssse3 has_sse41 has_sse42 has_avx has_fma
+set opt_level=speed
+target x86_64 has_sse3 has_ssse3 has_sse41 has_sse42 has_avx has_fma
+set regalloc_algorithm=single_pass
+target x86_64 has_sse3 has_ssse3 has_sse41 has_sse42 has_avx has_fma
+
+;; Lanes are the bits of single-precision numbers, whose NaNs are quiet 0x7fc00001 and
+;; 0xffc00002, and signaling 0x7f800003 and 0xff800004.
+
+function %add_scalar(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v10 = bitcast.f32 v0
+    v11 = bitcast.f32 v1
+    v19 = fadd v10, v11
+    v20 = arm_select_nan v19, v10, v11
+    v21 = bitcast.i32 v20
+    return v21
+}
+
+; run: %add_scalar(0x3f800000, 0x40000000) == 0x40400000
+; run: %add_scalar(0x7fc00001, 0x3f800000) == 0x7fc00001
+; run: %add_scalar(0x3f800000, 0xffc00002) == 0xffc00002
+; run: %add_scalar(0x7fc00001, 0xffc00002) == 0x7fc00001
+; run: %add_scalar(0x7fc00001, 0xff800004) == 0xffc00004
+; run: %add_scalar(0x7f800003, 0xff800004) == 0x7fc00003
+; run: %add_scalar(0x7f800003, 0x3f800000) == 0x7fc00003
+; run: %add_scalar(0x7f800000, 0xff800000) == 0x7fc00000
+; run: %add_scalar(0x00000000, 0x80000000) == 0x00000000
+; run: %add_scalar(0x80000000, 0x00000000) == 0x00000000
+; run: %add_scalar(0x40000000, 0x3f800000) == 0x40400000
+; run: %add_scalar(0xffc00002, 0x7f800003) == 0x7fc00003
+
+function %add_packed(i32x4, i32x4) -> i32x4 {
+block0(v0: i32x4, v1: i32x4):
+    v10 = bitcast.f32x4 little v0
+    v11 = bitcast.f32x4 little v1
+    v19 = fadd v10, v11
+    v20 = arm_select_nan v19, v10, v11
+    v21 = bitcast.i32x4 little v20
+    return v21
+}
+
+; run: %add_packed(0x7fc000013f8000007fc000013f800000, 0xffc00002ffc000023f80000040000000) == 0x7fc00001ffc000027fc0000140400000
+; run: %add_packed(0x7f8000007f8000037f8000037fc00001, 0xff8000003f800000ff800004ff800004) == 0x7fc000007fc000037fc00003ffc00004
+; run: %add_packed(0xffc00002400000008000000000000000, 0x7f8000033f8000000000000080000000) == 0x7fc00003404000000000000000000000
+
+function %fmin_scalar(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v10 = bitcast.f32 v0
+    v11 = bitcast.f32 v1
+    v20 = arm_fmin v10, v11
+    v21 = bitcast.i32 v20
+    return v21
+}
+
+; run: %fmin_scalar(0x3f800000, 0x40000000) == 0x3f800000
+; run: %fmin_scalar(0x7fc00001, 0x3f800000) == 0x7fc00001
+; run: %fmin_scalar(0x3f800000, 0xffc00002) == 0xffc00002
+; run: %fmin_scalar(0x7fc00001, 0xffc00002) == 0x7fc00001
+; run: %fmin_scalar(0x7fc00001, 0xff800004) == 0xffc00004
+; run: %fmin_scalar(0x7f800003, 0xff800004) == 0x7fc00003
+; run: %fmin_scalar(0x7f800003, 0x3f800000) == 0x7fc00003
+; run: %fmin_scalar(0x7f800000, 0xff800000) == 0xff800000
+; run: %fmin_scalar(0x00000000, 0x80000000) == 0x80000000
+; run: %fmin_scalar(0x80000000, 0x00000000) == 0x80000000
+; run: %fmin_scalar(0x40000000, 0x3f800000) == 0x3f800000
+; run: %fmin_scalar(0xffc00002, 0x7f800003) == 0x7fc00003
+
+function %fmin_packed(i32x4, i32x4) -> i32x4 {
+block0(v0: i32x4, v1: i32x4):
+    v10 = bitcast.f32x4 little v0
+    v11 = bitcast.f32x4 little v1
+    v20 = arm_fmin v10, v11
+    v21 = bitcast.i32x4 little v20
+    return v21
+}
+
+; run: %fmin_packed(0x7fc000013f8000007fc000013f800000, 0xffc00002ffc000023f80000040000000) == 0x7fc00001ffc000027fc000013f800000
+; run: %fmin_packed(0x7f8000007f8000037f8000037fc00001, 0xff8000003f800000ff800004ff800004) == 0xff8000007fc000037fc00003ffc00004
+; run: %fmin_packed(0xffc00002400000008000000000000000, 0x7f8000033f8000000000000080000000) == 0x7fc000033f8000008000000080000000
+
+function %fmax_scalar(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v10 = bitcast.f32 v0
+    v11 = bitcast.f32 v1
+    v20 = arm_fmax v10, v11
+    v21 = bitcast.i32 v20
+    return v21
+}
+
+; run: %fmax_scalar(0x3f800000, 0x40000000) == 0x40000000
+; run: %fmax_scalar(0x7fc00001, 0x3f800000) == 0x7fc00001
+; run: %fmax_scalar(0x3f800000, 0xffc00002) == 0xffc00002
+; run: %fmax_scalar(0x7fc00001, 0xffc00002) == 0x7fc00001
+; run: %fmax_scalar(0x7fc00001, 0xff800004) == 0xffc00004
+; run: %fmax_scalar(0x7f800003, 0xff800004) == 0x7fc00003
+; run: %fmax_scalar(0x7f800003, 0x3f800000) == 0x7fc00003
+; run: %fmax_scalar(0x7f800000, 0xff800000) == 0x7f800000
+; run: %fmax_scalar(0x00000000, 0x80000000) == 0x00000000
+; run: %fmax_scalar(0x80000000, 0x00000000) == 0x00000000
+; run: %fmax_scalar(0x40000000, 0x3f800000) == 0x40000000
+; run: %fmax_scalar(0xffc00002, 0x7f800003) == 0x7fc00003
+
+function %fmax_packed(i32x4, i32x4) -> i32x4 {
+block0(v0: i32x4, v1: i32x4):
+    v10 = bitcast.f32x4 little v0
+    v11 = bitcast.f32x4 little v1
+    v20 = arm_fmax v10, v11
+    v21 = bitcast.i32x4 little v20
+    return v21
+}
+
+; run: %fmax_packed(0x7fc000013f8000007fc000013f800000, 0xffc00002ffc000023f80000040000000) == 0x7fc00001ffc000027fc0000140000000
+; run: %fmax_packed(0x7f8000007f8000037f8000037fc00001, 0xff8000003f800000ff800004ff800004) == 0x7f8000007fc000037fc00003ffc00004
+; run: %fmax_packed(0xffc00002400000008000000000000000, 0x7f8000033f8000000000000080000000) == 0x7fc00003400000000000000000000000
+
+function %fminnm_scalar(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v10 = bitcast.f32 v0
+    v11 = bitcast.f32 v1
+    v20 = arm_fminnm v10, v11
+    v21 = bitcast.i32 v20
+    return v21
+}
+
+; run: %fminnm_scalar(0x3f800000, 0x40000000) == 0x3f800000
+; run: %fminnm_scalar(0x7fc00001, 0x3f800000) == 0x3f800000
+; run: %fminnm_scalar(0x3f800000, 0xffc00002) == 0x3f800000
+; run: %fminnm_scalar(0x7fc00001, 0xffc00002) == 0x7fc00001
+; run: %fminnm_scalar(0x7fc00001, 0xff800004) == 0xffc00004
+; run: %fminnm_scalar(0x7f800003, 0xff800004) == 0x7fc00003
+; run: %fminnm_scalar(0x7f800003, 0x3f800000) == 0x7fc00003
+; run: %fminnm_scalar(0x7f800000, 0xff800000) == 0xff800000
+; run: %fminnm_scalar(0x00000000, 0x80000000) == 0x80000000
+; run: %fminnm_scalar(0x80000000, 0x00000000) == 0x80000000
+; run: %fminnm_scalar(0x40000000, 0x3f800000) == 0x3f800000
+; run: %fminnm_scalar(0xffc00002, 0x7f800003) == 0x7fc00003
+
+function %fminnm_packed(i32x4, i32x4) -> i32x4 {
+block0(v0: i32x4, v1: i32x4):
+    v10 = bitcast.f32x4 little v0
+    v11 = bitcast.f32x4 little v1
+    v20 = arm_fminnm v10, v11
+    v21 = bitcast.i32x4 little v20
+    return v21
+}
+
+; run: %fminnm_packed(0x7fc000013f8000007fc000013f800000, 0xffc00002ffc000023f80000040000000) == 0x7fc000013f8000003f8000003f800000
+; run: %fminnm_packed(0x7f8000007f8000037f8000037fc00001, 0xff8000003f800000ff800004ff800004) == 0xff8000007fc000037fc00003ffc00004
+; run: %fminnm_packed(0xffc00002400000008000000000000000, 0x7f8000033f8000000000000080000000) == 0x7fc000033f8000008000000080000000
+
+function %fmaxnm_scalar(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v10 = bitcast.f32 v0
+    v11 = bitcast.f32 v1
+    v20 = arm_fmaxnm v10, v11
+    v21 = bitcast.i32 v20
+    return v21
+}
+
+; run: %fmaxnm_scalar(0x3f800000, 0x40000000) == 0x40000000
+; run: %fmaxnm_scalar(0x7fc00001, 0x3f800000) == 0x3f800000
+; run: %fmaxnm_scalar(0x3f800000, 0xffc00002) == 0x3f800000
+; run: %fmaxnm_scalar(0x7fc00001, 0xffc00002) == 0x7fc00001
+; run: %fmaxnm_scalar(0x7fc00001, 0xff800004) == 0xffc00004
+; run: %fmaxnm_scalar(0x7f800003, 0xff800004) == 0x7fc00003
+; run: %fmaxnm_scalar(0x7f800003, 0x3f800000) == 0x7fc00003
+; run: %fmaxnm_scalar(0x7f800000, 0xff800000) == 0x7f800000
+; run: %fmaxnm_scalar(0x00000000, 0x80000000) == 0x00000000
+; run: %fmaxnm_scalar(0x80000000, 0x00000000) == 0x00000000
+; run: %fmaxnm_scalar(0x40000000, 0x3f800000) == 0x40000000
+; run: %fmaxnm_scalar(0xffc00002, 0x7f800003) == 0x7fc00003
+
+function %fmaxnm_packed(i32x4, i32x4) -> i32x4 {
+block0(v0: i32x4, v1: i32x4):
+    v10 = bitcast.f32x4 little v0
+    v11 = bitcast.f32x4 little v1
+    v20 = arm_fmaxnm v10, v11
+    v21 = bitcast.i32x4 little v20
+    return v21
+}
+
+; run: %fmaxnm_packed(0x7fc000013f8000007fc000013f800000, 0xffc00002ffc000023f80000040000000) == 0x7fc000013f8000003f80000040000000
+; run: %fmaxnm_packed(0x7f8000007f8000037f8000037fc00001, 0xff8000003f800000ff800004ff800004) == 0x7f8000007fc000037fc00003ffc00004
+; run: %fmaxnm_packed(0xffc00002400000008000000000000000, 0x7f8000033f8000000000000080000000) == 0x7fc00003400000000000000000000000
+
+function %fma_scalar(i32, i32, i32) -> i32 {
+block0(v0: i32, v1: i32, v2: i32):
+    v10 = bitcast.f32 v0
+    v11 = bitcast.f32 v1
+    v12 = bitcast.f32 v2
+    v20 = arm_fma v10, v11, v12
+    v21 = bitcast.i32 v20
+    return v21
+}
+
+; run: %fma_scalar(0x3f800000, 0x40000000, 0x3f800000) == 0x40400000
+; run: %fma_scalar(0x7f800000, 0x00000000, 0x3f800000) == 0x7fc00000
+; run: %fma_scalar(0x7f800000, 0x00000000, 0x7fc00001) == 0x7fc00000
+; run: %fma_scalar(0x00000000, 0x7f800000, 0x7f800003) == 0x7fc00003
+; run: %fma_scalar(0x3f800000, 0x40000000, 0xffc00002) == 0xffc00002
+; run: %fma_scalar(0x7fc00001, 0x3f800000, 0xffc00002) == 0xffc00002
+; run: %fma_scalar(0x7f800003, 0x3f800000, 0xffc00002) == 0x7fc00003
+; run: %fma_scalar(0x7fc00001, 0xff800004, 0x3f800000) == 0xffc00004
+; run: %fma_scalar(0x7f800000, 0x3f800000, 0xff800000) == 0x7fc00000
+; run: %fma_scalar(0x7fc00001, 0xffc00002, 0x3f800000) == 0x7fc00001
+; run: %fma_scalar(0x7f800003, 0xff800004, 0x3f800000) == 0x7fc00003
+; run: %fma_scalar(0x3f800000, 0xff800004, 0x7f800003) == 0x7fc00003
+
+function %fma_packed(i32x4, i32x4, i32x4) -> i32x4 {
+block0(v0: i32x4, v1: i32x4, v2: i32x4):
+    v10 = bitcast.f32x4 little v0
+    v11 = bitcast.f32x4 little v1
+    v12 = bitcast.f32x4 little v2
+    v20 = arm_fma v10, v11, v12
+    v21 = bitcast.i32x4 little v20
+    return v21
+}
+
+; run: %fma_packed(0x000000007f8000007f8000003f800000, 0x7f800000000000000000000040000000, 0x7f8000037fc000013f8000003f800000) == 0x7fc000037fc000007fc0000040400000
+; run: %fma_packed(0x7fc000017f8000037fc000013f800000, 0xff8000043f8000003f80000040000000, 0x3f800000ffc00002ffc00002ffc00002) == 0xffc000047fc00003ffc00002ffc00002
+; run: %fma_packed(0x3f8000007f8000037fc000017f800000, 0xff800004ff800004ffc000023f800000, 0x7f8000033f8000003f800000ff800000) == 0x7fc000037fc000037fc000017fc00000
+
+function %fnma_scalar(i32, i32, i32) -> i32 {
+block0(v0: i32, v1: i32, v2: i32):
+    v10 = bitcast.f32 v0
+    v11 = bitcast.f32 v1
+    v12 = bitcast.f32 v2
+    v19 = fneg v10
+    v20 = arm_fma v19, v11, v12
+    v21 = bitcast.i32 v20
+    return v21
+}
+
+; run: %fnma_scalar(0x3f800000, 0x40000000, 0x3f800000) == 0xbf800000
+; run: %fnma_scalar(0x7f800000, 0x00000000, 0x3f800000) == 0x7fc00000
+; run: %fnma_scalar(0x7f800000, 0x00000000, 0x7fc00001) == 0x7fc00000
+; run: %fnma_scalar(0x00000000, 0x7f800000, 0x7f800003) == 0x7fc00003
+; run: %fnma_scalar(0x3f800000, 0x40000000, 0xffc00002) == 0xffc00002
+; run: %fnma_scalar(0x7fc00001, 0x3f800000, 0xffc00002) == 0xffc00002
+; run: %fnma_scalar(0x7f800003, 0x3f800000, 0xffc00002) == 0xffc00003
+; run: %fnma_scalar(0x7fc00001, 0xff800004, 0x3f800000) == 0xffc00004
+; run: %fnma_scalar(0x7f800000, 0x3f800000, 0xff800000) == 0xff800000
+; run: %fnma_scalar(0x7fc00001, 0xffc00002, 0x3f800000) == 0xffc00001
+; run: %fnma_scalar(0x7f800003, 0xff800004, 0x3f800000) == 0xffc00003
+; run: %fnma_scalar(0x3f800000, 0xff800004, 0x7f800003) == 0x7fc00003
+
+function %fnma_packed(i32x4, i32x4, i32x4) -> i32x4 {
+block0(v0: i32x4, v1: i32x4, v2: i32x4):
+    v10 = bitcast.f32x4 little v0
+    v11 = bitcast.f32x4 little v1
+    v12 = bitcast.f32x4 little v2
+    v19 = fneg v10
+    v20 = arm_fma v19, v11, v12
+    v21 = bitcast.i32x4 little v20
+    return v21
+}
+
+; run: %fnma_packed(0x000000007f8000007f8000003f800000, 0x7f800000000000000000000040000000, 0x7f8000037fc000013f8000003f800000) == 0x7fc000037fc000007fc00000bf800000
+; run: %fnma_packed(0x7fc000017f8000037fc000013f800000, 0xff8000043f8000003f80000040000000, 0x3f800000ffc00002ffc00002ffc00002) == 0xffc00004ffc00003ffc00002ffc00002
+; run: %fnma_packed(0x3f8000007f8000037fc000017f800000, 0xff800004ff800004ffc000023f800000, 0x7f8000033f8000003f800000ff800000) == 0x7fc00003ffc00003ffc00001ff800000
+
+function %fnma_double(i64x2, i64x2, i64x2) -> i64x2 {
+block0(v0: i64x2, v1: i64x2, v2: i64x2):
+    v10 = bitcast.f64x2 little v0
+    v11 = bitcast.f64x2 little v1
+    v12 = bitcast.f64x2 little v2
+    v19 = fneg v10
+    v20 = arm_fma v19, v11, v12
+    v21 = bitcast.i64x2 little v20
+    return v21
+}
+
+; run: %fnma_double(0x7ff00000000000003ff0000000000000, 0x00000000000000004000000000000000, 0x3ff00000000000003ff0000000000000) == 0x7ff8000000000000bff0000000000000
+; run: %fnma_double(0x00000000000000007ff0000000000000, 0x7ff00000000000000000000000000000, 0x7ff00000000000037ff8000000000001) == 0x7ff80000000000037ff8000000000000
+; run: %fnma_double(0x7ff80000000000013ff0000000000000, 0x3ff00000000000004000000000000000, 0xfff8000000000002fff8000000000002) == 0xfff8000000000002fff8000000000002
+; run: %fnma_double(0x7ff80000000000017ff0000000000003, 0xfff00000000000043ff0000000000000, 0x3ff0000000000000fff8000000000002) == 0xfff8000000000004fff8000000000003
+; run: %fnma_double(0x7ff80000000000017ff0000000000000, 0xfff80000000000023ff0000000000000, 0x3ff0000000000000fff0000000000000) == 0xfff8000000000001fff0000000000000
+; run: %fnma_double(0x3ff00000000000007ff0000000000003, 0xfff0000000000004fff0000000000004, 0x7ff00000000000033ff0000000000000) == 0x7ff8000000000003fff8000000000003
+;; The operands are spilled by the time their NaN is chosen.
+function %spilled(i32x4, i32x4) -> i32x4 {
+block0(v0: i32x4, v1: i32x4):
+    v10 = bitcast.f32x4 little v0
+    v11 = bitcast.f32x4 little v1
+    v12 = fadd v10, v11
+    v100 = iconst.i32 1
+    v200 = splat.i32x4 v100
+    v300 = iadd v0, v200
+    v101 = iconst.i32 2
+    v201 = splat.i32x4 v101
+    v301 = iadd v0, v201
+    v102 = iconst.i32 3
+    v202 = splat.i32x4 v102
+    v302 = iadd v0, v202
+    v103 = iconst.i32 4
+    v203 = splat.i32x4 v103
+    v303 = iadd v0, v203
+    v104 = iconst.i32 5
+    v204 = splat.i32x4 v104
+    v304 = iadd v0, v204
+    v105 = iconst.i32 6
+    v205 = splat.i32x4 v105
+    v305 = iadd v0, v205
+    v106 = iconst.i32 7
+    v206 = splat.i32x4 v106
+    v306 = iadd v0, v206
+    v107 = iconst.i32 8
+    v207 = splat.i32x4 v107
+    v307 = iadd v0, v207
+    v108 = iconst.i32 9
+    v208 = splat.i32x4 v108
+    v308 = iadd v0, v208
+    v109 = iconst.i32 10
+    v209 = splat.i32x4 v109
+    v309 = iadd v0, v209
+    v110 = iconst.i32 11
+    v210 = splat.i32x4 v110
+    v310 = iadd v0, v210
+    v111 = iconst.i32 12
+    v211 = splat.i32x4 v111
+    v311 = iadd v0, v211
+    v112 = iconst.i32 13
+    v212 = splat.i32x4 v112
+    v312 = iadd v0, v212
+    v113 = iconst.i32 14
+    v213 = splat.i32x4 v113
+    v313 = iadd v0, v213
+    v114 = iconst.i32 15
+    v214 = splat.i32x4 v114
+    v314 = iadd v0, v214
+    v115 = iconst.i32 16
+    v215 = splat.i32x4 v115
+    v315 = iadd v0, v215
+    v116 = iconst.i32 17
+    v216 = splat.i32x4 v116
+    v316 = iadd v0, v216
+    v117 = iconst.i32 18
+    v217 = splat.i32x4 v117
+    v317 = iadd v0, v217
+    v118 = iconst.i32 19
+    v218 = splat.i32x4 v118
+    v318 = iadd v0, v218
+    v119 = iconst.i32 20
+    v219 = splat.i32x4 v119
+    v319 = iadd v0, v219
+    v20 = arm_select_nan v12, v10, v11
+    v400 = bitcast.i32x4 little v20
+    v401 = bxor v400, v300
+    v402 = bxor v401, v301
+    v403 = bxor v402, v302
+    v404 = bxor v403, v303
+    v405 = bxor v404, v304
+    v406 = bxor v405, v305
+    v407 = bxor v406, v306
+    v408 = bxor v407, v307
+    v409 = bxor v408, v308
+    v410 = bxor v409, v309
+    v411 = bxor v410, v310
+    v412 = bxor v411, v311
+    v413 = bxor v412, v312
+    v414 = bxor v413, v313
+    v415 = bxor v414, v314
+    v416 = bxor v415, v315
+    v417 = bxor v416, v316
+    v418 = bxor v417, v317
+    v419 = bxor v418, v318
+    v420 = bxor v419, v319
+    return v420
+}
+
+; run: %spilled(0x7fc000013f8000007fc000013f800000, 0xffc00002ffc000023f80000040000000) == 0x7fc00001ffc000167fc0000140400014
+; run: %spilled(0x7f8000007f8000037f8000037fc00001, 0xff8000003f800000ff800004ff800004) == 0x7fc000147fc000037fc00003ffc00004
+; run: %spilled(0xffc00002400000008000000000000000, 0x7f8000033f8000000000000080000000) == 0x7fc00017404000140000001400000014

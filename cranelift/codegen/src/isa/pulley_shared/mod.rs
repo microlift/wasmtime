@@ -289,6 +289,10 @@ where
         false
     }
 
+    fn has_arm_nan_lowering(&self) -> bool {
+        false
+    }
+
     fn default_argument_extension(&self) -> ir::ArgumentExtension {
         ir::ArgumentExtension::None
     }

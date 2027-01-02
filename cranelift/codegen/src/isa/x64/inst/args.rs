@@ -1085,7 +1085,7 @@ impl RoundImm {
 }
 
 /// An operand's size in bits.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OperandSize {
     /// 8-bit.
     Size8,

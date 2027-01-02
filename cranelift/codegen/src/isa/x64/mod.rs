@@ -240,6 +240,10 @@ impl TargetIsa for X64Backend {
         true
     }
 
+    fn has_arm_nan_lowering(&self) -> bool {
+        self.has_native_fma()
+    }
+
     fn default_argument_extension(&self) -> ir::ArgumentExtension {
         // This is copied/carried over from a historical piece of code in
         // Wasmtime:

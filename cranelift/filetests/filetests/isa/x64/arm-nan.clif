@@ -1,0 +1,392 @@
+test compile precise-output
+target x86_64 sse42 has_avx has_fma
+
+function %select(f32, f32) -> f32 {
+block0(v0: f32, v1: f32):
+    v2 = fmul v0, v1
+    v3 = arm_select_nan v2, v0, v1
+    return v3
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   movdqa xmm6, xmm0
+;   vmulss xmm0, xmm6, xmm1
+;   movdqa xmm4, xmm6
+;   arm_nan Operands scalar f32 if xmm0, xmm0: xmm0, xmm4, xmm1, xmm4, xmm0
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movdqa %xmm0, %xmm6
+;   vmulss %xmm1, %xmm6, %xmm0
+;   movdqa %xmm6, %xmm4
+;   vucomiss %xmm0, %xmm0
+;   jp 0x110
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;   leaq -0x70(%rsp), %rsp
+;   vmovups %xmm0, (%rsp)
+;   vmovups %xmm1, 0x10(%rsp)
+;   vmovups %xmm2, 0x20(%rsp)
+;   vmovups %xmm3, 0x30(%rsp)
+;   vmovups %xmm4, 0x40(%rsp)
+;   vmovups %xmm5, 0x50(%rsp)
+;   vmovups %xmm6, 0x60(%rsp)
+;   vmovups 0x88(%rsp), %xmm4
+;   vmovups 0x98(%rsp), %xmm5
+;   vpcmpeqd %xmm1, %xmm1, %xmm1
+;   vpsrld $0x1f, %xmm1, %xmm1
+;   vpslld $0x16, %xmm1, %xmm1
+;   vpcmpeqd %xmm0, %xmm0, %xmm0
+;   vpsrld $0x17, %xmm0, %xmm0
+;   vpslld $0x16, %xmm0, %xmm0
+;   vcmpunordps %xmm5, %xmm5, %xmm2
+;   vblendvps %xmm2, %xmm5, %xmm0, %xmm0
+;   vcmpunordps %xmm4, %xmm4, %xmm2
+;   vblendvps %xmm2, %xmm4, %xmm0, %xmm0
+;   vcmpunordps %xmm5, %xmm5, %xmm2
+;   vpslld $9, %xmm5, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm5, %xmm3
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm4, %xmm4, %xmm2
+;   vpslld $9, %xmm4, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm4, %xmm3
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm5, %xmm4, %xmm2
+;   vmovups 0x78(%rsp), %xmm3
+;   vcmpunordps %xmm3, %xmm3, %xmm1
+;   vorps %xmm1, %xmm2, %xmm2
+;   vblendvps %xmm2, %xmm0, %xmm3, %xmm3
+;   vmovups %xmm3, 0x78(%rsp)
+;   vmovups (%rsp), %xmm0
+;   vmovups 0x10(%rsp), %xmm1
+;   vmovups 0x20(%rsp), %xmm2
+;   vmovups 0x30(%rsp), %xmm3
+;   vmovups 0x40(%rsp), %xmm4
+;   vmovups 0x50(%rsp), %xmm5
+;   vmovups 0x60(%rsp), %xmm6
+;   leaq 0x70(%rsp), %rsp
+;   retq
+;   leaq -0x30(%rsp), %rsp
+;   vmovups %xmm0, (%rsp)
+;   vmovups %xmm4, 0x10(%rsp)
+;   vmovups %xmm1, 0x20(%rsp)
+;   callq 0x1f
+;   vmovups (%rsp), %xmm0
+;   leaq 0x30(%rsp), %rsp
+;   jmp 0x1a
+
+function %select_twice(f64x2, f64x2) -> f64x2 {
+block0(v0: f64x2, v1: f64x2):
+    v2 = fadd v0, v1
+    v3 = arm_select_nan v2, v0, v1
+    v4 = fmul v3, v1
+    v5 = arm_select_nan v4, v3, v1
+    return v5
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   vaddpd xmm6, xmm0, xmm1
+;   vcmppd xmm2, xmm6, xmm6, 0x3
+;   arm_nan Operands packed f64 if xmm2, xmm2: xmm6, xmm0, xmm1, xmm0, xmm6
+;   vmulpd xmm0, xmm6, xmm1
+;   vcmppd xmm2, xmm0, xmm0, 0x3
+;   arm_nan Operands packed f64 if xmm2, xmm2: xmm0, xmm6, xmm1, xmm6, xmm0
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   vaddpd %xmm1, %xmm0, %xmm6
+;   vcmpunordpd %xmm6, %xmm6, %xmm2
+;   vptest %xmm2, %xmm2
+;   jne 0x122
+;   vmulpd %xmm1, %xmm6, %xmm0
+;   vcmpunordpd %xmm0, %xmm0, %xmm2
+;   vptest %xmm2, %xmm2
+;   jne 0x14c
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;   leaq -0x70(%rsp), %rsp
+;   vmovups %xmm0, (%rsp)
+;   vmovups %xmm1, 0x10(%rsp)
+;   vmovups %xmm2, 0x20(%rsp)
+;   vmovups %xmm3, 0x30(%rsp)
+;   vmovups %xmm4, 0x40(%rsp)
+;   vmovups %xmm5, 0x50(%rsp)
+;   vmovups %xmm6, 0x60(%rsp)
+;   vmovups 0x88(%rsp), %xmm4
+;   vmovups 0x98(%rsp), %xmm5
+;   vpcmpeqd %xmm1, %xmm1, %xmm1
+;   vpsrlq $0x3f, %xmm1, %xmm1
+;   vpsllq $0x33, %xmm1, %xmm1
+;   vpcmpeqd %xmm0, %xmm0, %xmm0
+;   vpsrlq $0x34, %xmm0, %xmm0
+;   vpsllq $0x33, %xmm0, %xmm0
+;   vcmpunordpd %xmm5, %xmm5, %xmm2
+;   vblendvpd %xmm2, %xmm5, %xmm0, %xmm0
+;   vcmpunordpd %xmm4, %xmm4, %xmm2
+;   vblendvpd %xmm2, %xmm4, %xmm0, %xmm0
+;   vcmpunordpd %xmm5, %xmm5, %xmm2
+;   vpsllq $0xc, %xmm5, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm5, %xmm3
+;   vblendvpd %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordpd %xmm4, %xmm4, %xmm2
+;   vpsllq $0xc, %xmm4, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm4, %xmm3
+;   vblendvpd %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordpd %xmm5, %xmm4, %xmm2
+;   vmovups 0x78(%rsp), %xmm3
+;   vcmpunordpd %xmm3, %xmm3, %xmm1
+;   vorps %xmm1, %xmm2, %xmm2
+;   vblendvpd %xmm2, %xmm0, %xmm3, %xmm3
+;   vmovups %xmm3, 0x78(%rsp)
+;   vmovups (%rsp), %xmm0
+;   vmovups 0x10(%rsp), %xmm1
+;   vmovups 0x20(%rsp), %xmm2
+;   vmovups 0x30(%rsp), %xmm3
+;   vmovups 0x40(%rsp), %xmm4
+;   vmovups 0x50(%rsp), %xmm5
+;   vmovups 0x60(%rsp), %xmm6
+;   leaq 0x70(%rsp), %rsp
+;   retq
+;   leaq -0x30(%rsp), %rsp
+;   vmovups %xmm6, (%rsp)
+;   vmovups %xmm0, 0x10(%rsp)
+;   vmovups %xmm1, 0x20(%rsp)
+;   callq 0x31
+;   vmovups (%rsp), %xmm6
+;   leaq 0x30(%rsp), %rsp
+;   jmp 0x18
+;   leaq -0x30(%rsp), %rsp
+;   vmovups %xmm0, (%rsp)
+;   vmovups %xmm6, 0x10(%rsp)
+;   vmovups %xmm1, 0x20(%rsp)
+;   callq 0x31
+;   vmovups (%rsp), %xmm0
+;   leaq 0x30(%rsp), %rsp
+;   jmp 0x2c
+
+function %fmaxnm(f32x4, f32x4) -> f32x4 {
+block0(v0: f32x4, v1: f32x4):
+    v2 = arm_fmaxnm v0, v1
+    return v2
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   vmaxps xmm3, xmm0, xmm1
+;   vmaxps xmm5, xmm1, xmm0
+;   movdqa xmm2, xmm0
+;   vandps xmm0, xmm3, xmm5
+;   vcmpps xmm3, xmm2, xmm1, 0x3
+;   arm_nan Number packed f32 if xmm3, xmm3: xmm0, xmm2, xmm1, xmm2, xmm0
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   vmaxps %xmm1, %xmm0, %xmm3
+;   vmaxps %xmm0, %xmm1, %xmm5
+;   movdqa %xmm0, %xmm2
+;   vandps %xmm5, %xmm3, %xmm0
+;   vcmpunordps %xmm1, %xmm2, %xmm3
+;   vptest %xmm3, %xmm3
+;   jne 0x138
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;   leaq -0x70(%rsp), %rsp
+;   vmovups %xmm0, (%rsp)
+;   vmovups %xmm1, 0x10(%rsp)
+;   vmovups %xmm2, 0x20(%rsp)
+;   vmovups %xmm3, 0x30(%rsp)
+;   vmovups %xmm4, 0x40(%rsp)
+;   vmovups %xmm5, 0x50(%rsp)
+;   vmovups %xmm6, 0x60(%rsp)
+;   vmovups 0x88(%rsp), %xmm4
+;   vmovups 0x98(%rsp), %xmm5
+;   vpcmpeqd %xmm1, %xmm1, %xmm1
+;   vpsrld $0x1f, %xmm1, %xmm1
+;   vpslld $0x16, %xmm1, %xmm1
+;   vpcmpeqd %xmm0, %xmm0, %xmm0
+;   vpsrld $0x17, %xmm0, %xmm0
+;   vpslld $0x16, %xmm0, %xmm0
+;   vcmpunordps %xmm5, %xmm5, %xmm2
+;   vblendvps %xmm2, %xmm5, %xmm0, %xmm0
+;   vcmpunordps %xmm4, %xmm4, %xmm2
+;   vblendvps %xmm2, %xmm4, %xmm0, %xmm0
+;   vcmpunordps %xmm4, %xmm4, %xmm2
+;   vmovaps %xmm4, %xmm3
+;   vblendvps %xmm2, %xmm5, %xmm3, %xmm3
+;   vcmpunordps %xmm5, %xmm5, %xmm6
+;   vxorps %xmm6, %xmm2, %xmm2
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm5, %xmm5, %xmm2
+;   vpslld $9, %xmm5, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm5, %xmm3
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm4, %xmm4, %xmm2
+;   vpslld $9, %xmm4, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm4, %xmm3
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm5, %xmm4, %xmm2
+;   vmovups 0x78(%rsp), %xmm3
+;   vcmpunordps %xmm3, %xmm3, %xmm1
+;   vorps %xmm1, %xmm2, %xmm2
+;   vblendvps %xmm2, %xmm0, %xmm3, %xmm3
+;   vmovups %xmm3, 0x78(%rsp)
+;   vmovups (%rsp), %xmm0
+;   vmovups 0x10(%rsp), %xmm1
+;   vmovups 0x20(%rsp), %xmm2
+;   vmovups 0x30(%rsp), %xmm3
+;   vmovups 0x40(%rsp), %xmm4
+;   vmovups 0x50(%rsp), %xmm5
+;   vmovups 0x60(%rsp), %xmm6
+;   leaq 0x70(%rsp), %rsp
+;   retq
+;   leaq -0x30(%rsp), %rsp
+;   vmovups %xmm0, (%rsp)
+;   vmovups %xmm2, 0x10(%rsp)
+;   vmovups %xmm1, 0x20(%rsp)
+;   callq 0x29
+;   vmovups (%rsp), %xmm0
+;   leaq 0x30(%rsp), %rsp
+;   jmp 0x24
+
+function %fused(f32x4, f32x4, f32x4) -> f32x4 {
+block0(v0: f32x4, v1: f32x4, v2: f32x4):
+    v3 = fneg v0
+    v4 = arm_fma v3, v1, v2
+    return v4
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   movdqa xmm3, xmm0
+;   vfnmadd213ps xmm0, xmm1, xmm2
+;   vcmpps xmm7, xmm0, xmm0, 0x3
+;   arm_nan FusedNegated packed f32 if xmm7, xmm7: xmm0, xmm3, xmm1, xmm2, xmm0
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movdqa %xmm0, %xmm3
+;   vfnmadd213ps %xmm2, %xmm1, %xmm0
+;   vcmpunordps %xmm0, %xmm0, %xmm7
+;   vptest %xmm7, %xmm7
+;   jne 0x177
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;   leaq -0x70(%rsp), %rsp
+;   vmovups %xmm0, (%rsp)
+;   vmovups %xmm1, 0x10(%rsp)
+;   vmovups %xmm2, 0x20(%rsp)
+;   vmovups %xmm3, 0x30(%rsp)
+;   vmovups %xmm4, 0x40(%rsp)
+;   vmovups %xmm5, 0x50(%rsp)
+;   vmovups %xmm6, 0x60(%rsp)
+;   vmovups 0x88(%rsp), %xmm4
+;   vmovups 0x98(%rsp), %xmm5
+;   vmovups 0xa8(%rsp), %xmm6
+;   vpcmpeqd %xmm2, %xmm2, %xmm2
+;   vpsrld $0x1f, %xmm2, %xmm2
+;   vpslld $0x1f, %xmm2, %xmm2
+;   vxorps %xmm2, %xmm5, %xmm5
+;   vpcmpeqd %xmm1, %xmm1, %xmm1
+;   vpsrld $0x1f, %xmm1, %xmm1
+;   vpslld $0x16, %xmm1, %xmm1
+;   vpcmpeqd %xmm0, %xmm0, %xmm0
+;   vpsrld $0x17, %xmm0, %xmm0
+;   vpslld $0x16, %xmm0, %xmm0
+;   vcmpunordps %xmm6, %xmm6, %xmm2
+;   vblendvps %xmm2, %xmm6, %xmm0, %xmm0
+;   vcmpunordps %xmm5, %xmm5, %xmm2
+;   vblendvps %xmm2, %xmm5, %xmm0, %xmm0
+;   vcmpunordps %xmm4, %xmm4, %xmm2
+;   vblendvps %xmm2, %xmm4, %xmm0, %xmm0
+;   vmulps %xmm6, %xmm5, %xmm2
+;   vcmpunordps %xmm2, %xmm2, %xmm2
+;   vcmpunordps %xmm6, %xmm5, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vpcmpeqd %xmm3, %xmm3, %xmm3
+;   vpsrld $0x17, %xmm3, %xmm3
+;   vpslld $0x16, %xmm3, %xmm3
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm6, %xmm6, %xmm2
+;   vpslld $9, %xmm6, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm6, %xmm3
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm5, %xmm5, %xmm2
+;   vpslld $9, %xmm5, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm5, %xmm3
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm4, %xmm4, %xmm2
+;   vpslld $9, %xmm4, %xmm3
+;   vandnps %xmm2, %xmm3, %xmm2
+;   vorps %xmm1, %xmm4, %xmm3
+;   vblendvps %xmm2, %xmm3, %xmm0, %xmm0
+;   vcmpunordps %xmm6, %xmm5, %xmm2
+;   vmovups 0x78(%rsp), %xmm3
+;   vcmpunordps %xmm3, %xmm3, %xmm1
+;   vorps %xmm1, %xmm2, %xmm2
+;   vblendvps %xmm2, %xmm0, %xmm3, %xmm3
+;   vmovups %xmm3, 0x78(%rsp)
+;   vmovups (%rsp), %xmm0
+;   vmovups 0x10(%rsp), %xmm1
+;   vmovups 0x20(%rsp), %xmm2
+;   vmovups 0x30(%rsp), %xmm3
+;   vmovups 0x40(%rsp), %xmm4
+;   vmovups 0x50(%rsp), %xmm5
+;   vmovups 0x60(%rsp), %xmm6
+;   leaq 0x70(%rsp), %rsp
+;   retq
+;   leaq -0x40(%rsp), %rsp
+;   vmovups %xmm0, (%rsp)
+;   vmovups %xmm2, 0x10(%rsp)
+;   vmovups %xmm3, 0x20(%rsp)
+;   vmovups %xmm1, 0x30(%rsp)
+;   callq 0x22
+;   vmovups (%rsp), %xmm0
+;   leaq 0x40(%rsp), %rsp
+;   jmp 0x1d
+

@@ -2926,6 +2926,74 @@ pub(crate) fn define(
         );
     }
 
+    ig.push(
+        Inst::new(
+            "arm_select_nan",
+            r#"
+        Replace each lane of `r` that is a NaN by the one AArch64 arithmetic on `x` and `y`
+        returns with `FPCR` clear, where `r` is the result of that arithmetic.
+
+        That is the first signaling NaN of `x` and `y`, else the first quiet one, made
+        quiet. If neither is a NaN, it is the positive default NaN.
+        "#,
+            &formats.ternary,
+        )
+        .operands_in(&[
+            Operand::new("r", FpSse),
+            Operand::new("x", FpSse),
+            Operand::new("y", FpSse),
+        ])
+        .operands_out(&[Operand::new("a", FpSse)]),
+    );
+
+    for (name, relation, missing) in [
+        ("arm_fmin", "lesser", ""),
+        ("arm_fmax", "greater", ""),
+        (
+            "arm_fminnm",
+            "lesser",
+            "A lone quiet NaN stands for a missing operand: the other is the result.",
+        ),
+        (
+            "arm_fmaxnm",
+            "greater",
+            "A lone quiet NaN stands for a missing operand: the other is the result.",
+        ),
+    ] {
+        ig.push(
+            Inst::new(
+                name,
+                &format!(
+                    r#"
+        The {relation} of `x` and `y`, where negative zero is less than positive zero, with
+        the NaNs of `arm_select_nan`. {missing}
+        "#
+                ),
+                &formats.binary,
+            )
+            .operands_in(&[Operand::new("x", FpSse), Operand::new("y", FpSse)])
+            .operands_out(&[Operand::new("a", FpSse)]),
+        );
+    }
+
+    ig.push(
+        Inst::new(
+            "arm_fma",
+            r#"
+        `fma`, with the NaNs of AArch64 `FMADD`: as of `arm_select_nan` on `z`, `x` and `y`
+        in that order, but the default NaN if `z` is a quiet NaN and the product is that of
+        an infinity and a zero.
+        "#,
+            &formats.ternary,
+        )
+        .operands_in(&[
+            Operand::new("x", FpSse),
+            Operand::new("y", FpSse),
+            Operand::new("z", FpSse),
+        ])
+        .operands_out(&[Operand::new("a", FpSse)]),
+    );
+
     for (name, how, width) in [
         ("x86_rint_i32", "in the current rounding mode", 32),
         ("x86_trunc_i32", "towards zero", 32),

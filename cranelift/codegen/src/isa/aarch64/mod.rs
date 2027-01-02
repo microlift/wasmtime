@@ -269,6 +269,10 @@ impl TargetIsa for AArch64Backend {
         self.isa_flags.use_afp()
     }
 
+    fn has_arm_nan_lowering(&self) -> bool {
+        false
+    }
+
     fn default_argument_extension(&self) -> ir::ArgumentExtension {
         // This is copied/carried over from a historical piece of code in
         // Wasmtime:
