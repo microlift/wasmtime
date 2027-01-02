@@ -1088,7 +1088,33 @@ impl From<StackAMode> for SyntheticAmode {
     }
 }
 
+/// Where `tail_preserve_none` passes integers, as arguments and as results alike, so that a
+/// value which only passes through a function stays where it is.
+///
+/// The first two are in registers that SystemV callees save: those are what a chain of tail
+/// calls uses most, and they survive its calls out. `r10` and `r11` are the callee and the
+/// temporary of a `return_call_indirect`, and `r15` may be the pinned register.
+fn get_intreg_for_preserve_none(idx: usize) -> Option<Reg> {
+    const REGS: [fn() -> Reg; 11] = [
+        regs::rbx,
+        regs::r14,
+        regs::rdi,
+        regs::rsi,
+        regs::rcx,
+        regs::rdx,
+        regs::r13,
+        regs::r8,
+        regs::r9,
+        regs::r12,
+        regs::rax,
+    ];
+    REGS.get(idx).map(|reg| reg())
+}
+
 fn get_intreg_for_arg(call_conv: CallConv, idx: usize, arg_idx: usize) -> Option<Reg> {
+    if call_conv == CallConv::TailPreserveNone {
+        return get_intreg_for_preserve_none(idx);
+    }
     let is_fastcall = call_conv == CallConv::WindowsFastcall;
 
     // Fastcall counts by absolute argument number; SysV counts by argument of
@@ -1139,7 +1165,8 @@ fn get_intreg_for_retval(
     is_last: bool,
 ) -> Option<Reg> {
     match call_conv {
-        CallConv::Tail | CallConv::TailPreserveNone | CallConv::TailLinked => match intreg_idx {
+        CallConv::TailPreserveNone => get_intreg_for_preserve_none(intreg_idx),
+        CallConv::Tail | CallConv::TailLinked => match intreg_idx {
             0 => Some(regs::rax()),
             1 => Some(regs::rcx()),
             2 => Some(regs::rdx()),

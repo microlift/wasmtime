@@ -1,0 +1,83 @@
+test interpret
+test run
+set preserve_frame_pointers=true
+target x86_64
+target aarch64
+
+;; Each argument arrives as itself through a tail call that rotates them, whether or not it
+;; fits in a register.
+function %digits(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 tail_preserve_none {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64):
+    v20 = iconst.i64 0
+    v60 = iconst.i32 4
+    v21 = ishl v20, v60
+    v22 = iadd v21, v0
+    v23 = ishl v22, v60
+    v24 = iadd v23, v1
+    v25 = ishl v24, v60
+    v26 = iadd v25, v2
+    v27 = ishl v26, v60
+    v28 = iadd v27, v3
+    v29 = ishl v28, v60
+    v30 = iadd v29, v4
+    v31 = ishl v30, v60
+    v32 = iadd v31, v5
+    v33 = ishl v32, v60
+    v34 = iadd v33, v6
+    v35 = ishl v34, v60
+    v36 = iadd v35, v7
+    v37 = ishl v36, v60
+    v38 = iadd v37, v8
+    v39 = ishl v38, v60
+    v40 = iadd v39, v9
+    v41 = ishl v40, v60
+    v42 = iadd v41, v10
+    v43 = ishl v42, v60
+    v44 = iadd v43, v11
+    v45 = ishl v44, v60
+    v46 = iadd v45, v12
+    v47 = ishl v46, v60
+    v48 = iadd v47, v13
+    return v48
+}
+
+function %rotated(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 tail_preserve_none {
+    fn0 = %digits(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 tail_preserve_none
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64):
+    return_call fn0(v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v0)
+}
+
+function %run(i64) -> i64 {
+    fn0 = %rotated(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 tail_preserve_none
+block0(v0: i64):
+    v41 = iconst.i64 1
+    v1 = iadd v0, v41
+    v42 = iconst.i64 2
+    v2 = iadd v0, v42
+    v43 = iconst.i64 3
+    v3 = iadd v0, v43
+    v44 = iconst.i64 4
+    v4 = iadd v0, v44
+    v45 = iconst.i64 5
+    v5 = iadd v0, v45
+    v46 = iconst.i64 6
+    v6 = iadd v0, v46
+    v47 = iconst.i64 7
+    v7 = iadd v0, v47
+    v48 = iconst.i64 8
+    v8 = iadd v0, v48
+    v49 = iconst.i64 9
+    v9 = iadd v0, v49
+    v50 = iconst.i64 10
+    v10 = iadd v0, v50
+    v51 = iconst.i64 11
+    v11 = iadd v0, v51
+    v52 = iconst.i64 12
+    v12 = iadd v0, v52
+    v53 = iconst.i64 13
+    v13 = iadd v0, v53
+    v20 = call fn0(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13)
+    return v20
+}
+; run: %run(0) == 0x123456789abcd0
+; run: %run(1) == 0x23456789abcde1

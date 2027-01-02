@@ -1,0 +1,148 @@
+test compile precise-output
+set preserve_frame_pointers=true
+target x86_64
+
+;; Eleven integers and eight vectors stay in the same registers as arguments and as results.
+function %identity(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2 tail_preserve_none {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64x2, v12: i64x2, v13: i64x2, v14: i64x2, v15: i64x2, v16: i64x2, v17: i64x2, v18: i64x2):
+    return v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %rotate(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2, i64x2 tail_preserve_none {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64x2, v12: i64x2, v13: i64x2, v14: i64x2, v15: i64x2, v16: i64x2, v17: i64x2, v18: i64x2):
+    return v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v0, v12, v13, v14, v15, v16, v17, v18, v11
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   mov r10, rax
+;   mov rax, rbx
+;   mov rbx, r14
+;   mov r14, rdi
+;   mov rdi, rsi
+;   mov rsi, rcx
+;   mov rcx, rdx
+;   mov rdx, r13
+;   mov r13, r8
+;   mov r8, r9
+;   mov r9, r12
+;   mov r12, r10
+;   movdqa xmm8, xmm0
+;   movdqa xmm0, xmm1
+;   movdqa xmm1, xmm2
+;   movdqa xmm2, xmm3
+;   movdqa xmm3, xmm4
+;   movdqa xmm4, xmm5
+;   movdqa xmm5, xmm6
+;   movdqa xmm6, xmm7
+;   movdqa xmm7, xmm8
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movq %rax, %r10
+;   movq %rbx, %rax
+;   movq %r14, %rbx
+;   movq %rdi, %r14
+;   movq %rsi, %rdi
+;   movq %rcx, %rsi
+;   movq %rdx, %rcx
+;   movq %r13, %rdx
+;   movq %r8, %r13
+;   movq %r9, %r8
+;   movq %r12, %r9
+;   movq %r10, %r12
+;   movdqa %xmm0, %xmm8
+;   movdqa %xmm1, %xmm0
+;   movdqa %xmm2, %xmm1
+;   movdqa %xmm3, %xmm2
+;   movdqa %xmm4, %xmm3
+;   movdqa %xmm5, %xmm4
+;   movdqa %xmm6, %xmm5
+;   movdqa %xmm7, %xmm6
+;   movdqa %xmm8, %xmm7
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+;; What a chain of tail calls passes on is not moved.
+function %forward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64 tail_preserve_none {
+    sig0 = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64 tail_preserve_none
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64):
+    v11 = load.i64 v0+8
+    return_call_indirect sig0, v11(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10)
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   mov r10, qword ptr [rbx+0x8]
+;   return_call_unknown r10 (0) tmp=r11 rbx=rbx r14=r14 rdi=rdi rsi=rsi rcx=rcx rdx=rdx r13=r13 r8=r8 r9=r9 r12=r12 rax=rax
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movq 8(%rbx), %r10 ; trap: heap_oob
+;   movq %rbp, %rsp
+;   popq %rbp
+;   jmpq *%r10
+
+;; The first two survive a call to a host function.
+function %call_out(i64, i64) -> i64, i64 tail_preserve_none {
+    sig0 = (i64) system_v
+block0(v0: i64, v1: i64):
+    v2 = load.i64 v0+8
+    call_indirect sig0, v2(v1)
+    return v0, v1
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   mov rsi, qword ptr [rbx+0x8]
+;   mov rdi, r14
+;   call    *rsi
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movq 8(%rbx), %rsi ; trap: heap_oob
+;   movq %r14, %rdi
+;   callq *%rsi
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
